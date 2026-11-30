@@ -11,6 +11,96 @@ use serde::{Deserialize, Serialize};
 pub struct ShellConfig {
     /// 用户选定的 Data Root（绝对路径）。
     pub data_root: Option<PathBuf>,
+    /// 托盘的弹出面板外观（尺寸 / 主题）。旧版本配置里没有该字段，按默认值处理。
+    #[serde(default)]
+    pub panel: PanelPref,
+    /// 「开机自动启动」的期望状态：启动时据此同步 `HKCU\...\Run`（见 `autostart` 模块），
+    /// 这样 exe 换了路径、或注册表被清理工具删掉，都能在下次启动时自愈。
+    /// 旧版本配置里没有该字段，按「未开启」处理。
+    #[serde(default)]
+    pub autostart: bool,
+}
+
+/// 面板主题偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    /// 跟随系统的浅色 / 深色设置。
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+impl ThemePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemePref::Auto => "auto",
+            ThemePref::Dark => "dark",
+            ThemePref::Light => "light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(ThemePref::Auto),
+            "dark" => Some(ThemePref::Dark),
+            "light" => Some(ThemePref::Light),
+            _ => None,
+        }
+    }
+}
+
+/// 面板的默认 / 最小尺寸（逻辑像素，跨 DPI 漫游）。
+pub const PANEL_DEFAULT_W: f64 = 400.0;
+pub const PANEL_DEFAULT_H: f64 = 580.0;
+pub const PANEL_MIN_W: f64 = 320.0;
+pub const PANEL_MIN_H: f64 = 360.0;
+pub const PANEL_MAX_W: f64 = 960.0;
+pub const PANEL_MAX_H: f64 = 1200.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PanelPref {
+    #[serde(default = "default_panel_w")]
+    pub width: f64,
+    #[serde(default = "default_panel_h")]
+    pub height: f64,
+    #[serde(default)]
+    pub theme: ThemePref,
+}
+
+fn default_panel_w() -> f64 {
+    PANEL_DEFAULT_W
+}
+
+fn default_panel_h() -> f64 {
+    PANEL_DEFAULT_H
+}
+
+impl Default for PanelPref {
+    fn default() -> Self {
+        Self {
+            width: PANEL_DEFAULT_W,
+            height: PANEL_DEFAULT_H,
+            theme: ThemePref::Auto,
+        }
+    }
+}
+
+impl PanelPref {
+    /// 把来自配置 / 页面 / 拖动的尺寸收敛到合法区间（防御 NaN、0、离线手改）。
+    pub fn sanitized(mut self) -> Self {
+        self.width = sanitize_dim(self.width, PANEL_MIN_W, PANEL_MAX_W, PANEL_DEFAULT_W);
+        self.height = sanitize_dim(self.height, PANEL_MIN_H, PANEL_MAX_H, PANEL_DEFAULT_H);
+        self
+    }
+}
+
+fn sanitize_dim(v: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        return fallback;
+    }
+    v.clamp(min, max)
 }
 
 /// `%APPDATA%\XShell`。
@@ -120,4 +210,62 @@ impl DataRoot {
 /// 判断给定路径是否位于 root 之内（按组件前缀比较，避免前缀字符串误判）。
 pub fn is_within(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_panel_section_still_loads() {
+        let cfg: ShellConfig =
+            serde_json::from_str(r#"{"data_root":"C:\\Users\\demo\\XShellData"}"#).unwrap();
+        assert_eq!(cfg.panel.width, PANEL_DEFAULT_W);
+        assert_eq!(cfg.panel.height, PANEL_DEFAULT_H);
+        assert_eq!(cfg.panel.theme, ThemePref::Auto);
+        // 引入开机自启之前的配置：默认不开启，不能因为加了字段就给自己写注册表。
+        assert!(!cfg.autostart);
+    }
+
+    #[test]
+    fn autostart_pref_roundtrips() {
+        let cfg = ShellConfig {
+            data_root: None,
+            panel: PanelPref::default(),
+            autostart: true,
+        };
+        let s = serde_json::to_string(&cfg).unwrap();
+        let back: ShellConfig = serde_json::from_str(&s).unwrap();
+        assert!(back.autostart);
+    }
+
+    #[test]
+    fn panel_pref_is_sanitized() {
+        let p = PanelPref {
+            width: f64::NAN,
+            height: 99999.0,
+            theme: ThemePref::Light,
+        }
+        .sanitized();
+        assert_eq!(p.width, PANEL_DEFAULT_W);
+        assert_eq!(p.height, PANEL_MAX_H);
+        assert_eq!(p.theme, ThemePref::Light);
+
+        let p = PanelPref {
+            width: 10.0,
+            height: 0.0,
+            theme: ThemePref::Dark,
+        }
+        .sanitized();
+        assert_eq!(p.width, PANEL_MIN_W);
+        assert_eq!(p.height, PANEL_DEFAULT_H);
+    }
+
+    #[test]
+    fn theme_pref_roundtrips() {
+        for t in [ThemePref::Auto, ThemePref::Dark, ThemePref::Light] {
+            assert_eq!(ThemePref::parse(t.as_str()), Some(t));
+        }
+        assert_eq!(ThemePref::parse("sepia"), None);
+    }
 }

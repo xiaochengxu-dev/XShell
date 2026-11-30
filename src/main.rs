@@ -8,10 +8,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audit;
+mod autostart;
 mod bridge;
 mod capability;
 mod core;
 mod db;
+mod icon;
+mod layout;
 mod manifest;
 mod model;
 mod panel;
@@ -19,25 +22,42 @@ mod paths;
 mod util;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::platform::windows::WindowBuilderExtWindows;
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder, WindowId};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use wry::{PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
+use wry::{
+    PermissionKind, PermissionResponse, Theme as WebTheme, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
+};
 
 use crate::capability::CapError;
 use crate::core::Core;
 use crate::model::{DirRequestSpec, REQUESTABLE_PERMS, WindowPref};
-use crate::paths::DataRoot;
+use crate::paths::{DataRoot, PANEL_MIN_H, PANEL_MIN_W, PanelPref, ThemePref};
 
-const PANEL_W: f64 = 384.0;
-const PANEL_H: f64 = 540.0;
+/// 面板隐藏原因：`Focus` 用来识别「点托盘图标时窗口先失焦」的时序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HideReason {
+    Focus,
+    Close,
+    Programmatic,
+}
+
+/// 一次拖拽改变尺寸的会话（物理像素坐标）。
+#[derive(Clone, Copy)]
+struct ResizeSession {
+    dir: layout::ResizeDir,
+    start: layout::Rect,
+}
 
 /// 一次安装 / 更新审批最多允许申请几个共享目录。
 const MAX_DIR_REQUESTS: usize = 8;
@@ -124,41 +144,74 @@ struct Shell {
     core: Core,
     proxy: EventLoopProxy<UserEvent>,
     panel: Option<Panel>,
-    #[allow(dead_code)]
     tray: Option<TrayIcon>,
+    /// 托盘右键菜单（与托盘持有的那份共享同一个 HMENU，由壳控制弹出位置）。
+    menu: Menu,
+    /// 托盘菜单里的「开机自动启动」勾选项（状态同时也写给 `config.json`）。
+    mi_autostart: CheckMenuItem,
+    /// 开机自启当前是否生效（以 `HKCU\...\Run` 为准，而不是配置里的期望值）。
+    autostart: bool,
+    /// tray-icon 的隐藏消息窗口：作为原生菜单 owner，保证点击外部能收起。
+    tray_window: Option<isize>,
     apps: HashMap<String, AppWindow>,
     sessions: HashMap<String, Session>,
     pending: Option<PendingInstall>,
     /// 待面板展示的一次性安全提示。
     alert: Option<String>,
     last_tray_rect: Option<tray_icon::Rect>,
+    /// 当前 DPI 下托盘图标的实际边长，用于按需重绘出清晰的 HICON。
+    tray_icon_size: u32,
+    /// 面板尺寸 / 主题偏好。
+    panel_pref: PanelPref,
+    /// 面板当前贴的任务栏边。
+    panel_side: layout::PanelSide,
+    /// 面板所在的显示器工作区（物理像素，用于拖拽改尺寸时收敛）。
+    panel_work: layout::Rect,
+    /// 面板当前 DPI 缩放。
+    panel_scale: f64,
+    /// 正在进行的拖拽改尺寸。
+    resize: Option<ResizeSession>,
+    /// 最近一次因为失焦而隐藏的时刻。
+    hidden_at: Option<Instant>,
+    /// 面板最近一次显示的时刻（过滤排队中的失焦事件）。
+    shown_at: Option<Instant>,
 }
 
 fn main() {
+    // 开机拉起（自启项命令行为 `"exe" --autostart`）：全程不弹模态框，
+    // 出问题就安静退出，避免登录瞬间被一个「XShell 已在运行」对话框挡住。
+    let at_login = is_login_launch(&std::env::args().skip(1).collect::<Vec<_>>());
+
     // ---- 0. 单实例（§17.2-3）----
     let _instance_lock = match acquire_single_instance() {
         Some(lock) => lock,
         None => {
-            rfd::MessageDialog::new()
-                .set_title("XShell")
-                .set_description("XShell 已在运行。请从任务栏托盘图标打开面板。")
-                .set_level(rfd::MessageLevel::Info)
-                .show();
+            if !at_login {
+                rfd::MessageDialog::new()
+                    .set_title("XShell")
+                    .set_description("XShell 已在运行。请从任务栏托盘图标打开面板。")
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            }
             return;
         }
     };
 
     // ---- 1. 确定 Data Root（§5.1 首次运行流程）----
-    let data_root = resolve_data_root();
+    let Some(data_root) = resolve_data_root(at_login) else {
+        return;
+    };
     let core = match Core::new(DataRoot::new(data_root.clone())) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("初始化失败: {e:?}");
-            rfd::MessageDialog::new()
-                .set_title("XShell 启动失败")
-                .set_description(format!("初始化 Data Root 失败：\n{data_root:?}\n\n{e:?}"))
-                .set_level(rfd::MessageLevel::Error)
-                .show();
+            if !at_login {
+                rfd::MessageDialog::new()
+                    .set_title("XShell 启动失败")
+                    .set_description(format!("初始化 Data Root 失败：\n{data_root:?}\n\n{e:?}"))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+            }
             return;
         }
     };
@@ -215,6 +268,19 @@ fn main() {
     });
 }
 
+/// 按期望状态同步开机自启，返回同步后的实际状态（以注册表为准）。
+fn sync_autostart(wanted: bool) -> bool {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if !autostart::sync(&exe, wanted) {
+                eprintln!("开机自启同步失败（期望 = {wanted}）：HKCU 注册表可能被策略锁定");
+            }
+        }
+        Err(e) => eprintln!("无法定位自身路径，跳过自启同步: {e}"),
+    }
+    autostart::is_enabled()
+}
+
 /// 单实例锁：以「不共享」模式独占打开锁文件。
 ///
 /// 第二个实例会得到 `ERROR_SHARING_VIOLATION(32)`；进程退出（含崩溃）时锁由系统自动释放，
@@ -249,13 +315,49 @@ fn acquire_single_instance() -> Option<std::fs::File> {
     }
 }
 
+/// 是否由「开机自动启动」拉起（自启命令行带 `--autostart`）。
+fn is_login_launch(args: &[String]) -> bool {
+    args.iter().any(|a| a == autostart::AUTOSTART_FLAG)
+}
+
+/// 轮询等待目录出现（登录瞬间外置盘 / 网络盘可能还没挂载完成）。
+fn wait_for_dir(path: &std::path::Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if path.is_dir() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// 解析 Data Root：已配置且存在则沿用；否则引导用户选择（可取消，回退默认）。
-fn resolve_data_root() -> std::path::PathBuf {
-    let cfg = paths::load_config();
+///
+/// 开机拉起时（`--autostart`）不弹任何对话框：先给可能的慢盘一点时间，仍不可用就返回
+/// `None` 安静退出——用户手动启动时会重新走交互流程，不至于在登录瞬间弹一个目录选择框。
+fn resolve_data_root(at_login: bool) -> Option<std::path::PathBuf> {
+    let mut cfg = paths::load_config();
     if let Some(p) = cfg.data_root.clone() {
         if p.exists() {
-            return p;
+            return Some(p);
         }
+        if at_login {
+            if wait_for_dir(&p, Duration::from_secs(10)) {
+                return Some(p);
+            }
+            eprintln!(
+                "开机自启：Data Root 不可用（{}），本次跳过启动",
+                p.display()
+            );
+            return None;
+        }
+    } else if at_login {
+        // 从没选过 Data Root 却被开机拉起：没有可用的数据目录，交给用户手动启动。
+        eprintln!("开机自启：尚未选择 Data Root，本次跳过启动");
+        return None;
     }
 
     let default = paths::default_data_root();
@@ -265,10 +367,10 @@ fn resolve_data_root() -> std::path::PathBuf {
         .pick_folder();
 
     let chosen = picked.unwrap_or(default);
-    let _ = paths::save_config(&paths::ShellConfig {
-        data_root: Some(chosen.clone()),
-    });
-    chosen
+    // 保留 config.json 里已有的面板尺寸 / 主题 / 自启期望，只覆盖 data_root。
+    cfg.data_root = Some(chosen.clone());
+    let _ = paths::save_config(&cfg);
+    Some(chosen)
 }
 
 impl Shell {
@@ -277,16 +379,28 @@ impl Shell {
         proxy: EventLoopProxy<UserEvent>,
         elwt: &EventLoopWindowTarget<UserEvent>,
     ) -> anyhow::Result<Self> {
-        // ---- 面板窗口（§9.1）----
+        let cfg = paths::load_config();
+        let panel_pref = cfg.panel.sanitized();
+        // 按 config.json 的期望同步一次注册表：exe 换过路径、值被清理工具删掉都能自愈。
+        let autostart = sync_autostart(cfg.autostart);
+        let panel_work = layout::primary_work_area()
+            .map(|(_, work)| work)
+            .unwrap_or_else(|| layout::Rect::new(0, 0, 1920, 1040));
+
+        // ---- 面板窗口（§9.1）：无边框、置顶、不进任务栏；尺寸由用户拖拽并持久化 ----
         let window = WindowBuilder::new()
             .with_title("XShell")
-            .with_inner_size(LogicalSize::new(PANEL_W, PANEL_H))
+            .with_inner_size(LogicalSize::new(panel_pref.width, panel_pref.height))
+            .with_min_inner_size(LogicalSize::new(PANEL_MIN_W, PANEL_MIN_H))
             .with_decorations(false)
             .with_resizable(false)
             .with_visible(false)
             .with_skip_taskbar(true)
             .with_always_on_top(true)
             .build(elwt)?;
+        // 无边框窗口的客户区修正（见 layout::install_borderless_client）与 DWM 圆角。
+        layout::install_borderless_client(window.hwnd());
+        layout::apply_round_corners(window.hwnd());
 
         std::fs::create_dir_all(core.data_root.shell_webview_dir())?;
         let mut ctx = WebContext::new(Some(core.data_root.shell_webview_dir()));
@@ -294,6 +408,8 @@ impl Shell {
         let webview = WebViewBuilder::new_with_web_context(&mut ctx)
             .with_html(panel::PANEL_HTML)
             .with_initialization_script(bridge::shell_host_js())
+            .with_theme(theme_to_web(panel_pref.theme))
+            .with_browser_accelerator_keys(false)
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::PanelIpc {
                     body: req.body().clone(),
@@ -305,23 +421,30 @@ impl Shell {
         let menu = Menu::new();
         let mi_open = MenuItem::with_id("open", "打开面板", true, None);
         let mi_install = MenuItem::with_id("install", "安装应用…", true, None);
+        // 勾选式开关：勾选状态就是 HKCU Run 里有没有这一项。
+        let mi_autostart =
+            CheckMenuItem::with_id("autostart", "开机自动启动", true, autostart, None);
         let mi_data = MenuItem::with_id("data_root", "打开数据目录", true, None);
         let mi_about = MenuItem::with_id("about", "关于 XShell", true, None);
         let mi_quit = MenuItem::with_id("quit", "退出 XShell", true, None);
         menu.append(&mi_open)?;
         menu.append(&mi_install)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&mi_autostart)?;
         menu.append(&mi_data)?;
         menu.append(&mi_about)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&mi_quit)?;
 
+        // 右键菜单由壳自己按任务栏位置弹出（禁用 tray-icon 默认的「贴着光标」弹出）。
         let tray = TrayIconBuilder::new()
             .with_tooltip("XShell")
-            .with_icon(make_tray_icon())
-            .with_menu(Box::new(menu))
+            .with_icon(icon::tray_icon(32))
+            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
+            .with_menu_on_right_click(false)
             .build()?;
+        let tray_window = find_tray_window();
 
         Ok(Self {
             core,
@@ -332,11 +455,26 @@ impl Shell {
                 ctx,
             }),
             tray: Some(tray),
+            menu,
+            mi_autostart,
+            autostart,
+            tray_window,
             apps: HashMap::new(),
             sessions: HashMap::new(),
             pending: None,
             alert: None,
             last_tray_rect: None,
+            tray_icon_size: 32,
+            panel_pref,
+            panel_side: layout::PanelSide::Bottom,
+            panel_work,
+            panel_scale: elwt
+                .primary_monitor()
+                .map(|m| m.scale_factor())
+                .unwrap_or(1.0),
+            resize: None,
+            hidden_at: None,
+            shown_at: None,
         })
     }
 
@@ -349,8 +487,8 @@ impl Shell {
         cf: &mut ControlFlow,
     ) {
         match ev {
-            UserEvent::Tray(e) => self.on_tray(e),
-            UserEvent::Menu(e) => self.on_menu(&e, cf),
+            UserEvent::Tray(e) => self.on_tray(e, elwt, cf),
+            UserEvent::Menu(e) => self.on_menu(&e, elwt, cf),
             UserEvent::AppIpc {
                 window_id,
                 url,
@@ -372,8 +510,21 @@ impl Shell {
         // 面板窗口
         if self.panel.as_ref().map(|p| p.window.id()) == Some(window_id) {
             match event {
-                WindowEvent::CloseRequested => self.hide_panel(),
-                WindowEvent::Focused(false) => self.hide_panel(),
+                WindowEvent::CloseRequested => self.hide_panel(HideReason::Close),
+                WindowEvent::Focused(false) => {
+                    // 「可见即抢焦点」与「失焦即收起」之间存在消息时序：
+                    // 刚打开时可能收到上一轮排队的失焦事件，短暂忽略一次。
+                    let just_shown = self
+                        .shown_at
+                        .map(|t| t.elapsed() < Duration::from_millis(180))
+                        .unwrap_or(false);
+                    if !just_shown {
+                        self.hide_panel(HideReason::Focus);
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    self.panel_scale = scale_factor;
+                }
                 _ => {}
             }
             return;
@@ -407,70 +558,396 @@ impl Shell {
 
     // -------------------- 托盘 --------------------
 
-    fn on_tray(&mut self, e: TrayIconEvent) {
-        if let TrayIconEvent::Click {
-            rect,
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = e
-        {
-            self.last_tray_rect = Some(rect);
-            self.toggle_panel();
+    fn on_tray(
+        &mut self,
+        e: TrayIconEvent,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+        cf: &mut ControlFlow,
+    ) {
+        match e {
+            TrayIconEvent::Click {
+                rect,
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } => {
+                self.last_tray_rect = Some(rect);
+                // 通知区域在高 DPI 下取 20 / 24px 图标：按实际尺寸重绘一次，避免系统缩放发糊。
+                self.refresh_tray_icon(rect.size.width);
+
+                // 点托盘图标时，面板通常先收到 Focused(false) 再收到这次点击。
+                // 若刚因失焦而收起，就把本次点击当成「关掉面板」，而不是又弹出来。
+                if self
+                    .hidden_at
+                    .map(|t| t.elapsed() < Duration::from_millis(250))
+                    .unwrap_or(false)
+                {
+                    self.hidden_at = None;
+                    return;
+                }
+                self.hidden_at = None;
+                self.toggle_panel(elwt);
+            }
+            TrayIconEvent::Click {
+                rect,
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            } => {
+                self.last_tray_rect = Some(rect);
+                self.refresh_tray_icon(rect.size.width);
+                // 面板是置顶窗口，先收起，避免右键菜单被它盖住。
+                if self.panel_visible() {
+                    self.hide_panel(HideReason::Programmatic);
+                }
+                self.show_tray_menu(rect, elwt, cf);
+            }
+            _ => {}
         }
     }
 
-    fn on_menu(&mut self, e: &MenuEvent, cf: &mut ControlFlow) {
-        if e.id == "open" {
-            self.toggle_panel();
-        } else if e.id == "install" {
-            self.show_panel();
+    fn refresh_tray_icon(&mut self, size: u32) {
+        if size < 8 || size == self.tray_icon_size {
+            return;
+        }
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        if tray.set_icon(Some(icon::tray_icon(size))).is_ok() {
+            self.tray_icon_size = size;
+        }
+    }
+
+    /// 按任务栏所在边弹出原生右键菜单。
+    ///
+    /// tray-icon 默认用 `TPM_BOTTOMALIGN` 把菜单底边贴到光标/托盘矩形上；任务栏在底部时，
+    /// 光标本身就在任务栏里，菜单底边也就落在任务栏内部。这里直接调用 `TrackPopupMenu`：
+    /// 对齐边放在工作区内侧，菜单朝工作区展开，四个方向都不会压住任务栏。
+    fn show_tray_menu(
+        &mut self,
+        rect: tray_icon::Rect,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+        cf: &mut ControlFlow,
+    ) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuItemID, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
+            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WM_NULL,
+        };
+
+        let tray = layout::Rect::new(
+            rect.position.x.round() as i32,
+            rect.position.y.round() as i32,
+            rect.size.width as i32,
+            rect.size.height as i32,
+        );
+        let (monitor, work) = layout::work_area_at(tray.center_x(), tray.center_y())
+            .or_else(layout::primary_work_area)
+            .unwrap_or_else(|| {
+                (
+                    layout::Rect::new(0, 0, 1920, 1080),
+                    layout::Rect::new(0, 0, 1920, 1040),
+                )
+            });
+        let side = layout::taskbar_side(monitor, work, Some(tray));
+        let scale = scale_factor_at(elwt, tray.center_x(), tray.center_y());
+        let margin = (layout::SCREEN_MARGIN as f64 * scale).round() as i32;
+
+        let mut flags = TPM_RETURNCMD;
+        let (x, y);
+        match side {
+            layout::PanelSide::Bottom => {
+                flags |= TPM_BOTTOMALIGN;
+                y = work.bottom() - margin;
+                if tray.center_x() > work.center_x() {
+                    flags |= TPM_RIGHTALIGN;
+                    x = tray.center_x();
+                } else {
+                    flags |= TPM_LEFTALIGN;
+                    x = tray.center_x();
+                }
+            }
+            layout::PanelSide::Top => {
+                flags |= TPM_TOPALIGN;
+                y = work.y + margin;
+                if tray.center_x() > work.center_x() {
+                    flags |= TPM_RIGHTALIGN;
+                } else {
+                    flags |= TPM_LEFTALIGN;
+                }
+                x = tray.center_x();
+            }
+            layout::PanelSide::Right => {
+                flags |= TPM_RIGHTALIGN;
+                x = work.right() - margin;
+                if tray.center_y() > work.center_y() {
+                    flags |= TPM_BOTTOMALIGN;
+                } else {
+                    flags |= TPM_TOPALIGN;
+                }
+                y = tray.center_y();
+            }
+            layout::PanelSide::Left => {
+                flags |= TPM_LEFTALIGN;
+                x = work.x + margin;
+                if tray.center_y() > work.center_y() {
+                    flags |= TPM_BOTTOMALIGN;
+                } else {
+                    flags |= TPM_TOPALIGN;
+                }
+                y = tray.center_y();
+            }
+        }
+
+        let owner = self
+            .tray_window
+            .or_else(|| self.panel.as_ref().map(|p| p.window.hwnd()))
+            .unwrap_or(0);
+        if owner == 0 {
+            return;
+        }
+        let hmenu = self.menu.hpopupmenu() as *mut std::ffi::c_void;
+        let command = unsafe {
+            SetForegroundWindow(owner as *mut std::ffi::c_void);
+            let command = TrackPopupMenu(
+                hmenu,
+                flags,
+                x,
+                y,
+                0,
+                owner as *mut std::ffi::c_void,
+                std::ptr::null(),
+            );
+            PostMessageW(owner as *mut std::ffi::c_void, WM_NULL, 0, 0);
+            command
+        };
+        if command <= 0 {
+            return;
+        }
+
+        // TrackPopupMenu + TPM_RETURNCMD 只返回数字命令 ID，这里按位置映射回字符串 id。
+        let items = self.menu.items();
+        let mut selected: Option<String> = None;
+        unsafe {
+            let count = GetMenuItemCount(hmenu);
+            for position in 0..count {
+                if GetMenuItemID(hmenu, position) as i32 == command {
+                    if let Some(item) = items.get(position as usize) {
+                        selected = Some(item.id().0.clone());
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(id) = selected {
+            self.handle_menu_id(&id, elwt, cf);
+        }
+    }
+
+    fn on_menu(
+        &mut self,
+        e: &MenuEvent,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+        cf: &mut ControlFlow,
+    ) {
+        self.handle_menu_id(e.id.0.as_str(), elwt, cf);
+    }
+
+    fn handle_menu_id(
+        &mut self,
+        id: &str,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+        cf: &mut ControlFlow,
+    ) {
+        if id == "open" {
+            self.toggle_panel(elwt);
+        } else if id == "install" {
+            self.show_panel(elwt);
             self.push_panel("window.xshellPanel && window.xshellPanel.startInstall();");
-        } else if e.id == "data_root" {
+        } else if id == "autostart" {
+            self.toggle_autostart();
+        } else if id == "data_root" {
             self.open_data_root();
-        } else if e.id == "about" {
+        } else if id == "about" {
             self.show_about();
-        } else if e.id == "quit" {
+        } else if id == "quit" {
+            self.capture_panel_size();
+            self.save_panel_pref();
             *cf = ControlFlow::Exit;
         }
     }
 
-    fn toggle_panel(&mut self) {
-        let visible = self
-            .panel
-            .as_ref()
-            .map(|p| p.window.is_visible())
-            .unwrap_or(false);
-        if visible {
-            self.hide_panel();
+    fn toggle_panel(&mut self, elwt: &EventLoopWindowTarget<UserEvent>) {
+        if self.panel_visible() {
+            self.hide_panel(HideReason::Programmatic);
         } else {
-            self.show_panel();
+            self.show_panel(elwt);
         }
     }
 
-    fn show_panel(&mut self) {
+    fn panel_visible(&self) -> bool {
+        self.panel
+            .as_ref()
+            .map(|p| p.window.is_visible())
+            .unwrap_or(false)
+    }
+
+    fn show_panel(&mut self, elwt: &EventLoopWindowTarget<UserEvent>) {
+        self.relayout_panel(elwt);
         let Some(p) = self.panel.as_ref() else { return };
-        if let Some(rect) = self.last_tray_rect {
-            let x = rect.position.x + rect.size.width as f64 / 2.0 - PANEL_W / 2.0;
-            let y = rect.position.y - PANEL_H - 8.0;
-            p.window
-                .set_outer_position(PhysicalPosition::new(x as i32, y as i32));
-        }
         p.window.set_visible(true);
         p.window.set_focus();
         let _ = p.webview.focus();
-        self.push_panel("window.xshellPanel && window.xshellPanel.onShow();");
+        self.shown_at = Some(Instant::now());
+
+        let payload = json!({
+            "side": self.panel_side.as_str(),
+            "grips": layout::ResizeDir::grips_for(self.panel_side),
+            "theme": self.panel_pref.theme.as_str(),
+            "version": model::SHELL_VERSION,
+            "autostart": self.autostart,
+        });
+        self.push_panel(&format!(
+            "window.xshellPanel && window.xshellPanel.onShow({payload});"
+        ));
         if let Some(msg) = self.alert.take() {
             self.push_alert(&msg);
         }
     }
 
-    fn hide_panel(&mut self) {
+    fn hide_panel(&mut self, reason: HideReason) {
         if let Some(p) = self.panel.as_ref() {
             if p.window.is_visible() {
                 p.window.set_visible(false);
             }
         }
+        self.resize = None;
+        if reason == HideReason::Focus {
+            self.hidden_at = Some(Instant::now());
+        }
+    }
+
+    /// 重新按「托盘所在边 + 显示器工作区」摆放面板，并把尺寸收敛到可用空间。
+    fn relayout_panel(&mut self, elwt: &EventLoopWindowTarget<UserEvent>) {
+        let (point, tray) = match self.last_tray_rect {
+            Some(r) => {
+                let x = r.position.x.round() as i32;
+                let y = r.position.y.round() as i32;
+                let w = r.size.width as i32;
+                let h = r.size.height as i32;
+                (
+                    Some((x + w / 2, y + h / 2)),
+                    Some(layout::Rect::new(x, y, w, h)),
+                )
+            }
+            None => (None, None),
+        };
+
+        let (monitor, work) = point
+            .and_then(|(x, y)| layout::work_area_at(x, y))
+            .or_else(layout::primary_work_area)
+            .unwrap_or_else(|| {
+                (
+                    layout::Rect::new(0, 0, 1920, 1080),
+                    layout::Rect::new(0, 0, 1920, 1040),
+                )
+            });
+
+        let scale = point
+            .map(|(x, y)| scale_factor_at(elwt, x, y))
+            .unwrap_or(self.panel_scale);
+
+        let desired = (
+            (self.panel_pref.width * scale).round() as i32,
+            (self.panel_pref.height * scale).round() as i32,
+        );
+        let min = (
+            (PANEL_MIN_W * scale).round() as i32,
+            (PANEL_MIN_H * scale).round() as i32,
+        );
+        let gap = (layout::PANEL_GAP as f64 * scale).round() as i32;
+        let margin = (layout::SCREEN_MARGIN as f64 * scale).round() as i32;
+        let placement = layout::place_panel(&layout::PlacementRequest {
+            tray,
+            monitor,
+            work,
+            desired,
+            min,
+            gap,
+            margin,
+        });
+
+        if let Some(p) = self.panel.as_ref() {
+            layout::set_window_rect(
+                p.window.hwnd(),
+                layout::Rect::new(
+                    placement.position.0,
+                    placement.position.1,
+                    placement.size.0,
+                    placement.size.1,
+                ),
+            );
+        }
+
+        self.panel_side = placement.side;
+        self.panel_work = work;
+        self.panel_scale = scale;
+    }
+
+    /// 把窗口当前尺寸换算成逻辑像素并记入偏好（仅在用户主动改尺寸后调用）。
+    fn capture_panel_size(&mut self) {
+        let Some(p) = self.panel.as_ref() else { return };
+        // 与摆放 / 拖拽一致，统一记外框尺寸，避免每轮显示被内框差值吃掉一点点。
+        let size = p.window.outer_size();
+        let scale = p.window.scale_factor().max(0.1);
+        self.panel_pref.width = size.width as f64 / scale;
+        self.panel_pref.height = size.height as f64 / scale;
+        self.panel_pref = self.panel_pref.sanitized();
+    }
+
+    fn save_panel_pref(&self) {
+        let cfg = paths::ShellConfig {
+            data_root: Some(self.core.data_root.root.clone()),
+            panel: self.panel_pref,
+            autostart: self.autostart,
+        };
+        let _ = paths::save_config(&cfg);
+    }
+
+    /// 切换开机自启（托盘菜单项）；失败时用原生对话框告知——托盘里没有面板内的 toast。
+    fn toggle_autostart(&mut self) {
+        let want = !self.autostart;
+        if let Err(msg) = self.apply_autostart(want) {
+            rfd::MessageDialog::new()
+                .set_title("XShell")
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        }
+    }
+
+    /// 写入 / 删除 HKCU 自启项，并把**实际状态**回写到内存、托盘勾选、`config.json` 与审计。
+    ///
+    /// 以注册表复核结果为准（而不是 `sync` 的返回值）：写失败时不能让界面显示成「已开启」。
+    fn apply_autostart(&mut self, wanted: bool) -> Result<bool, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("无法定位自身路径：{e}"))?;
+        let _ = autostart::sync(&exe, wanted);
+        self.autostart = autostart::is_enabled();
+        self.mi_autostart.set_checked(self.autostart);
+        self.save_panel_pref();
+        self.core.audit.record(
+            "shell.autostart",
+            None,
+            json!({ "enabled": self.autostart, "wanted": wanted }),
+        );
+        if self.autostart == wanted {
+            return Ok(self.autostart);
+        }
+        Err(if wanted {
+            "写入开机自启项失败（HKCU 注册表可能被策略锁定）。"
+        } else {
+            "删除开机自启项失败（HKCU 注册表可能被策略锁定）。"
+        }
+        .to_string())
     }
 
     fn push_panel(&self, js: &str) {
@@ -498,10 +975,15 @@ impl Shell {
         rfd::MessageDialog::new()
             .set_title("关于 XShell")
             .set_description(format!(
-                "XShell v{}\n\nData Root：{}\n审计日志：{}",
+                "XShell v{}\n\nData Root：{}\n审计日志：{}\n开机自动启动：{}",
                 model::SHELL_VERSION,
                 self.core.data_root.root.display(),
-                self.core.audit.dir().display()
+                self.core.audit.dir().display(),
+                if self.autostart {
+                    "已开启"
+                } else {
+                    "未开启"
+                }
             ))
             .set_level(rfd::MessageLevel::Info)
             .show();
@@ -689,16 +1171,132 @@ impl Shell {
                 self.core.audit.record("install.cancel", None, json!({}));
                 Ok(json!({ "ok": true }))
             }
+            // ---- 面板自身的窗口行为（拖动 / 改尺寸 / 主题 / 收起）----
+            "panel.drag_start" => {
+                let Some(p) = self.panel.as_ref() else {
+                    return Err(CapError::new("ENOENT", "面板未就绪"));
+                };
+                let _ = p.window.drag_window();
+                Ok(json!({ "ok": true }))
+            }
+            "panel.resize_start" => {
+                let dir = layout::ResizeDir::parse(&str_arg(args, "dir")?)
+                    .ok_or_else(|| CapError::new("EINVAL", "无效的拖拽方向"))?;
+                let Some(p) = self.panel.as_ref() else {
+                    return Err(CapError::new("ENOENT", "面板未就绪"));
+                };
+                let pos = p
+                    .window
+                    .outer_position()
+                    .unwrap_or(PhysicalPosition::new(0, 0));
+                // `set_window_rect` 调整的是外框尺寸，这里也必须用 outer_size 记账。
+                let size = p.window.outer_size();
+                let start = layout::Rect::new(pos.x, pos.y, size.width as i32, size.height as i32);
+                self.panel_scale = p.window.scale_factor().max(0.1);
+                if let Some((_, work)) = layout::work_area_at(start.center_x(), start.center_y()) {
+                    self.panel_work = work;
+                }
+                self.resize = Some(ResizeSession { dir, start });
+                Ok(json!({ "ok": true }))
+            }
+            "panel.resize_move" => {
+                let Some(session) = self.resize else {
+                    return Ok(json!({ "ok": true }));
+                };
+                let scale = self.panel_scale.max(0.1);
+                let dx =
+                    (args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale).round() as i32;
+                let dy =
+                    (args.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) * scale).round() as i32;
+                let min = (
+                    (PANEL_MIN_W * scale).round() as i32,
+                    (PANEL_MIN_H * scale).round() as i32,
+                );
+                let margin = (layout::SCREEN_MARGIN as f64 * scale).round() as i32;
+                let rect = layout::resize_rect(
+                    session.start,
+                    session.dir,
+                    dx,
+                    dy,
+                    self.panel_work,
+                    min,
+                    margin,
+                );
+                if let Some(p) = self.panel.as_ref() {
+                    layout::set_window_rect(p.window.hwnd(), rect);
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "panel.resize_end" => {
+                self.resize = None;
+                self.capture_panel_size();
+                self.save_panel_pref();
+                Ok(json!({
+                    "width": self.panel_pref.width,
+                    "height": self.panel_pref.height,
+                }))
+            }
+            "panel.set_size" => {
+                let preset = str_arg(args, "preset")?;
+                let (w, h) = match preset.as_str() {
+                    "compact" => (340.0, 460.0),
+                    "standard" => (paths::PANEL_DEFAULT_W, paths::PANEL_DEFAULT_H),
+                    "wide" => (520.0, 720.0),
+                    _ => return Err(CapError::new("EINVAL", "未知的面板尺寸")),
+                };
+                self.panel_pref.width = w;
+                self.panel_pref.height = h;
+                self.panel_pref = self.panel_pref.sanitized();
+                self.save_panel_pref();
+                self.relayout_panel(elwt);
+                Ok(json!({ "ok": true }))
+            }
+            "panel.set_theme" => {
+                let theme = ThemePref::parse(&str_arg(args, "theme")?)
+                    .ok_or_else(|| CapError::new("EINVAL", "未知的主题"))?;
+                self.panel_pref.theme = theme;
+                self.save_panel_pref();
+                if let Some(p) = self.panel.as_ref() {
+                    let _ = p.webview.set_theme(theme_to_web(theme));
+                }
+                self.push_panel(&format!(
+                    "window.xshellPanel && window.xshellPanel.onTheme({});",
+                    js_lit(theme.as_str())
+                ));
+                Ok(json!({ "ok": true }))
+            }
+            "panel.hide" => {
+                self.hide_panel(HideReason::Programmatic);
+                Ok(json!({ "ok": true }))
+            }
+            "shell.about" => {
+                self.show_about();
+                Ok(json!({ "ok": true }))
+            }
+            // 开机自启开关：托盘菜单与面板「更多」菜单共用这一个入口。
+            "shell.set_autostart" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少参数: enabled"))?;
+                let now = self
+                    .apply_autostart(enabled)
+                    .map_err(|m| CapError::new("EIO", m))?;
+                Ok(json!({ "enabled": now }))
+            }
             "shell.info" => Ok(json!({
                 "version": model::SHELL_VERSION,
                 "data_root": self.core.data_root.root.to_string_lossy(),
                 "audit_dir": self.core.audit.dir().to_string_lossy(),
+                "autostart": self.autostart,
             })),
             "shell.open_data_root" => {
                 self.open_data_root();
                 Ok(json!({ "ok": true }))
             }
             "shell.quit" => {
+                self.capture_panel_size();
+                self.save_panel_pref();
                 *cf = ControlFlow::Exit;
                 Ok(json!({ "ok": true }))
             }
@@ -1215,34 +1813,53 @@ fn js_lit(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// 生成一个内嵌的托盘图标（无需外部资源文件）。
-fn make_tray_icon() -> tray_icon::Icon {
-    const S: u32 = 32;
-    let mut rgba = vec![0u8; (S * S * 4) as usize];
-    let cx = (S as f32 - 1.0) / 2.0;
-    for y in 0..S {
-        for x in 0..S {
-            let i = ((y * S + x) * 4) as usize;
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cx;
-            let d = (dx * dx + dy * dy).sqrt();
-            if d <= 14.5 {
-                // 圆底 #2F6FED
-                rgba[i] = 0x2F;
-                rgba[i + 1] = 0x6F;
-                rgba[i + 2] = 0xED;
-                rgba[i + 3] = 255;
-                // 白色 “X” 笔画
-                let on_x = (dx - dy).abs() < 1.6 || (dx + dy).abs() < 1.6;
-                if on_x && d <= 9.5 {
-                    rgba[i] = 255;
-                    rgba[i + 1] = 255;
-                    rgba[i + 2] = 255;
-                }
-            }
-        }
+fn theme_to_web(theme: ThemePref) -> WebTheme {
+    match theme {
+        ThemePref::Auto => WebTheme::Auto,
+        ThemePref::Dark => WebTheme::Dark,
+        ThemePref::Light => WebTheme::Light,
     }
-    tray_icon::Icon::from_rgba(rgba, S, S).expect("tray icon")
+}
+
+/// 找到 tray-icon 创建的隐藏消息窗口（class = `tray_icon_app`）。
+///
+/// 原生菜单需要一个 owner：用它可以让点击外部 / Esc / 前台切换按系统行为工作，
+/// 又不会误把一个隐藏的面板窗口带到前台。
+fn find_tray_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
+    };
+    use windows_sys::core::BOOL;
+
+    static FOUND: AtomicIsize = AtomicIsize::new(0);
+    FOUND.store(0, Ordering::SeqCst);
+
+    unsafe extern "system" fn callback(hwnd: *mut std::ffi::c_void, _: isize) -> BOOL {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != std::process::id() {
+            return 1;
+        }
+        let mut buffer = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        if len > 0 && String::from_utf16_lossy(&buffer[..len as usize]) == "tray_icon_app" {
+            FOUND.store(hwnd as isize, Ordering::SeqCst);
+            return 0;
+        }
+        1
+    }
+
+    unsafe { EnumWindows(Some(callback), 0) };
+    let hwnd = FOUND.load(Ordering::SeqCst);
+    (hwnd != 0).then_some(hwnd)
+}
+
+/// 找到点所在显示器的 DPI 缩放；找不到时退回主显示器。
+fn scale_factor_at(elwt: &EventLoopWindowTarget<UserEvent>, x: i32, y: i32) -> f64 {
+    elwt.monitor_from_point(x as f64, y as f64)
+        .or_else(|| elwt.primary_monitor())
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0)
 }
 
 #[cfg(test)]
@@ -1290,6 +1907,17 @@ mod tests {
             "about:blank#x",
             "https://example.com"
         ));
+    }
+
+    #[test]
+    fn login_launch_flag_is_detected() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_login_launch(&args(&["--autostart"])));
+        assert!(is_login_launch(&args(&["--foo", "--autostart"])));
+        assert!(!is_login_launch(&args(&[])));
+        // 只认完整开关，前缀相同不算（避免 `--autostart-by-hand` 之类误判）。
+        assert!(!is_login_launch(&args(&["--autostart-by-hand"])));
+        assert!(!is_login_launch(&args(&["autostart"])));
     }
 
     #[test]

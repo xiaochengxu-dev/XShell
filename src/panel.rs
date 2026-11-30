@@ -1,5 +1,8 @@
 //! 壳本地页（面板 / 安装审批 / 权限详情）。§2「壳 UI 不可被伪装」：一律由壳本地渲染，
 //! 绝不加载远程页。页面通过 `window.xshellHost.call(cmd, args)` 与内核通信。
+//!
+//! 交互设计参考 Windows 开始菜单：贴任务栏弹出、可滚动、可拖动、可拖边改尺寸、
+//! 右键菜单、键盘导航；颜色跟随系统浅色 / 深色，尺寸持久化在 config.json。
 
 /// 面板 HTML（内嵌，避免额外资源文件与本地协议注册）。
 pub const PANEL_HTML: &str = r##"<!doctype html>
@@ -7,211 +10,524 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>XShell</title>
 <style>
-  :root { --bg:#1b1d21; --card:#26292e; --card2:#2f333a; --fg:#e8eaed; --dim:#9aa0a6;
-          --accent:#2f6fed; --ok:#37b06b; --warn:#e0a458; --danger:#e05555; --line:#383c43; }
-  * { box-sizing:border-box; -webkit-user-select:none; user-select:none; }
-  html,body { margin:0; height:100%; overflow:hidden; }
-  body { background:var(--bg); color:var(--fg);
-         font:13px/1.45 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  :root {
+    color-scheme: dark;
+    --bg:#1f1f22; --bg-elev:#2a2a2e; --card:#2c2c30; --card-hover:#38383d; --card-active:#434349;
+    --fg:#f3f3f5; --fg-2:#c9c9cf; --dim:#9a9aa2;
+    --line:#3f3f45; --line-soft:#303035; --line-strong:#55555d;
+    --accent:#2f6fed; --accent-hover:#4a82f0; --accent-soft:rgba(47,111,237,.26); --accent-ink:#fff;
+    --danger:#ff7b72; --danger-bg:#3a2224; --danger-line:#5b3034;
+    --ok:#4cd08a;
+    --warn-bg:#3a3222; --warn-line:#5c4a28; --warn-fg:#f0d6a8;
+    --info-bg:#22303f; --info-line:#2c4159; --info-fg:#bcd6f5;
+    --menu-bg:#29292e;
+    --scroll-thumb:rgba(255,255,255,.22); --scroll-thumb-hover:rgba(255,255,255,.38);
+    --shadow:0 18px 48px rgba(0,0,0,.55), 0 2px 10px rgba(0,0,0,.35);
+    --radius:10px;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg:#f3f3f3; --bg-elev:#ffffff; --card:#ffffff; --card-hover:#ececec; --card-active:#e0e0e4;
+    --fg:#1b1b1b; --fg-2:#3a3a3a; --dim:#64646b;
+    --line:#d9d9de; --line-soft:#e8e8ec; --line-strong:#b9b9c2;
+    --accent:#0067c0; --accent-hover:#00569f; --accent-soft:rgba(0,103,192,.16);
+    --danger:#c42b1c; --danger-bg:#fde8e8; --danger-line:#f3c4c0;
+    --ok:#0f7b3d;
+    --warn-bg:#fff4d6; --warn-line:#e8d39a; --warn-fg:#6b4e00;
+    --info-bg:#eaf3fd; --info-line:#bcd7f2; --info-fg:#0b4a7a;
+    --menu-bg:#ffffff;
+    --scroll-thumb:rgba(0,0,0,.24); --scroll-thumb-hover:rgba(0,0,0,.42);
+    --shadow:0 18px 44px rgba(0,0,0,.22), 0 2px 8px rgba(0,0,0,.14);
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background:var(--bg); }
+  body {
+    color:var(--fg);
+    font:13px/1.5 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
+    -webkit-user-select:none; user-select:none;
+  }
+  input, textarea { -webkit-user-select:text; user-select:text; }
   #app { height:100%; display:flex; flex-direction:column; }
-  header { padding:12px 14px 10px; border-bottom:1px solid var(--line); flex:none; }
-  .row { display:flex; align-items:center; gap:8px; }
-  .title { font-size:14px; font-weight:600; flex:1; }
+  .hidden { display:none !important; }
   .muted { color:var(--dim); }
+  .spacer { flex:1; }
+
+  /* ---------- 头部 ---------- */
+  header { flex:none; padding:10px 12px 9px; border-bottom:1px solid var(--line-soft); }
+  .hdrow { display:flex; align-items:center; gap:8px; min-height:32px; }
+  .brand { display:flex; align-items:center; gap:9px; flex:1; min-width:0; }
+  .logo { width:22px; height:22px; border-radius:6px; flex:none; }
+  .brandname { font-size:14px; font-weight:600; letter-spacing:.2px; }
+  .hdactions { display:flex; align-items:center; gap:2px; flex:none; }
+  .iconbtn {
+    width:30px; height:30px; padding:0; border-radius:8px; border:1px solid transparent;
+    background:transparent; color:var(--fg-2); display:inline-flex; align-items:center; justify-content:center;
+    cursor:pointer; flex:none;
+  }
+  .iconbtn:hover { background:var(--card-hover); color:var(--fg); }
+  .iconbtn:active { background:var(--card-active); }
+  .iconbtn:focus-visible, button:focus-visible, .switch:focus-visible, .tile:focus-visible {
+    outline:2px solid var(--accent); outline-offset:1px;
+  }
+  .subhead { gap:6px; }
+  .backbtn { width:28px; height:28px; }
+  .subtitle { font-size:14px; font-weight:600; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  /* ---------- 搜索 ---------- */
+  .search { position:relative; display:flex; align-items:center; margin-top:8px; }
+  .search .sico { position:absolute; left:10px; color:var(--dim); pointer-events:none; display:flex; }
+  /* 比下方的通用 input[type=...] 规则更具体，否则 padding 会被 8px 10px 覆盖，
+     导致占位文字压住左侧放大镜图标。 */
+  .search input[type=search] {
+    width:100%; height:34px; padding:0 42px 0 34px; border-radius:8px;
+    border:1px solid var(--line); background:var(--card); color:var(--fg);
+    font:inherit; outline:none; transition:border-color .12s, box-shadow .12s, background .12s;
+  }
+  .search input[type=search]::placeholder { color:var(--dim); }
+  .search input[type=search]:hover { border-color:var(--line-strong); }
+  .search input[type=search]:focus {
+    border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); background:var(--bg-elev);
+  }
+  .search kbd {
+    position:absolute; right:8px; padding:2px 5px; border:1px solid var(--line); border-radius:4px;
+    font:10px/1.2 "Segoe UI",sans-serif; color:var(--dim); pointer-events:none;
+  }
+
+  /* ---------- 主体 ---------- */
+  main {
+    flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:12px;
+    scrollbar-gutter:stable; overscroll-behavior:contain;
+  }
+  main::-webkit-scrollbar { width:10px; }
+  main::-webkit-scrollbar-track { background:transparent; }
+  main::-webkit-scrollbar-thumb {
+    background:var(--scroll-thumb); border:3px solid transparent; background-clip:padding-box; border-radius:8px;
+  }
+  main:hover::-webkit-scrollbar-thumb { background:var(--scroll-thumb-hover); background-clip:padding-box; }
+
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(84px, 1fr)); gap:8px; }
+  .tile {
+    position:relative; display:flex; flex-direction:column; align-items:center; gap:7px;
+    padding:10px 6px 9px; border-radius:10px; border:1px solid transparent;
+    background:transparent; color:var(--fg); cursor:pointer; text-align:center; outline:none;
+    transition:background .12s, border-color .12s, transform .08s;
+  }
+  .tile:hover { background:var(--card); border-color:var(--line-soft); }
+  .tile:active { background:var(--card-hover); transform:scale(.98); }
+  .tile .ico {
+    width:48px; height:48px; border-radius:12px; background:var(--card); border:1px solid var(--line-soft);
+    display:flex; align-items:center; justify-content:center; overflow:hidden; flex:none;
+    font-size:20px; font-weight:600; color:var(--fg-2); position:relative;
+  }
+  .tile .ico img { width:100%; height:100%; object-fit:cover; display:block; }
+  .tile .nm { font-size:12px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tile.add .ico { border-style:dashed; background:transparent; color:var(--dim); }
+  .tile.add:hover .ico { color:var(--accent); border-color:var(--accent); }
+  .dot {
+    position:absolute; top:12px; right:calc(50% - 26px); width:8px; height:8px; border-radius:50%;
+    background:var(--ok); box-shadow:0 0 0 2px var(--bg); z-index:2;
+  }
+  .tile:hover .dot { box-shadow:0 0 0 2px var(--card); }
+
+  .empty { color:var(--dim); text-align:center; padding:34px 12px; line-height:1.8; }
+  .empty b { color:var(--fg-2); font-weight:600; }
+
+  /* ---------- 卡片 / 权限 ---------- */
+  .section { margin:16px 2px 8px; font-size:12px; color:var(--dim); display:flex; align-items:center; gap:8px; }
+  .card { background:var(--card); border:1px solid var(--line-soft); border-radius:var(--radius); padding:12px; }
+  .card + .card { margin-top:10px; }
+  .hint { color:var(--dim); font-size:12px; margin-bottom:9px; line-height:1.65; }
   input[type=text], input[type=search] {
     width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--line);
-    background:var(--card); color:var(--fg); outline:none; -webkit-user-select:text; user-select:text;
+    background:var(--bg-elev); color:var(--fg); font:inherit; outline:none;
+    transition:border-color .12s, box-shadow .12s;
   }
-  input:focus { border-color:var(--accent); }
-  button { font:inherit; color:var(--fg); background:var(--card2); border:1px solid var(--line);
-           border-radius:8px; padding:7px 12px; cursor:pointer; }
-  button:hover { background:#3a3f47; }
-  button.primary { background:var(--accent); border-color:var(--accent); }
-  button.primary:hover { background:#3b7bf5; }
+  input[type=text]:focus, input[type=search]:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+  button {
+    font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line);
+    border-radius:7px; padding:7px 12px; cursor:pointer;
+    transition:background .12s, border-color .12s, color .12s;
+  }
+  button:hover { background:var(--card-hover); }
+  button:active { background:var(--card-active); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+  button.primary:hover { background:var(--accent-hover); border-color:var(--accent-hover); }
   button.ghost { background:transparent; }
-  button.danger { color:#ffb4b4; border-color:#5a3333; background:#3a2323; }
+  button.danger { color:var(--danger); background:var(--danger-bg); border-color:var(--danger-line); }
   button:disabled { opacity:.5; cursor:default; }
-  main { flex:1; overflow-y:auto; padding:10px 12px 16px; }
-  main::-webkit-scrollbar { width:8px; }
-  main::-webkit-scrollbar-thumb { background:#3a3e46; border-radius:4px; }
-  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
-  .tile { position:relative; background:var(--card); border:1px solid var(--line); border-radius:12px;
-          padding:12px 8px 10px; text-align:center; cursor:pointer; }
-  .tile:hover { background:var(--card2); }
-  .tile .ico { width:44px; height:44px; margin:0 auto 6px; border-radius:10px; background:#3a3f47;
-               display:flex; align-items:center; justify-content:center; overflow:hidden;
-               font-size:18px; font-weight:600; color:#cfd3d8; }
-  .tile .ico img { width:100%; height:100%; object-fit:cover; }
-  .tile .nm { font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .dot { position:absolute; top:8px; right:8px; width:8px; height:8px; border-radius:50%;
-         background:var(--ok); box-shadow:0 0 0 2px var(--card); }
-  .tile.add { border-style:dashed; color:var(--dim); }
-  .tile.add .ico { background:transparent; border:1px dashed var(--line); font-size:22px; }
-  .section { margin:14px 0 6px; font-size:12px; color:var(--dim); }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; }
-  .perm { display:flex; gap:10px; align-items:flex-start; padding:9px 0; border-bottom:1px solid var(--line); }
-  .perm:last-child { border-bottom:none; }
-  .perm .grow { flex:1; min-width:0; }
-  .perm .pname { font-weight:600; }
-  .perm .pdesc { color:var(--dim); font-size:12px; margin-top:2px; }
-  .switch { flex:none; width:38px; height:22px; border-radius:11px; background:#454a52; position:relative;
-            cursor:pointer; transition:background .15s; }
-  .switch.on { background:var(--accent); }
-  .switch.lock { background:#3a3f47; cursor:not-allowed; opacity:.7; }
-  .switch::after { content:''; position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%;
-                   background:#fff; transition:left .15s; }
-  .switch.on::after { left:18px; }
-  .badge { font-size:11px; padding:1px 7px; border-radius:8px; border:1px solid var(--line); color:var(--dim); }
-  .badge.ok { color:#bfe9d1; border-color:#2c5a41; background:#1f3329; }
   .btnrow { display:flex; gap:8px; margin-top:12px; }
   .btnrow button { flex:1; }
-  .kv { display:flex; justify-content:space-between; gap:10px; padding:5px 0; font-size:12px; }
+  .perm { display:flex; gap:10px; align-items:flex-start; padding:9px 0; border-bottom:1px solid var(--line-soft); }
+  .perm:last-child { border-bottom:none; }
+  .perm .grow { flex:1; min-width:0; }
+  .perm .pname { font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .perm .pdesc { color:var(--dim); font-size:12px; margin-top:2px; line-height:1.55; }
+  .perm .ops { display:flex; gap:4px; align-items:center; flex:none; }
+  .switch {
+    flex:none; width:38px; height:22px; border-radius:11px; background:var(--card-active);
+    position:relative; cursor:pointer; transition:background .15s; outline:none;
+  }
+  .switch.on { background:var(--accent); }
+  .switch.lock { cursor:not-allowed; opacity:.6; }
+  .switch::after {
+    content:''; position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%;
+    background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.35); transition:left .15s;
+  }
+  .switch.on::after { left:18px; }
+  .badge {
+    font-size:11px; font-weight:500; padding:1px 7px; border-radius:8px;
+    border:1px solid var(--line); color:var(--dim); white-space:nowrap;
+  }
+  .badge.ok { color:var(--ok); border-color:var(--line-soft); background:var(--bg-elev); }
+  .kv { display:flex; justify-content:space-between; gap:12px; padding:5px 0; font-size:12px; }
   .kv .k { color:var(--dim); flex:none; }
-  .kv .v { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .banner { border-radius:10px; padding:9px 11px; font-size:12px; margin-bottom:10px; }
-  .banner.warn { background:#3a3222; border:1px solid #5c4a28; color:#f0d6a8; }
-  .banner.err { background:#3a2323; border:1px solid #5a3333; color:#ffc2c2; }
-  .banner.info { background:#22303f; border:1px solid #2c4159; color:#bcd6f5; }
-  .spinner { width:16px; height:16px; border:2px solid #ffffff33; border-top-color:#fff; border-radius:50%;
-             animation:spin .7s linear infinite; display:inline-block; vertical-align:-3px; }
+  .kv .v { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .banner { border-radius:8px; padding:9px 11px; font-size:12px; margin:10px 0; line-height:1.6; }
+  .banner.warn { background:var(--warn-bg); border:1px solid var(--warn-line); color:var(--warn-fg); }
+  .banner.err { background:var(--danger-bg); border:1px solid var(--danger-line); color:var(--danger); }
+  .banner.info { background:var(--info-bg); border:1px solid var(--info-line); color:var(--info-fg); }
+  .spinner {
+    width:14px; height:14px; border:2px solid transparent; border-top-color:var(--accent);
+    border-right-color:var(--accent); border-radius:50%; animation:spin .7s linear infinite;
+    display:inline-block; vertical-align:-3px;
+  }
   @keyframes spin { to { transform:rotate(360deg); } }
-  .back { cursor:pointer; color:var(--dim); }
-  .back:hover { color:var(--fg); }
-  .hidden { display:none !important; }
-  .menu { position:fixed; z-index:50; background:var(--card2); border:1px solid var(--line); border-radius:10px;
-          padding:4px; min-width:150px; box-shadow:0 8px 24px #0008; }
-  .menu div { padding:7px 10px; border-radius:6px; cursor:pointer; }
-  .menu div:hover { background:#454a52; }
-  .menu div.danger { color:#ffb4b4; }
-  .empty { color:var(--dim); text-align:center; padding:28px 0; }
+
+  /* ---------- 底栏 ---------- */
+  footer {
+    flex:none; display:flex; align-items:center; gap:8px; padding:7px 14px;
+    border-top:1px solid var(--line-soft); font-size:11.5px; color:var(--dim);
+  }
+  footer .ver { margin-left:auto; opacity:.8; }
+
+  /* ---------- 菜单 ---------- */
+  .menu {
+    position:fixed; z-index:200; min-width:196px; max-width:min(320px, calc(100vw - 16px));
+    max-height:calc(100vh - 16px); overflow-y:auto; overscroll-behavior:contain;
+    padding:5px; border-radius:10px; background:var(--menu-bg); border:1px solid var(--line);
+    box-shadow:var(--shadow); animation:pop .09s ease-out; transform-origin:top left;
+  }
+  .menu::-webkit-scrollbar { width:8px; }
+  .menu::-webkit-scrollbar-thumb { background:var(--scroll-thumb); border-radius:4px; }
+  @keyframes pop { from { opacity:0; transform:scale(.97); } to { opacity:1; transform:scale(1); } }
+  .menu .mi {
+    display:flex; align-items:center; gap:8px; padding:7px 10px; border-radius:6px;
+    cursor:pointer; white-space:nowrap; font-size:12.5px; color:var(--fg);
+  }
+  .menu .mi:hover { background:var(--card-hover); }
+  .menu .mi.danger { color:var(--danger); }
+  .menu .mi .check { width:14px; flex:none; text-align:center; color:var(--accent); font-size:12px; }
+  .menu .mi .mico { width:16px; flex:none; display:flex; justify-content:center; color:var(--dim); }
+  .menu .mi.header { color:var(--dim); font-size:11px; padding:5px 10px 2px; cursor:default; }
+  .menu .mi.header:hover { background:transparent; }
+  .menu .sep { height:1px; margin:5px 6px; background:var(--line-soft); }
+
+  /* ---------- 拖拽改尺寸热区 ---------- */
+  #grips { position:fixed; inset:0; z-index:300; pointer-events:none; }
+  .grip { position:fixed; pointer-events:auto; z-index:300; }
+  .g-n { top:0; left:10px; right:10px; height:5px; cursor:n-resize; }
+  .g-s { bottom:0; left:10px; right:10px; height:5px; cursor:s-resize; }
+  .g-e { right:0; top:10px; bottom:10px; width:5px; cursor:e-resize; }
+  .g-w { left:0; top:10px; bottom:10px; width:5px; cursor:w-resize; }
+  .g-ne { top:0; right:0; width:14px; height:14px; cursor:ne-resize; }
+  .g-nw { top:0; left:0; width:14px; height:14px; cursor:nw-resize; }
+  .g-se { bottom:0; right:0; width:14px; height:14px; cursor:se-resize; }
+  .g-sw { bottom:0; left:0; width:14px; height:14px; cursor:sw-resize; }
+
+  @media (max-width: 380px) {
+    .search kbd { display:none; }
+    .search input[type=search] { padding-right:10px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation:none !important; transition:none !important; }
+  }
 </style>
 </head>
 <body>
 <div id="app">
-  <header>
-    <div class="row" id="hd">
-      <div class="title" id="hdTitle">XShell</div>
-      <button class="ghost hidden" id="hdBack">返回</button>
+  <header id="hd">
+    <div class="hdrow" id="listHead">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#407DF7"/><stop offset="1" stop-color="#1D4AD6"/>
+            </linearGradient>
+          </defs>
+          <rect x="1.4" y="1.4" width="29.2" height="29.2" rx="8" fill="url(#brandGrad)"/>
+          <path d="M9.2 10.8 L15.2 16 L9.2 21.2" fill="none" stroke="#fff" stroke-width="3.2"
+                stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M17.8 21.2 L22.8 21.2" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
+        </svg>
+        <span class="brandname">XShell</span>
+      </div>
+      <div class="hdactions">
+        <button class="iconbtn" id="btnInstall" title="安装应用（Ctrl+N）" aria-label="安装应用">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button class="iconbtn" id="btnMore" title="更多（右键也可打开菜单）" aria-label="更多">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="3.2" cy="8" r="1.25" fill="currentColor"/>
+            <circle cx="8" cy="8" r="1.25" fill="currentColor"/>
+            <circle cx="12.8" cy="8" r="1.25" fill="currentColor"/>
+          </svg>
+        </button>
+      </div>
     </div>
-    <div id="searchWrap" style="margin-top:10px">
-      <input type="search" id="search" placeholder="搜索应用…">
+    <div class="hdrow subhead hidden" id="subHead">
+      <button class="iconbtn backbtn" id="hdBack" title="返回" aria-label="返回">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M10.5 3.5 L6 8 L10.5 12.5" fill="none" stroke="currentColor" stroke-width="1.7"
+                stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <div class="subtitle" id="hdTitle">XShell</div>
+    </div>
+    <div class="search hidden" id="searchWrap">
+      <span class="sico" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 16 16">
+          <circle cx="7" cy="7" r="4.4" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M10.4 10.4 L14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <input type="search" id="search" placeholder="搜索应用…" autocomplete="off" spellcheck="false" aria-label="搜索应用">
+      <kbd>Ctrl F</kbd>
     </div>
   </header>
   <main id="main"></main>
+  <footer>
+    <span id="stats">—</span>
+    <span class="spacer"></span>
+    <span class="ver" id="ver"></span>
+  </footer>
 </div>
+<div id="grips"></div>
 
 <script>
 (function () {
-  var state = { view: 'list', apps: [], current: null, manifest: null, q: '',
-                reqDirs: [], update: null };
+  var state = {
+    view: 'list', apps: [], current: null, manifest: null, q: '',
+    reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '0.1',
+    autostart: false
+  };
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
     return ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[c]; }); };
-  function host(cmd, args) { return window.xshellHost.call(cmd, args); }
-  function show(id) { $('hdTitle').textContent = id; }
+  function host(cmd, args) {
+    if (!window.xshellHost) { return Promise.reject({ code: 'EIO', message: '壳通道未就绪' }); }
+    return window.xshellHost.call(cmd, args || {});
+  }
+  // 一些「尽力而为」的 UI 命令（拖动 / 改尺寸 / 收起自身）失败时不应打断交互，
+  // 但也不能静默吞掉，留一条 console 记录便于现场排查。
+  function softFail(e) {
+    if (window.console && console.warn) {
+      console.warn('[xshell]', (e && (e.message || e.code)) || e);
+    }
+  }
+
+  // ---------- 主题 ----------
+  // 不依赖 WebView2 的 set_theme 是否生效：壳把偏好推给页面，页面自己决定 data-theme。
+  var mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+  function applyColorScheme() {
+    var effective = state.theme === 'auto'
+      ? ((mq && mq.matches) ? 'light' : 'dark')
+      : state.theme;
+    document.documentElement.setAttribute('data-theme', effective);
+  }
+  if (mq) {
+    if (mq.addEventListener) { mq.addEventListener('change', applyColorScheme); }
+    else if (mq.addListener) { mq.addListener(applyColorScheme); }
+  }
+  applyColorScheme();
 
   // ---------- 视图切换 ----------
   function setView(v) {
     state.view = v;
-    $('hdBack').classList.toggle('hidden', v === 'list');
-    $('searchWrap').classList.toggle('hidden', v !== 'list');
+    var isList = v === 'list';
+    $('listHead').classList.toggle('hidden', !isList);
+    $('searchWrap').classList.toggle('hidden', !isList);
+    $('subHead').classList.toggle('hidden', isList);
     closeMenu();
   }
 
   // ---------- 列表 ----------
+  // 没有 icon 的应用用「窗口」占位，而不是首字母——避免 XShell 之类的名字被误读成叉号。
+  var FALLBACK_ICON =
+    '<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/>' +
+    '<path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.6"/>' +
+    '</svg>';
   function tileHtml(a) {
-    var ico = a.icon ? '<img src="' + esc(a.icon) + '" alt="">'
-                     : esc((a.name || '?').slice(0, 1).toUpperCase());
-    var dot = a.running ? '<div class="dot"></div>' : '';
-    return '<div class="tile" data-id="' + esc(a.app_id) + '">' + dot +
-             '<div class="ico">' + ico + '</div>' +
-             '<div class="nm" title="' + esc(a.name) + '">' + esc(a.name) + '</div>' +
-           '</div>';
+    var ico = a.icon ? '<img src="' + esc(a.icon) + '" alt="">' : FALLBACK_ICON;
+    var dot = a.running ? '<span class="dot" title="运行中"></span>' : '';
+    return '<button class="tile" type="button" data-id="' + esc(a.app_id) + '" title="' +
+             esc(a.name) + '\n' + esc(a.origin) + '">' +
+             dot + '<span class="ico">' + ico + '</span>' +
+             '<span class="nm">' + esc(a.name) + '</span>' +
+           '</button>';
+  }
+  function visibleApps() {
+    var q = state.q.trim().toLowerCase();
+    if (!q) { return state.apps; }
+    return state.apps.filter(function (a) {
+      return (a.name || '').toLowerCase().indexOf(q) >= 0
+          || (a.origin || '').toLowerCase().indexOf(q) >= 0;
+    });
   }
   function renderList() {
     setView('list');
-    $('hdTitle').textContent = 'XShell';
-    var q = state.q.trim().toLowerCase();
-    var apps = state.apps.filter(function (a) {
-      return !q || (a.name || '').toLowerCase().indexOf(q) >= 0
-                || (a.origin || '').toLowerCase().indexOf(q) >= 0;
-    });
+    var apps = visibleApps();
+    var running = 0;
+    state.apps.forEach(function (a) { if (a.running) { running++; } });
+    $('stats').textContent = state.apps.length
+      ? state.apps.length + ' 个应用' + (running ? ' · ' + running + ' 个运行中' : '')
+      : '还没有安装应用';
     var html = '<div class="grid">';
-    html += '<div class="tile add" id="addTile"><div class="ico">+</div><div class="nm">安装应用</div></div>';
+    html += '<button class="tile add" type="button" id="addTile" title="安装应用">' +
+              '<span class="ico">+</span><span class="nm">安装应用</span></button>';
     for (var i = 0; i < apps.length; i++) { html += tileHtml(apps[i]); }
     html += '</div>';
-    if (state.apps.length === 0) {
-      html += '<div class="empty">还没有安装任何应用<br>点击「安装应用」以 URL 添加一个 PWA</div>';
+    if (!state.apps.length) {
+      html += '<div class="empty"><b>欢迎使用 XShell</b><br>点击「安装应用」，用 URL 添加一个 PWA。<br>' +
+              '应用只是远程页面，权限逐项审批、卸载零残留。</div>';
+    } else if (!apps.length) {
+      html += '<div class="empty">没有匹配「' + esc(state.q) + '」的应用</div>';
     }
     $('main').innerHTML = html;
     $('addTile').onclick = function () { renderInstall(); };
     var tiles = $('main').querySelectorAll('.tile[data-id]');
     for (var j = 0; j < tiles.length; j++) {
       (function (el) {
-        el.onclick = function (e) {
-          if (e.button !== 0) { return; }
-          openApp(el.getAttribute('data-id'));
-        };
-        el.oncontextmenu = function (e) {
-          e.preventDefault();
-          showAppMenu(e.clientX, e.clientY, el.getAttribute('data-id'));
-        };
+        el.onclick = function () { openApp(el.getAttribute('data-id')); };
       })(tiles[j]);
     }
   }
   function refresh() {
-    host('apps.list', {}).then(function (r) {
+    return host('apps.list', {}).then(function (r) {
       state.apps = r.apps || [];
       if (state.view === 'list') { renderList(); }
     }).catch(function (e) { toastErr(e); });
   }
   function openApp(appId) {
-    host('apps.open', { app_id: appId }).then(function () {
+    return host('apps.open', { app_id: appId }).then(function () {
       state.apps.forEach(function (a) { if (a.app_id === appId) { a.running = true; } });
+      renderList();
     }).catch(function (e) { toastErr(e); });
   }
 
   // ---------- 右键菜单 ----------
   var menuEl = null;
   function closeMenu() { if (menuEl) { menuEl.remove(); menuEl = null; } }
-  function showAppMenu(x, y, appId) {
+  function openMenu(items, x, y) {
     closeMenu();
-    var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
     var m = document.createElement('div');
     m.className = 'menu';
-    m.innerHTML =
-      '<div data-a="open">打开</div>' +
-      '<div data-a="perms">权限详情</div>' +
-      '<div data-a="update">检查更新 / 权限变更</div>' +
-      (a.running ? '<div data-a="stop">结束运行</div>' : '') +
-      '<div data-a="uninstall" class="danger">卸载删除</div>';
-    m.style.left = Math.min(x, window.innerWidth - 160) + 'px';
-    m.style.top = Math.min(y, window.innerHeight - 150) + 'px';
+    m.setAttribute('role', 'menu');
+    items.forEach(function (it) {
+      if (it.sep) {
+        var s = document.createElement('div'); s.className = 'sep'; m.appendChild(s); return;
+      }
+      if (it.header) {
+        var h = document.createElement('div'); h.className = 'mi header'; h.textContent = it.label;
+        m.appendChild(h); return;
+      }
+      var d = document.createElement('div');
+      d.className = 'mi' + (it.danger ? ' danger' : '');
+      d.setAttribute('role', 'menuitem');
+      var check = it.checked ? '<span class="check">✓</span>' : '<span class="check"></span>';
+      d.innerHTML = check + (it.icon ? '<span class="mico">' + it.icon + '</span>' : '') +
+                    '<span>' + esc(it.label) + '</span>';
+      d.onclick = function (ev) { ev.stopPropagation(); closeMenu(); if (it.action) { it.action(); } };
+      m.appendChild(d);
+    });
     document.body.appendChild(m);
+    var r = m.getBoundingClientRect();
+    var px = Math.max(8, Math.min(x, window.innerWidth - r.width - 8));
+    var py = Math.max(8, Math.min(y, window.innerHeight - r.height - 8));
+    m.style.left = px + 'px';
+    m.style.top = py + 'px';
     menuEl = m;
-    m.onclick = function (e) {
-      var act = e.target.getAttribute('data-a');
-      if (!act) { return; }
-      closeMenu();
-      if (act === 'open') { openApp(appId); }
-      else if (act === 'perms') { renderPerms(appId); }
-      else if (act === 'update') {
-        host('apps.check_update', { app_id: appId }).then(function () {
-          toastInfo('正在检查 manifest 更新…');
-        }).catch(function (e) { toastErr(e); });
-      }
-      else if (act === 'stop') { host('apps.stop', { app_id: appId }).then(refresh); }
-      else if (act === 'uninstall') {
-        if (confirm('卸载该应用？将删除其权限、目录数据与本地存储分区，且不可恢复。')) {
-          host('apps.uninstall', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
-        }
-      }
-    };
   }
-  document.addEventListener('mousedown', function (e) { if (menuEl && !menuEl.contains(e.target)) { closeMenu(); } });
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { closeMenu(); } });
-  window.addEventListener('blur', closeMenu);
+  function showAppMenu(x, y, appId) {
+    var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
+    var items = [
+      { label: '打开', action: function () { openApp(appId); } },
+      { label: '权限与目录', action: function () { renderPerms(appId); } },
+      { label: '检查 manifest 更新', action: function () {
+          host('apps.check_update', { app_id: appId }).then(function () {
+            toastInfo('正在检查 manifest 更新…');
+          }).catch(function (e) { toastErr(e); });
+        } },
+      { sep: true },
+      a.running ? { label: '结束运行', action: function () {
+          host('apps.stop', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
+        } } : null,
+      { label: '卸载…', danger: true, action: function () {
+          if (window.confirm('卸载该应用？将删除其权限、目录数据与本地存储分区，且不可恢复。')) {
+            host('apps.uninstall', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
+          }
+        } }
+    ].filter(Boolean);
+    openMenu(items, x, y);
+  }
+  function showShellMenu(x, y) {
+    var size = function (preset) {
+      return function () { host('panel.set_size', { preset: preset }).catch(function (e) { toastErr(e); }); };
+    };
+    var theme = function (t) {
+      return function () {
+        host('panel.set_theme', { theme: t }).then(function () {
+          state.theme = t;
+          toastInfo('主题已切换：' + ({ auto:'跟随系统', dark:'深色', light:'浅色' })[t]);
+        }).catch(function (e) { toastErr(e); });
+      };
+    };
+    openMenu([
+      { label: '刷新', action: refresh },
+      { label: '安装应用…', action: renderInstall },
+      { sep: true },
+      { label: '主题', header: true },
+      { label: '跟随系统', checked: state.theme === 'auto', action: theme('auto') },
+      { label: '深色', checked: state.theme === 'dark', action: theme('dark') },
+      { label: '浅色', checked: state.theme === 'light', action: theme('light') },
+      { label: '面板尺寸', header: true },
+      { label: '紧凑', action: size('compact') },
+      { label: '标准', action: size('standard') },
+      { label: '宽敞', action: size('wide') },
+      { sep: true },
+      { label: '开机自动启动', checked: state.autostart, action: function () { setAutostart(!state.autostart); } },
+      { sep: true },
+      { label: '打开数据目录', action: function () { host('shell.open_data_root', {}).catch(function (e) { toastErr(e); }); } },
+      { label: '关于 XShell', action: function () { host('shell.about', {}).catch(function (e) { toastErr(e); }); } },
+      { label: '退出 XShell', danger: true, action: function () { host('shell.quit', {}).catch(function (e) { toastErr(e); }); } }
+    ], x, y);
+  }
+  // 开机自启：只写当前用户的 Run 项，勾选状态以壳的注册表复核结果为准。
+  function setAutostart(want) {
+    return host('shell.set_autostart', { enabled: !!want }).then(function (r) {
+      state.autostart = !!(r && r.enabled);
+      toastInfo(state.autostart ? '已开启开机自动启动' : '已关闭开机自动启动');
+    }).catch(function (e) { toastErr(e); });
+  }
+  document.addEventListener('mousedown', function (e) {
+    if (menuEl && !menuEl.contains(e.target)) { closeMenu(); }
+  }, true);
+  document.addEventListener('contextmenu', function (e) {
+    if (e.target.closest('input, textarea')) { return; } // 文本框保留系统粘贴菜单
+    e.preventDefault();
+    if (e.target.closest('.menu')) { return; }
+    var tile = e.target.closest('.tile[data-id]');
+    if (tile) { showAppMenu(e.clientX, e.clientY, tile.getAttribute('data-id')); }
+    else { showShellMenu(e.clientX, e.clientY); }
+  });
+  $('main').addEventListener('scroll', closeMenu, { passive: true });
 
   // ---------- 安装 ----------
   function renderInstall() {
@@ -221,17 +537,16 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     state.reqDirs = [];
     $('main').innerHTML =
       '<div class="card">' +
-        '<div class="muted" style="margin-bottom:8px">输入 PWA 的 URL（含 Web App Manifest），壳只解析 manifest，不会执行应用代码。</div>' +
+        '<div class="hint">输入 PWA 的 URL（含 Web App Manifest）。壳只解析 manifest，' +
+        '不会执行应用代码，也不会把应用打包到本地。</div>' +
         '<input type="text" id="url" placeholder="https://example.com/app" autofocus>' +
-        '<div class="btnrow">' +
-          '<button class="primary" id="fetch">获取信息</button>' +
-          '<button id="cancel">取消</button>' +
-        '</div>' +
-        '<div id="instMsg" style="margin-top:10px"></div>' +
+        '<div class="btnrow"><button class="primary" id="fetch">获取信息</button>' +
+        '<button id="cancel">取消</button></div>' +
+        '<div id="instMsg"></div>' +
       '</div>' +
       '<div id="instDetail"></div>';
     $('url').focus();
-    $('cancel').onclick = function () { host('install.cancel', {}); renderList(); };
+    $('cancel').onclick = function () { host('install.cancel', {}).catch(softFail); renderList(); };
     $('fetch').onclick = doFetch;
     $('url').onkeydown = function (e) { if (e.key === 'Enter') { doFetch(); } };
   }
@@ -249,41 +564,47 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     state.manifest = m;
     var container = document.getElementById('instDetail');
     if (!container) { return; }
-    var html = '<div class="card" style="margin-top:12px">' +
-      '<div class="row"><div class="ico" style="width:40px;height:40px;border-radius:10px;background:#3a3f47;' +
-      'display:flex;align-items:center;justify-content:center;overflow:hidden">' +
-      (m.icon ? '<img src="' + esc(m.icon) + '" style="width:100%;height:100%;object-fit:cover">'
-              : esc((m.name || '?').slice(0, 1))) + '</div>' +
-      '<div style="flex:1;min-width:0"><div style="font-weight:600">' + esc(m.name) + '</div>' +
-      '<div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis">' + esc(m.origin) + '</div></div>' +
-      '<div class="kv"><span class="k">Manifest</span><span class="v">' + esc(m.manifest_url || '') + '</span></div>' +
-      (m.min_shell_version ? '<div class="kv"><span class="k">最低壳版本</span><span class="v">' + esc(m.min_shell_version) + '</span></div>' : '') +
-      '</div>';
+    var ico = m.icon ? '<img src="' + esc(m.icon) + '" alt="">' : FALLBACK_ICON;
+    var html = '<div class="card">' +
+      '<div class="row" style="display:flex;align-items:center;gap:10px">' +
+        '<span class="ico" style="width:42px;height:42px;border-radius:11px;background:var(--bg-elev);' +
+        'border:1px solid var(--line-soft);display:flex;align-items:center;justify-content:center;overflow:hidden;flex:none;font-size:18px;font-weight:600">' +
+        ico + '</span>' +
+        '<span style="flex:1;min-width:0"><span style="font-weight:600;display:block;overflow:hidden;' +
+        'text-overflow:ellipsis;white-space:nowrap">' + esc(m.name) + '</span>' +
+        '<span class="muted" style="font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;' +
+        'white-space:nowrap">' + esc(m.origin) + '</span></span>' +
+      '</div>' +
+      '<div style="margin-top:8px">' +
+        '<div class="kv"><span class="k">Manifest</span><span class="v">' + esc(m.manifest_url || '') + '</span></div>' +
+        (m.min_shell_version ? '<div class="kv"><span class="k">最低壳版本</span><span class="v">' +
+          esc(m.min_shell_version) + '</span></div>' : '') +
+      '</div></div>';
     if (m.unknown_perms && m.unknown_perms.length) {
-      html += '<div class="banner warn" style="margin-top:10px">以下权限本版壳不识别，已忽略：' +
-              esc(m.unknown_perms.join('、')) + '</div>';
+      html += '<div class="banner warn">以下权限本版壳不识别，已忽略：' + esc(m.unknown_perms.join('、')) + '</div>';
     }
     html += '<div class="section">申请权限（可逐项批准）</div>';
     if (!m.declared_perms || !m.declared_perms.length) {
-      html += '<div class="muted">该应用未声明任何期望权限，将以基线权限运行。</div>';
+      html += '<div class="card muted" style="font-size:12px">该应用未声明任何期望权限，将以基线权限运行。</div>';
     } else {
+      html += '<div class="card">';
       for (var i = 0; i < m.declared_perms.length; i++) {
         var p = m.declared_perms[i];
         html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p) + '</div>' +
                 '<div class="pdesc">' + esc(m.descs[p] || '') + '</div></div>' +
-                '<div class="switch on" data-perm="' + esc(p) + '"></div></div>';
+                '<div class="switch on" tabindex="0" role="switch" aria-checked="true" data-perm="' + esc(p) + '"></div></div>';
       }
+      html += '</div>';
     }
-    html += '</div>';
     var needsDirs = m.declared_perms && m.declared_perms.indexOf('fs.dir.request') >= 0;
     if (needsDirs) {
       html += '<div class="section">申请共享目录（可选，目录由壳在 Data Root 下创建）</div>' +
-              '<div class="card"><div class="row">' +
+              '<div class="card"><div class="row" style="display:flex;gap:8px">' +
               '<input type="text" id="reqSlug" placeholder="目录名，如 music" style="flex:1">' +
               '<button id="reqAdd">添加</button></div>' +
               '<div id="reqDirs"></div></div>';
     }
-    html += '<div class="card" style="margin-top:12px"><div class="muted" style="font-size:12px">' +
+    html += '<div class="card" style="margin-top:10px"><div class="muted" style="font-size:12px">' +
             '基线权限（免审批）：渲染自己的受控窗口、读写应用私有目录、私域快存。</div></div>';
     html += '<div class="btnrow"><button class="primary" id="doInstall">安装</button>' +
             '<button id="cancel2">取消</button></div>';
@@ -291,7 +612,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 
     var sws = container.querySelectorAll('.switch[data-perm]');
     for (var k = 0; k < sws.length; k++) {
-      (function (el) { el.onclick = function () { el.classList.toggle('on'); }; })(sws[k]);
+      (function (el) {
+        var toggle = function () {
+          var on = !el.classList.contains('on');
+          el.classList.toggle('on', on);
+          el.setAttribute('aria-checked', on ? 'true' : 'false');
+        };
+        el.onclick = toggle;
+        el.onkeydown = function (e) { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } };
+      })(sws[k]);
     }
     if (needsDirs) {
       paintReqDirs();
@@ -322,7 +651,6 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var approved = [];
       var on = container.querySelectorAll('.switch[data-perm].on');
       for (var t = 0; t < on.length; t++) { approved.push(on[t].getAttribute('data-perm')); }
-      // 只有获批 fs.dir.request 时才带上申请目录（§6.5-3）。
       var dirs = approved.indexOf('fs.dir.request') >= 0 ? state.reqDirs.slice() : [];
       $('doInstall').disabled = true;
       host('install.commit', { approved: approved, dirs: dirs }).catch(function (e) {
@@ -330,7 +658,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         toastErr(e);
       });
     };
-    $('cancel2').onclick = function () { host('install.cancel', {}); renderList(); };
+    $('cancel2').onclick = function () { host('install.cancel', {}).catch(softFail); renderList(); };
   }
 
   function paintReqDirs() {
@@ -345,8 +673,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var d = state.reqDirs[i];
       html += '<div class="perm"><div class="grow"><div class="pname">shared/' + esc(d.slug) +
               ' <span class="badge">' + esc(d.mode) + '</span></div></div>' +
-              '<button class="ghost" data-mode="' + i + '">' + (d.mode === 'rw' ? '改只读' : '改读写') + '</button>' +
-              '<button class="ghost" data-rm="' + i + '">移除</button></div>';
+              '<div class="ops"><button class="ghost" data-mode="' + i + '">' +
+              (d.mode === 'rw' ? '改只读' : '改读写') + '</button>' +
+              '<button class="ghost" data-rm="' + i + '">移除</button></div></div>';
     }
     box.innerHTML = html;
     var btns = box.querySelectorAll('button[data-mode]');
@@ -389,15 +718,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     html += '</div>';
     html += '<div class="section">批准权限（仅可批准 manifest 已声明的）</div>';
     if (!m.declared_perms || !m.declared_perms.length) {
-      html += '<div class="muted">该应用未声明任何期望权限。</div>';
+      html += '<div class="card muted" style="font-size:12px">该应用未声明任何期望权限。</div>';
     } else {
+      html += '<div class="card">';
       for (var i = 0; i < m.declared_perms.length; i++) {
         var p = m.declared_perms[i];
         var on = (currentGrants || []).indexOf(p) >= 0;
         html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p) + '</div>' +
                 '<div class="pdesc">' + esc(m.descs[p] || '') + '</div></div>' +
-                '<div class="switch' + (on ? ' on' : '') + '" data-perm="' + esc(p) + '"></div></div>';
+                '<div class="switch' + (on ? ' on' : '') + '" tabindex="0" role="switch" aria-checked="' +
+                (on ? 'true' : 'false') + '" data-perm="' + esc(p) + '"></div></div>';
       }
+      html += '</div>';
     }
     html += '<div class="btnrow"><button class="primary" id="doUpdate">应用更新</button>' +
             '<button id="cancelUpd">暂不更新</button></div>';
@@ -405,7 +737,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 
     var sws = $('main').querySelectorAll('.switch[data-perm]');
     for (var k = 0; k < sws.length; k++) {
-      (function (el) { el.onclick = function () { el.classList.toggle('on'); }; })(sws[k]);
+      (function (el) {
+        var toggle = function () {
+          var on = !el.classList.contains('on');
+          el.classList.toggle('on', on);
+          el.setAttribute('aria-checked', on ? 'true' : 'false');
+        };
+        el.onclick = toggle;
+        el.onkeydown = function (e) { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } };
+      })(sws[k]);
     }
     $('doUpdate').onclick = function () {
       var approved = [];
@@ -417,7 +757,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         toastErr(e);
       });
     };
-    $('cancelUpd').onclick = function () { host('install.cancel', {}); renderList(); };
+    $('cancelUpd').onclick = function () { host('install.cancel', {}).catch(softFail); renderList(); };
   }
 
   // ---------- 权限详情 ----------
@@ -440,8 +780,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
                 : (p.declared ? '<span class="badge">已声明</span>' : '<span class="badge">未声明</span>');
         html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p.perm) + ' ' + tag + '</div>' +
                 '<div class="pdesc">' + esc(p.desc) + '</div></div>' +
-                '<div class="' + sw + '" data-perm="' + esc(p.perm) + '" data-declared="' + (p.declared ? 1 : 0) +
-                '" data-baseline="' + (p.baseline ? 1 : 0) + '"></div></div>';
+                '<div class="' + sw + '" tabindex="0" role="switch" data-perm="' + esc(p.perm) + '" data-declared="' +
+                (p.declared ? 1 : 0) + '" data-baseline="' + (p.baseline ? 1 : 0) + '"></div></div>';
       }
       html += '</div>';
       html += '<div class="section">目录授权（均在 Data Root 内）</div><div class="card" id="dirsBox"></div>';
@@ -454,7 +794,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         (function (el) {
           if (el.getAttribute('data-baseline') === '1') { return; }
           if (el.getAttribute('data-declared') !== '1') { return; }
-          el.onclick = function () {
+          var toggle = function () {
             var perm = el.getAttribute('data-perm');
             var on = !el.classList.contains('on');
             host('apps.set_perm', { app_id: appId, perm: perm, granted: on }).then(function () {
@@ -462,10 +802,12 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
               if (perm === 'fs.dir.request') { reloadPerms(appId); }
             }).catch(function (e) { toastErr(e); });
           };
+          el.onclick = toggle;
+          el.onkeydown = function (e) { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } };
         })(sws[k]);
       }
       $('revokeAll').onclick = function () {
-        if (!confirm('撤销该应用全部期望权限与申请型目录？')) { return; }
+        if (!window.confirm('撤销该应用全部期望权限与申请型目录？')) { return; }
         host('apps.revoke_all', { app_id: appId }).then(function () { reloadPerms(appId); })
           .catch(function (e) { toastErr(e); });
       };
@@ -499,7 +841,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
               ' <span class="badge">' + esc(d.mode) + '</span></div>' +
               '<div class="pdesc">' + esc(d.rel_path) + '</div></div>' + rm + '</div>';
     }
-    html += '<div class="row" style="margin-top:10px">' +
+    html += '<div class="row" style="display:flex;gap:8px;margin-top:10px">' +
             '<input type="text" id="slugInput" placeholder="新目录名，如 music" style="flex:1">' +
             '<button id="addDir">添加</button></div>';
     box.innerHTML = html;
@@ -525,41 +867,207 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     }
   }
 
-  // ---------- 工具 ----------
+  // ---------- 提示 ----------
   function toastErr(e) {
     toastBanner('err', (e && (e.message || e.code)) || '操作失败');
   }
   function toastInfo(msg) { toastBanner('info', msg); }
   function toastBanner(kind, msg) {
+    var main = $('main');
+    if (!main) { return; }
     var banner = document.createElement('div');
     banner.className = 'banner ' + kind;
     banner.style.margin = '10px 0';
     banner.textContent = msg;
-    var main = $('main');
     main.insertBefore(banner, main.firstChild);
     setTimeout(function () { banner.remove(); }, 4000);
   }
-
-  // 安全提示（导航拦截等）：固定在面板顶部，不随视图切换丢失。
   function showAlert(msg) {
     var old = document.getElementById('alertBar');
     if (old) { old.remove(); }
     var bar = document.createElement('div');
     bar.id = 'alertBar';
     bar.className = 'banner warn';
-    bar.style.cssText = 'position:fixed;left:10px;right:10px;top:10px;z-index:80;' +
-                        'box-shadow:0 8px 24px #0007;';
+    bar.style.cssText = 'position:fixed;left:10px;right:10px;top:10px;z-index:400;' +
+                        'box-shadow:var(--shadow);margin:0;';
     bar.textContent = msg;
+    bar.onclick = function () { bar.remove(); };
     document.body.appendChild(bar);
     setTimeout(function () { bar.remove(); }, 8000);
   }
 
-  $('search').oninput = function () { state.q = $('search').value; renderList(); };
-  $('hdBack').onclick = function () { host('install.cancel', {}); renderList(); };
+  // ---------- 拖动窗口 / 改尺寸 ----------
+  function setSide(side, grips) {
+    state.side = side || 'bottom';
+    var allowed = grips || {
+      bottom: ['n','w','e','nw','ne'],
+      top:    ['s','w','e','sw','se'],
+      left:   ['e','n','s','ne','se'],
+      right:  ['w','n','s','nw','sw']
+    }[state.side] || ['n','s','e','w','ne','nw','se','sw'];
+    var box = $('grips');
+    box.innerHTML = '';
+    allowed.forEach(function (d) {
+      var g = document.createElement('div');
+      g.className = 'grip g-' + d;
+      g.setAttribute('data-dir', d);
+      box.appendChild(g);
+    });
+  }
+  var rz = null;
+  function onRzMove(e) {
+    if (!rz) { return; }
+    rz.dx = e.screenX - rz.sx;
+    rz.dy = e.screenY - rz.sy;
+    if (rz.raf) { return; }
+    rz.raf = requestAnimationFrame(function () {
+      rz.raf = 0;
+      if (!rz) { return; }
+      host('panel.resize_move', { dx: rz.dx, dy: rz.dy }).catch(softFail);
+    });
+  }
+  function onRzEnd() {
+    if (!rz) { return; }
+    if (rz.raf) { cancelAnimationFrame(rz.raf); }
+    rz = null;
+    window.removeEventListener('pointermove', onRzMove);
+    window.removeEventListener('pointerup', onRzEnd);
+    window.removeEventListener('pointercancel', onRzEnd);
+    host('panel.resize_end', {}).catch(softFail);
+  }
+  $('grips').addEventListener('pointerdown', function (e) {
+    var grip = e.target.closest('.grip');
+    if (!grip || e.button !== 0) { return; }
+    e.preventDefault();
+    rz = { dir: grip.getAttribute('data-dir'), sx: e.screenX, sy: e.screenY, dx: 0, dy: 0, raf: 0 };
+    try { grip.setPointerCapture(e.pointerId); } catch (err) { softFail(err); }
+    window.addEventListener('pointermove', onRzMove);
+    window.addEventListener('pointerup', onRzEnd);
+    window.addEventListener('pointercancel', onRzEnd);
+    host('panel.resize_start', { dir: rz.dir }).catch(softFail);
+  });
+
+  // 头部空白处按住可拖动窗口（按钮 / 输入框除外）。
+  $('hd').addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) { return; }
+    if (e.target.closest('button, input, kbd, .tile, .menu, .search')) { return; }
+    host('panel.drag_start', {}).catch(softFail);
+  });
+
+  // ---------- 键盘 ----------
+  function focusableTiles() {
+    return Array.prototype.slice.call(document.querySelectorAll('.tile'));
+  }
+  function moveTileFocus(dir) {
+    var tiles = focusableTiles();
+    if (!tiles.length) { return; }
+    var cur = document.activeElement;
+    if (!cur || !cur.classList || !cur.classList.contains('tile')) { tiles[0].focus(); return; }
+    var cr = cur.getBoundingClientRect();
+    var cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
+    var best = null, bestScore = Infinity;
+    for (var i = 0; i < tiles.length; i++) {
+      var t = tiles[i];
+      if (t === cur) { continue; }
+      var r = t.getBoundingClientRect();
+      var dx = (r.left + r.width / 2) - cx;
+      var dy = (r.top + r.height / 2) - cy;
+      var ok = dir === 'left' ? dx < -4 : dir === 'right' ? dx > 4
+             : dir === 'up' ? dy < -4 : dy > 4;
+      if (!ok) { continue; }
+      var score = (dir === 'left' || dir === 'right')
+        ? Math.abs(dx) + Math.abs(dy) * 2.4
+        : Math.abs(dy) + Math.abs(dx) * 2.4;
+      if (score < bestScore) { bestScore = score; best = t; }
+    }
+    if (best) { best.focus(); }
+  }
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      if (menuEl) { closeMenu(); return; }
+      if (state.view !== 'list') {
+        host('install.cancel', {}).catch(softFail);
+        renderList();
+        return;
+      }
+      var s = $('search');
+      if (document.activeElement === s && s.value) {
+        s.value = ''; state.q = ''; renderList(); return;
+      }
+      host('panel.hide', {}).catch(softFail);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      if (state.view !== 'list') { return; }
+      e.preventDefault(); $('search').focus(); $('search').select(); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+      e.preventDefault(); renderInstall(); return;
+    }
+    if (e.target && e.target.id === 'search' && e.key === 'Enter') {
+      var apps = visibleApps();
+      if (apps.length) { openApp(apps[0].app_id); }
+      return;
+    }
+    if (e.target && e.target.id === 'search' && e.key === 'ArrowDown') {
+      e.preventDefault();
+      var tiles = focusableTiles();
+      if (tiles.length) { tiles[0].focus(); }
+      return;
+    }
+    var cur = document.activeElement;
+    if (cur && cur.classList && cur.classList.contains('tile')) {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); moveTileFocus('left'); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); moveTileFocus('right'); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); moveTileFocus('up'); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); moveTileFocus('down'); }
+      else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); cur.click(); }
+      else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        e.preventDefault();
+        var r = cur.getBoundingClientRect();
+        if (cur.getAttribute('data-id')) {
+          showAppMenu(r.left + 8, r.top + 8, cur.getAttribute('data-id'));
+        }
+      }
+    }
+  });
+  window.addEventListener('blur', closeMenu);
+
+  // ---------- 静态按钮 ----------
+  $('btnInstall').onclick = function () { renderInstall(); };
+  $('btnMore').onclick = function (e) {
+    var r = e.currentTarget.getBoundingClientRect();
+    showShellMenu(r.right - 200, r.bottom + 4);
+  };
+  $('hdBack').onclick = function () {
+    if (state.view === 'list') { return; }
+    host('install.cancel', {}).catch(softFail);
+    renderList();
+  };
+  $('search').oninput = function () {
+    state.q = $('search').value;
+    if (state.view === 'list') { renderList(); }
+  };
+  $('searchWrap').addEventListener('click', function (e) {
+    if (e.target.closest('.sico')) { $('search').focus(); }
+  });
 
   // 内核 → 面板 的推送入口
   window.xshellPanel = {
-    onShow: function () { refresh(); },
+    onShow: function (o) {
+      o = o || {};
+      setSide(o.side || state.side, o.grips);
+      if (o.theme) { state.theme = o.theme; }
+      if (o.version) { state.version = o.version; $('ver').textContent = 'XShell v' + o.version; }
+      // 自启状态可能被托盘菜单或其他入口改过：每次打开都按壳给的实际状态回填。
+      state.autostart = !!o.autostart;
+      applyColorScheme();
+      // 每次重新打开都回到主页，不保留上次的搜索词与权限 / 安装子页。
+      $('search').value = '';
+      state.q = '';
+      renderList();
+      refresh();
+    },
     refresh: function () { if (state.view === 'list') { refresh(); } },
     startInstall: function () { renderInstall(); },
     onManifest: function (m) {
@@ -571,16 +1079,19 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var f = document.getElementById('fetch');
       if (f) { f.disabled = false; }
     },
-    onInstalled: function () { renderList(); refresh(); },
+    onInstalled: function () { renderList(); refresh(); toastInfo('应用已安装。'); },
     onUpdateAvailable: function (m, appId, currentGrants) {
       renderUpdate(m, appId, currentGrants);
     },
     onUpdateNone: function () { renderList(); refresh(); toastInfo('已是最新 manifest，无权限变化。'); },
     onUpdateError: function (msg) { toastErr({ message: msg }); },
     onUpdated: function () { renderList(); refresh(); toastInfo('应用信息已更新。'); },
+    onTheme: function (theme) { state.theme = theme || 'auto'; applyColorScheme(); },
     onAlert: function (msg) { showAlert(msg); }
   };
 
+  $('ver').textContent = 'XShell v' + state.version;
+  setSide('bottom');
   refresh();
 })();
 </script>
