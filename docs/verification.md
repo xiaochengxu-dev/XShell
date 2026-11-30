@@ -23,7 +23,7 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 | 拖动面板标题区 | 面板跟随移动；关闭后再次打开仍回到托盘旁 |
 | 面板「更多」→ 深色 / 浅色 / 跟随系统 | 立即换色并持久化；系统切换浅深色时「跟随系统」实时响应 |
 | 面板「更多」→ 面板尺寸 → 紧凑 / 标准 / 宽敞 | 面板按预设尺寸重新贴边摆放 |
-| 安装完成后点应用图标 | 新窗口打开测试台，顶部横幅显示「已连接 XShell 桥 · shell 0.1」 |
+| 安装完成后点应用图标 | 新窗口打开测试台，顶部横幅显示「已连接 XShell 桥 · shell 0.1.0」（版本来自 `Cargo.toml`，不再是硬编码的 `0.1`） |
 | 右键托盘图标 | 原生菜单按任务栏所在边朝工作区内侧弹出（底部任务栏时整体在任务栏上方），不压住任务栏 / 托盘图标；点击菜单项生效 |
 | 勾选「开机自动启动」 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 出现 `XShell = "<exe>" --autostart`；取消勾选后值被删除；exe 换路径后下次启动自动重写 |
 | 注销 / 重启后（已勾选自启） | 不出现 Data Root 选择框，托盘直接出现；若此时已有手动启动的实例在跑，自启实例静默退出、不弹「已在运行」 |
@@ -106,11 +106,40 @@ origin 归一化、sha256 / base64、capability 的 EPERM / EROFS / EINVAL / ENO
 尺寸收敛、从左 / 上边缘拖拽时锚定边不动、最小尺寸与工作区边界；
 托盘图标绘制也有像素级断言（`src/icon.rs`）：四角透明、品牌蓝底、白色提示符、16px 可辨认。
 
+构建信息另有用例（`src/build_info.rs`）：`--version` 文本包含名称/版本/commit，诊断信息带版本与路径，
+`SHELL_VERSION` 必须等于 `CARGO_PKG_VERSION`（版本单一真源的守门）。
+
 开机自启在真实 `HKCU` 上做一次「写 → 读 → 覆盖写 → 删」往返（`src/autostart.rs`，只用独立值名
 `XShell_selftest_autostart`，不碰用户自己的 `XShell` 项）；托盘菜单另有 HMENU 对齐用例
 （`src/main.rs`）：`GetMenuItemCount` 必须等于 `menu.items()`，否则右键菜单会「点 A 触发 B」。
 
-## 9. 设计文档 §17.1 三项待实测的现状
+## 9. 应用身份：图标 / 版本信息 / 清单
+
+先构建产物，再跑资源门禁（`cargo build --release` 之后）：
+
+```powershell
+powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVersion 0.1.0
+```
+
+| 步骤 | 预期 |
+|---|---|
+| 资源门禁 | `ICON` / `VERSION` / `MANIFEST` 全 PASS，`FileVersion` / `ProductName` / `CompanyName` 非空，`ProductVersion` = `Cargo.toml` 版本 |
+| 资源管理器看 `xshell.exe` | 显示品牌 `>_` 图标（16 / 32 / 48 / 256 视图都不是通用白窗）；属性页有产品名、版本、公司、版权 MIT、备注里的 commit |
+| 高 DPI（150%+）下首次启动 | 单实例提示框 / Data Root 选择框不发虚（清单声明 PerMonitorV2 在进程启动前生效） |
+| 删掉 `assets/xshell.ico` 后重新构建 | 构建只警告、不失败；`check-exe.ps1` 必须 FAIL（证明门禁真的拦得住） |
+| `xshell.exe --version` | 5 行：版本、commit（clean/dirty）、提交日期、构建时间、profile、target、repo；退出码 0；不起面板、不留托盘图标 |
+| `xshell.exe --help` | 列出 `--autostart` / `--version` / `--help` |
+| 面板「更多 → 关于 XShell」 | 进关于页：图标、版本、提交、构建时间、目标平台、Data Root / 配置 / 审计路径、自启、许可证、仓库 |
+| 托盘「关于 XShell」 | 打开面板并停在关于页（与上一条同一页） |
+| 关于页「复制诊断信息」 | 剪贴板里是一整块文本，含版本、commit、构建时间、路径；粘贴到记事本核对 |
+| 关于页「打开仓库」 | 默认浏览器打开 `https://github.com/xiaozhai-dev/XShell` |
+| 关于页 `Esc` / 返回箭头 | 回到应用网格（不关面板、不报错） |
+
+> `--version` 的 PowerShell 取用要注意：`xshell.exe` 是 GUI 子系统，`& exe --version` 不会等它结束
+> （输出会晚一拍、`$LASTEXITCODE` 也为空）；脚本里应使用
+> `Start-Process -Wait -RedirectStandardOutput <文件>` 再读文件。
+
+## 10. 设计文档 §17.1 三项待实测的现状
 
 | 项 | 现状 |
 |---|---|
