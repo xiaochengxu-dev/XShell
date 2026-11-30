@@ -1,0 +1,81 @@
+name: CI
+
+# 合并前必须全绿：格式、clippy、单测、release 构建、exe 资源门禁、版本自检。
+# 其中「exe 资源门禁」是 v0.1 那次的补丁：构建全绿但产物没有图标/版本信息/清单，
+# 只有把产物拉出来检查才拦得住。
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 检查 + 测试 + 构建（Windows / Rust 1.88）
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # CLI 自检时不允许弹模态框：没人能点，会一直卡到超时。
+      XSHELL_CLI_NO_DIALOG: '1'
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 1.88.0（与 Cargo.toml 的 rust-version 对齐）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          components: clippy
+
+      - name: 缓存 cargo 依赖与构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 格式
+        run: cargo fmt --check
+
+      # 不加 -D warnings：clippy 默认 deny 的 lint 仍然会让这一步失败，
+      # 风格类 warning 留作技术债逐步清理，不阻塞发布。
+      - name: clippy
+        run: cargo clippy --locked --all-targets
+
+      # --all-targets 会顺带编译 examples/gen_icon.rs（图标生成器），保证它不烂掉。
+      - name: 单元测试
+        run: cargo test --locked --all-targets
+
+      - name: 构建 release
+        run: cargo build --locked --release
+
+      # 缺图标/版本信息/清单，或 exe 版本与 Cargo.toml 不一致，直接失败。
+      - name: 资源门禁（图标 / 版本信息 / 应用清单）
+        shell: pwsh
+        run: ./tools/check-exe.ps1 -Path ./target/release/xshell.exe
+
+      - name: 版本自检（--version 能打印、且不依赖 GUI）
+        shell: pwsh
+        run: |
+          # xshell.exe 是 GUI 子系统：PowerShell 的 `& exe` 不会等它结束，必须用
+          # Start-Process -Wait 重定向到文件再读，否则拿到的是空输出。
+          $outFile = Join-Path $env:RUNNER_TEMP 'xshell-version.txt'
+          Start-Process -FilePath ./target/release/xshell.exe -ArgumentList '--version' `
+            -Wait -NoNewWindow -RedirectStandardOutput $outFile
+          $out = Get-Content $outFile -Raw
+          Write-Host $out
+          if ($out -notmatch 'XShell \d+\.\d+\.\d+') { throw "版本输出异常：$out" }
+          if ($out -notmatch 'commit\s+\w+') { throw "版本输出缺少构建信息：$out" }
+
+      - name: 上传 exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: xshell-exe
+          path: target/release/xshell.exe
+          if-no-files-found: error
+          retention-days: 14

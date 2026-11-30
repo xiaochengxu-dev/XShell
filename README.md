@@ -1,5 +1,8 @@
 # XShell v0
 
+[![CI](https://github.com/xiaozhai-dev/XShell/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaozhai-dev/XShell/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 专注**远程 PWA** 的 Windows 宿主 + 跨源可信能力桥 + 托盘启动器。
 
 > 设计依据：[docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md)（下称「设计文档」）。
@@ -88,8 +91,31 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 | `src/paths.rs` | Data Root / 配置目录布局 |
 | `src/autostart.rs` | 开机自启：`HKCU\...\Run` 读写与路径自愈（仅当前用户，无需管理员） |
 | `src/audit.rs` | 追加写 JSONL 审计与按天保留 |
-| `src/model.rs` | 数据模型与内置权限清单 |
+| `src/model.rs` | 数据模型与内置权限清单（`SHELL_VERSION` 是发布版本的单一出口） |
+| `src/build_info.rs` | 构建信息（commit / 构建时刻 / profile / 目标平台）、`--version` / `--help` 文本、诊断信息拼装 |
+| `src/console.rs` | GUI 子系统下挂接父控制台，让 `--version` 能在终端里看到输出 |
+| `build.rs` | 构建元数据 + exe 资源（图标 / 版本信息 / 应用清单） |
+| `examples/gen_icon.rs` | 从 `src/icon.rs` 渲染 `assets/xshell.ico`（9 个尺寸，供 build.rs 编进 exe） |
 | `src/util.rs` | origin 解析、相对路径归一化、slug 校验、token/hash/base64 |
+
+### 应用信息 / 版本 / 发布
+
+- **版本单一真源**：`Cargo.toml` 的 `version` → `model::SHELL_VERSION` → `--version`、面板「关于」页、
+  `sys.info.shell_version` 三处完全一致；manifest 的 `x_shell.min_shell_version` 也按它比较。
+- **构建信息**：commit、提交日期、构建时刻（UTC）、profile、目标三元组由 `build.rs` 在编译期写入
+  `cargo:rustc-env`，`src/build_info.rs` 用 `env!()` 读出来——运行期不读文件、不跑 git，
+  exe 报的就是它自己被构建时的事实，能直接对上 GitHub 的 tag 与 CI 记录。
+- **exe 资源**：`build.rs` 生成 `.rc` → Windows SDK `rc.exe` → 图标 + VERSIONINFO（en-US / zh-CN 两份
+  描述，资源管理器按系统语言自选）+ 应用清单（comctl32 v6、`PerMonitorV2`、`longPathAware`、
+  Win10/11 声明、`asInvoker`）。找不到 `rc.exe` 只警告不失败（源码构建仍可用），发布由
+  `tools/check-exe.ps1` 拦截。
+- **图标资产**：`assets/xshell.ico` 不是手画的，是 `cargo run --example gen_icon` 从 `src/icon.rs`
+  的同一份设计稿渲染出来的（16–256 共 9 个尺寸，小尺寸 BMP + 128/256 PNG，约 73 KB）。
+- **关于页**：托盘「关于 XShell」/ 面板「更多 → 关于 XShell」都进面板内的关于页：图标、版本、
+  提交、构建时间、目标平台、Data Root / 配置 / 审计路径、开机自启、许可证、仓库，
+  外加「复制诊断信息」「打开数据目录」「打开仓库」。
+
+![关于页](docs/screenshot-about.png)
 
 ---
 
@@ -149,10 +175,15 @@ cargo build --release     # 产物 target/release/xshell.exe（体积优先配�
 cargo test                # 单元测试
 cargo clippy --all-targets
 cargo fmt --check
+
+cargo run --example gen_icon   # 改了 src/icon.rs 后重新生成 assets/xshell.ico（产物要一起提交）
+powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe   # exe 资源门禁
+.\target\release\xshell.exe --version   # 版本 + commit + 构建时间 + 目标平台
+.\target\release\xshell.exe --help
 ```
 
 首次启动会要求选择 **Data Root**（默认 `%USERPROFILE%\XShellData`）；之后壳常驻托盘，
-左键点击托盘图标打开面板，菜单里可安装应用、打开数据目录、查看版本。
+左键点击托盘图标打开面板，菜单里可安装应用、打开数据目录、看「关于」页。
 
 **开机自动启动**：托盘右键菜单或面板「更多」里的「开机自动启动」开关，勾选后写
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（只影响当前用户，不需要管理员、不建计划任务），
@@ -200,6 +231,19 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 
 ---
 
+## 发布流程
+
+1. 改 `Cargo.toml` 的 `version`（唯一真源；`--version`、关于页、VERSIONINFO 都跟着走）；
+2. `git tag v0.1.0` → `git push --tags`；
+3. `.github/workflows/release.yml`：校验 tag 与 `Cargo.toml` 一致 → 构建 → 资源门禁
+   （图标 / 版本信息 / 清单 / ProductVersion）→ 生成 `SHA256SUMS.txt` → 发 GitHub Release
+   （`xshell.exe` + `SHA256SUMS.txt` + `LICENSE`）。
+
+`.github/workflows/ci.yml` 在每次 push / PR 上跑 `fmt --check`、clippy、单测、release 构建、
+**exe 资源门禁**与 `--version` 自检——正是为了拦住 v0.1 那类「构建全绿但产物没有图标和版本信息」的漏检。
+
+---
+
 ## 与设计文档的偏差（v0 有意为之）
 
 1. **安装/更新审批在托盘面板内完成**，而非独立的居中模态窗口（§9.2）：两者都是壳本地页，
@@ -222,9 +266,13 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 - `net.proxy` / `sys.*` 仍为占位权限，未提供实际能力。
 - 开机拉起时若 Data Root 不可用（外置盘 / 网络盘）、或从没选过 Data Root，本次启动会被跳过且不弹框；
   手动启动时会重新走目录选择流程。
+- **应用窗口图标**：每个 PWA 窗口暂时沿用 exe 图标（任务栏 / Alt+Tab 里所有应用看起来一样），
+  按应用设置窗口图标需要解码 manifest 图标（png/svg/webp/ico），留待后续。
+- **第三方许可清单**：`THIRD-PARTY-NOTICES.txt` 尚未生成；公开分发二进制前需要补
+  （`rusqlite` 的 bundled SQLite、`rustls`、`wry` / `tao` / `tray-icon` 等）。
 
 ---
 
 ## 许可
 
-未指定许可证；如需开源发布请先补充 `LICENSE`。
+MIT，见 [LICENSE](LICENSE)。

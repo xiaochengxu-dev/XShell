@@ -1,0 +1,92 @@
+name: Release
+
+# 打 tag（v0.1.0 这种）即自动构建 + 发布到 GitHub Releases。
+# 发布内容：xshell.exe + SHA256SUMS.txt + LICENSE；发布说明默认从提交自动生成。
+#
+# 发布前必须过三道门：tag 与 Cargo.toml 版本一致、exe 带齐资源、--version 能打印。
+# 顺序刻意放在构建之后：宁可这条流水线红，也不要再发出一个「白窗图标 + 属性页空白」的 exe。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 构建并发布 ${{ github.ref_name }}
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      XSHELL_CLI_NO_DIALOG: '1'
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 1.88.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+
+      - name: 缓存 cargo 依赖与构建产物
+        uses: Swatinem/rust-cache@v2
+
+      # 只有打 tag 时才有意义：手动 dispatch（在分支上）时 ref_name 是分支名，跳过即可。
+      - name: 校验 tag 与 Cargo.toml 版本一致
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $app = $meta.packages | Where-Object { $_.name -eq 'xshell' }
+          if (-not $app) { throw '未找到 xshell 包' }
+          Write-Host "tag=$tag, xshell=$($app.version)"
+          if ($app.version -ne $tag) { throw "版本不一致：tag 是 $tag，Cargo.toml 是 $($app.version)" }
+
+      - name: 格式
+        run: cargo fmt --check
+
+      - name: 单元测试
+        run: cargo test --locked --all-targets
+
+      - name: 构建 release
+        run: cargo build --locked --release
+
+      - name: 资源门禁（图标 / 版本信息 / 应用清单 / 版本一致）
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $app = $meta.packages | Where-Object { $_.name -eq 'xshell' }
+          ./tools/check-exe.ps1 -Path ./target/release/xshell.exe -ExpectedVersion $app.version
+
+      - name: 版本自检
+        shell: pwsh
+        run: |
+          # GUI 子系统进程：`& exe` 不会阻塞等待，必须 Start-Process -Wait + 重定向。
+          $outFile = Join-Path $env:RUNNER_TEMP 'xshell-version.txt'
+          Start-Process -FilePath ./target/release/xshell.exe -ArgumentList '--version' `
+            -Wait -NoNewWindow -RedirectStandardOutput $outFile
+          $out = Get-Content $outFile -Raw
+          Write-Host $out
+          if ($out -notmatch 'XShell \d+\.\d+\.\d+') { throw "版本输出异常：$out" }
+
+      - name: 生成 SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/xshell.exe -Algorithm SHA256).Hash.ToLower()
+          "xshell.exe  $hash" | Out-File -FilePath target/release/SHA256SUMS.txt -Encoding ascii
+          Get-Content target/release/SHA256SUMS.txt
+
+      - name: 发布到 GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          name: XShell ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            target/release/xshell.exe
+            target/release/SHA256SUMS.txt
+            LICENSE
