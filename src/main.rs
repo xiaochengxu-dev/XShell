@@ -10,7 +10,9 @@
 mod audit;
 mod autostart;
 mod bridge;
+mod build_info;
 mod capability;
+mod console;
 mod core;
 mod db;
 mod icon;
@@ -178,6 +180,13 @@ struct Shell {
 }
 
 fn main() {
+    // ---- 命令行优先 ----
+    // `--version` / `--help` 必须在单实例锁与 Data Root 选择之前返回：
+    // 否则「只想看一眼版本」会抢锁、甚至弹出「XShell 已在运行」。
+    if handle_cli() {
+        return;
+    }
+
     // 开机拉起（自启项命令行为 `"exe" --autostart`）：全程不弹模态框，
     // 出问题就安静退出，避免登录瞬间被一个「XShell 已在运行」对话框挡住。
     let at_login = is_login_launch(&std::env::args().skip(1).collect::<Vec<_>>());
@@ -266,6 +275,67 @@ fn main() {
             _ => {}
         }
     });
+}
+
+// -------------------- 命令行 --------------------
+
+/// 处理 `--version` / `--help`。返回 true 表示已经处理完，`main` 应直接退出。
+fn handle_cli() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let wants = |flag: &str| args.iter().any(|a| a == flag);
+    if wants("--version") || wants("-V") {
+        emit_cli(&build_info::version_text());
+        return true;
+    }
+    if wants("--help") || wants("-h") {
+        emit_cli(&build_info::help_text());
+        return true;
+    }
+    false
+}
+
+/// 打印 CLI 输出。
+///
+/// release 是 GUI 子系统，没有 stdout：先尝试挂到父控制台；挂不上（双击、计划任务）
+/// 就退化成对话框，而不是「双击带参数的 exe 什么都没发生」。
+/// `XSHELL_CLI_NO_DIALOG=1` 时只打印不弹框——CI 里没人能点那个对话框。
+fn emit_cli(text: &str) {
+    if console::attach_parent_console() {
+        println!("{text}");
+        return;
+    }
+    if std::env::var_os("XSHELL_CLI_NO_DIALOG").is_some() {
+        return;
+    }
+    rfd::MessageDialog::new()
+        .set_title(model::APP_NAME)
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Info)
+        .show();
+}
+
+/// 用系统默认程序打开链接。走 `ShellExecuteW` 而不是 `cmd /c start`，不会闪一下控制台。
+fn open_url(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let operation = to_wide("open");
+    let target = to_wide(url);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Windows API 要的以 NUL 结尾的 UTF-16。
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// 构建托盘右键菜单，返回（菜单, 「开机自动启动」勾选项）。
@@ -434,6 +504,9 @@ impl Shell {
             .with_initialization_script(bridge::shell_host_js())
             .with_theme(theme_to_web(panel_pref.theme))
             .with_browser_accelerator_keys(false)
+            // 面板的「复制诊断信息」要用 navigator.clipboard：wry 默认关掉 JS 剪贴板访问
+            // （`WebViewAttributes.clipboard = false`），这里显式打开，与应用窗口保持一致。
+            .with_clipboard(true)
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::PanelIpc {
                     body: req.body().clone(),
@@ -776,7 +849,7 @@ impl Shell {
         } else if id == "data_root" {
             self.open_data_root();
         } else if id == "about" {
-            self.show_about();
+            self.show_about(elwt);
         } else if id == "quit" {
             self.capture_panel_size();
             self.save_panel_pref();
@@ -979,22 +1052,51 @@ impl Shell {
             .spawn();
     }
 
-    fn show_about(&self) {
-        rfd::MessageDialog::new()
-            .set_title("关于 XShell")
-            .set_description(format!(
-                "XShell v{}\n\nData Root：{}\n审计日志：{}\n开机自动启动：{}",
-                model::SHELL_VERSION,
-                self.core.data_root.root.display(),
-                self.core.audit.dir().display(),
-                if self.autostart {
-                    "已开启"
-                } else {
-                    "未开启"
-                }
-            ))
-            .set_level(rfd::MessageLevel::Info)
-            .show();
+    /// 「关于」：打开面板并切到关于页。
+    ///
+    /// 壳 UI 一律本地渲染（§2），所以不再用系统 MessageBox：面板里能放图标、能滚动、
+    /// 能一键复制诊断信息，深色/浅色也跟着面板走。
+    fn show_about(&mut self, elwt: &EventLoopWindowTarget<UserEvent>) {
+        self.show_panel(elwt);
+        self.push_panel(&format!(
+            "window.xshellPanel && window.xshellPanel.showAbout({});",
+            self.sys_info()
+        ));
+    }
+
+    /// 关于页与 `shell.info` 共用的同一份信息：构建事实 + 这台机器上的运行位置。
+    fn sys_info(&self) -> Value {
+        let data_root = self.core.data_root.root.to_string_lossy().to_string();
+        let config_path = paths::config_path().to_string_lossy().to_string();
+        let audit_dir = self.core.audit.dir().to_string_lossy().to_string();
+        let autostart = if self.autostart { "on" } else { "off" };
+        json!({
+            "name": model::APP_NAME,
+            "version": model::SHELL_VERSION,
+            "build": {
+                "commit": build_info::COMMIT,
+                "dirty": build_info::dirty(),
+                "dirty_text": build_info::dirtiness(),
+                "commit_date": build_info::COMMIT_DATE,
+                "time": build_info::BUILD_TIME,
+                "profile": build_info::PROFILE,
+                "target": build_info::TARGET,
+            },
+            "summary": build_info::summary(),
+            "data_root": data_root,
+            "config_path": config_path,
+            "audit_dir": audit_dir,
+            "autostart": self.autostart,
+            "license": build_info::LICENSE,
+            "repo": build_info::REPO,
+            // 复制到剪贴板的整块文本由 Rust 侧拼装：字段口径只在这一个地方维护。
+            "diagnostics": build_info::diagnostics(&[
+                ("data_root", data_root),
+                ("config", config_path),
+                ("audit", audit_dir),
+                ("autostart", autostart.to_string()),
+            ]),
+        })
     }
 
     // -------------------- 壳页面命令分发 --------------------
@@ -1278,7 +1380,13 @@ impl Shell {
                 Ok(json!({ "ok": true }))
             }
             "shell.about" => {
-                self.show_about();
+                self.show_about(elwt);
+                Ok(json!({ "ok": true }))
+            }
+            // 关于页「打开仓库」：只允许打开编译期写死的仓库地址，
+            // 不做通用 `open_url(args.url)`，否则等于给面板开一个任意 URL 的口子。
+            "shell.open_repo" => {
+                open_url(build_info::REPO);
                 Ok(json!({ "ok": true }))
             }
             // 开机自启开关：托盘菜单与面板「更多」菜单共用这一个入口。
@@ -1292,12 +1400,7 @@ impl Shell {
                     .map_err(|m| CapError::new("EIO", m))?;
                 Ok(json!({ "enabled": now }))
             }
-            "shell.info" => Ok(json!({
-                "version": model::SHELL_VERSION,
-                "data_root": self.core.data_root.root.to_string_lossy(),
-                "audit_dir": self.core.audit.dir().to_string_lossy(),
-                "autostart": self.autostart,
-            })),
+            "shell.info" => Ok(self.sys_info()),
             "shell.open_data_root" => {
                 self.open_data_root();
                 Ok(json!({ "ok": true }))

@@ -186,6 +186,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .kv { display:flex; justify-content:space-between; gap:12px; padding:5px 0; font-size:12px; }
   .kv .k { color:var(--dim); flex:none; }
   .kv .v { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* 关于页的路径要能看全（默认 ellipsis 会把 C:\Users\... 截掉），所以允许折行。 */
+  .kv.wrap .v { white-space:normal; word-break:break-all; text-align:right; }
   .banner { border-radius:8px; padding:9px 11px; font-size:12px; margin:10px 0; line-height:1.6; }
   .banner.warn { background:var(--warn-bg); border:1px solid var(--warn-line); color:var(--warn-fg); }
   .banner.err { background:var(--danger-bg); border:1px solid var(--danger-line); color:var(--danger); }
@@ -314,8 +316,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 (function () {
   var state = {
     view: 'list', apps: [], current: null, manifest: null, q: '',
-    reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '0.1',
-    autostart: false
+    reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '',
+    autostart: false, about: null
   };
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -330,6 +332,12 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     if (window.console && console.warn) {
       console.warn('[xshell]', (e && (e.message || e.code)) || e);
     }
+  }
+
+  // 版本号只由壳给（编译期从 Cargo.toml 抄来），页面不再自带字面量。
+  function setVersion(v) {
+    if (v) { state.version = v; }
+    $('ver').textContent = state.version ? 'XShell v' + state.version : '';
   }
 
   // ---------- 主题 ----------
@@ -420,6 +428,132 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       state.apps.forEach(function (a) { if (a.app_id === appId) { a.running = true; } });
       renderList();
     }).catch(function (e) { toastErr(e); });
+  }
+
+  // ---------- 关于 ----------
+  // 品牌标记与页头 logo、src/icon.rs、exe 图标同一份设计稿（圆角 + 白色终端提示符）。
+  var BRAND_SVG =
+    '<svg viewBox="0 0 32 32" aria-hidden="true" style="width:44px;height:44px;flex:none">' +
+    '<defs><linearGradient id="aboutGrad" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0" stop-color="#407DF7"/><stop offset="1" stop-color="#1D4AD6"/></linearGradient></defs>' +
+    '<rect x="1.4" y="1.4" width="29.2" height="29.2" rx="8" fill="url(#aboutGrad)"/>' +
+    '<path d="M9.2 10.8 L15.2 16 L9.2 21.2" fill="none" stroke="#fff" stroke-width="3.2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"/>' +
+    '<path d="M17.8 21.2 L22.8 21.2" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>' +
+    '</svg>';
+
+  function aboutRow(k, v) {
+    var text = (v === undefined || v === null || v === '') ? '—' : String(v);
+    return '<div class="kv wrap"><span class="k">' + esc(k) + '</span>' +
+           '<span class="v">' + esc(text) + '</span></div>';
+  }
+
+  // 关于页的数据全部来自壳（shell.info / showAbout 推送），页面只负责排版：
+  // 版本、构建、路径这些字段的口径只在一个地方（Rust）维护，JS 不参与拼装。
+  function renderAbout(info) {
+    info = info || {};
+    state.about = info;
+    var b = info.build || {};
+    var name = info.name || 'XShell';
+    setView('about');
+    $('hdTitle').textContent = '关于 ' + name;
+
+    var subtitle = [];
+    if (info.version) { subtitle.push('v' + info.version); }
+    if (b.commit) { subtitle.push(b.commit); }
+    if (b.profile) { subtitle.push(b.profile); }
+
+    var commitText = '';
+    if (b.commit) {
+      commitText = b.commit + '（' + (b.dirty_text || (b.dirty ? '有未提交改动' : '干净')) + '）';
+    }
+
+    $('main').innerHTML =
+      '<div class="card">' +
+        '<div style="display:flex;align-items:center;gap:12px">' + BRAND_SVG +
+          '<div style="min-width:0">' +
+            '<div style="font-size:16px;font-weight:600">' + esc(name) + '</div>' +
+            '<div class="muted" style="font-size:12px">' + esc(subtitle.join(' · ')) + '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="section">构建信息</div>' +
+      '<div class="card">' +
+        aboutRow('版本', info.version) +
+        aboutRow('提交', commitText) +
+        aboutRow('提交日期', b.commit_date) +
+        aboutRow('构建时间', b.time) +
+        aboutRow('构建配置', b.profile) +
+        aboutRow('目标平台', b.target) +
+      '</div>' +
+      '<div class="section">运行位置</div>' +
+      '<div class="card">' +
+        aboutRow('Data Root', info.data_root) +
+        aboutRow('壳配置', info.config_path) +
+        aboutRow('审计日志', info.audit_dir) +
+        aboutRow('开机自启', info.autostart ? '已开启' : '未开启') +
+        aboutRow('许可证', info.license) +
+        aboutRow('仓库', info.repo) +
+      '</div>' +
+      '<div class="hint" style="margin-top:10px">报障时点「复制诊断信息」，把整段贴进 issue：' +
+        '里面的 commit 能直接对上 GitHub 上的 tag 与 CI 构建记录。</div>' +
+      '<div class="btnrow">' +
+        '<button class="primary" id="btnCopyDiag" type="button">复制诊断信息</button>' +
+        '<button id="btnOpenData" type="button">打开数据目录</button>' +
+        '<button id="btnOpenRepo" type="button">打开仓库</button>' +
+      '</div>';
+
+    $('btnCopyDiag').onclick = function () { copyDiagnostics(info); };
+    $('btnOpenData').onclick = function () {
+      host('shell.open_data_root', {}).catch(function (e) { toastErr(e); });
+    };
+    $('btnOpenRepo').onclick = function () {
+      host('shell.open_repo', {}).catch(function (e) { toastErr(e); });
+    };
+  }
+
+  function copyDiagnostics(info) {
+    var text = (info && info.diagnostics) || '';
+    if (!text) { toastErr({ message: '没有可复制的诊断信息' }); return; }
+    copyText(text);
+  }
+
+  // 复制：优先 clipboard API（壳已给面板打开剪贴板访问），失败退到 execCommand，
+  // 都不行就把文本摊在页面上让用户手动 Ctrl+C —— 不能静默失败。
+  function copyText(text) {
+    var done = function () { toastInfo('诊断信息已复制'); };
+    var legacy = function () {
+      if (legacyCopy(text)) { done(); } else { manualCopy(text); }
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(legacy);
+      return;
+    }
+    legacy();
+  }
+  function legacyCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  function manualCopy(text) {
+    var box = document.createElement('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.style.cssText = 'width:100%;height:140px;margin:8px 0;padding:8px;' +
+      'font:11px/1.5 Consolas,monospace;color:var(--fg);background:var(--bg-elev);' +
+      'border:1px solid var(--line);border-radius:8px;';
+    $('main').insertBefore(box, $('main').firstChild);
+    box.focus();
+    box.select();
+    toastErr({ message: '剪贴板不可用，已展开文本，请按 Ctrl+C 复制' });
   }
 
   // ---------- 右键菜单 ----------
@@ -986,7 +1120,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     if (e.key === 'Escape') {
       if (menuEl) { closeMenu(); return; }
       if (state.view !== 'list') {
-        host('install.cancel', {}).catch(softFail);
+        // 安装 / 更新页有后台拉取要顺手取消；关于页没有后台动作，直接回列表。
+        if (state.view !== 'about') { host('install.cancel', {}).catch(softFail); }
         renderList();
         return;
       }
@@ -1041,7 +1176,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   };
   $('hdBack').onclick = function () {
     if (state.view === 'list') { return; }
-    host('install.cancel', {}).catch(softFail);
+    if (state.view !== 'about') { host('install.cancel', {}).catch(softFail); }
     renderList();
   };
   $('search').oninput = function () {
@@ -1058,7 +1193,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       o = o || {};
       setSide(o.side || state.side, o.grips);
       if (o.theme) { state.theme = o.theme; }
-      if (o.version) { state.version = o.version; $('ver').textContent = 'XShell v' + o.version; }
+      setVersion(o.version);
       // 自启状态可能被托盘菜单或其他入口改过：每次打开都按壳给的实际状态回填。
       state.autostart = !!o.autostart;
       applyColorScheme();
@@ -1070,6 +1205,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     },
     refresh: function () { if (state.view === 'list') { refresh(); } },
     startInstall: function () { renderInstall(); },
+    // 托盘「关于 XShell」/ 面板「更多 → 关于」：壳打开面板后推整份信息过来。
+    showAbout: function (info) { renderAbout(info); },
     onManifest: function (m) {
       if (state.view === 'install') { renderManifest(m); }
     },
@@ -1090,7 +1227,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     onAlert: function (msg) { showAlert(msg); }
   };
 
-  $('ver').textContent = 'XShell v' + state.version;
+  $('ver').textContent = '';
   setSide('bottom');
   refresh();
 })();

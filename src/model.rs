@@ -2,8 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 壳版本，供 manifest 的 `x_shell.min_shell_version` 校验。
-pub const SHELL_VERSION: &str = "0.1";
+/// 产品名（窗口标题 / 关于页 / exe 的 VERSIONINFO 共用同一个名字）。
+pub const APP_NAME: &str = "XShell";
+
+/// 壳版本 = 发布版本。**单一真源是 `Cargo.toml` 的 `version`**，这里只是编译期抄一次。
+///
+/// 三个出口必须一致：`--version`、面板「关于」页、`sys.info.shell_version`；
+/// manifest 的 `x_shell.min_shell_version` 门槛也按它比较（`version_ge` 是数值比较，
+/// 所以应用里写 `"0.1"` 仍能被 `0.1.0` 满足）。
+pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
