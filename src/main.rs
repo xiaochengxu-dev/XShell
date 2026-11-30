@@ -268,6 +268,30 @@ fn main() {
     });
 }
 
+/// 构建托盘右键菜单，返回（菜单, 「开机自动启动」勾选项）。
+///
+/// 与 `Shell::show_tray_menu` 的「按位置回查命令 id」强相关：**不要往里面塞子菜单**——
+/// 子菜单在 HMENU 里没有命令 id，位置映射会整体错位（`tray_menu_layout_matches_hmenu` 会拦下）。
+fn build_tray_menu(autostart: bool) -> anyhow::Result<(Menu, CheckMenuItem)> {
+    let menu = Menu::new();
+    let mi_open = MenuItem::with_id("open", "打开面板", true, None);
+    let mi_install = MenuItem::with_id("install", "安装应用…", true, None);
+    // 勾选式开关：勾选状态就是 HKCU Run 里有没有这一项。
+    let mi_autostart = CheckMenuItem::with_id("autostart", "开机自动启动", true, autostart, None);
+    let mi_data = MenuItem::with_id("data_root", "打开数据目录", true, None);
+    let mi_about = MenuItem::with_id("about", "关于 XShell", true, None);
+    let mi_quit = MenuItem::with_id("quit", "退出 XShell", true, None);
+    menu.append(&mi_open)?;
+    menu.append(&mi_install)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&mi_autostart)?;
+    menu.append(&mi_data)?;
+    menu.append(&mi_about)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&mi_quit)?;
+    Ok((menu, mi_autostart))
+}
+
 /// 按期望状态同步开机自启，返回同步后的实际状态（以注册表为准）。
 fn sync_autostart(wanted: bool) -> bool {
     match std::env::current_exe() {
@@ -418,23 +442,7 @@ impl Shell {
             .build(&window)?;
 
         // ---- 托盘（§9.1 / §17.2-3）----
-        let menu = Menu::new();
-        let mi_open = MenuItem::with_id("open", "打开面板", true, None);
-        let mi_install = MenuItem::with_id("install", "安装应用…", true, None);
-        // 勾选式开关：勾选状态就是 HKCU Run 里有没有这一项。
-        let mi_autostart =
-            CheckMenuItem::with_id("autostart", "开机自动启动", true, autostart, None);
-        let mi_data = MenuItem::with_id("data_root", "打开数据目录", true, None);
-        let mi_about = MenuItem::with_id("about", "关于 XShell", true, None);
-        let mi_quit = MenuItem::with_id("quit", "退出 XShell", true, None);
-        menu.append(&mi_open)?;
-        menu.append(&mi_install)?;
-        menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&mi_autostart)?;
-        menu.append(&mi_data)?;
-        menu.append(&mi_about)?;
-        menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&mi_quit)?;
+        let (menu, mi_autostart) = build_tray_menu(autostart)?;
 
         // 右键菜单由壳自己按任务栏位置弹出（禁用 tray-icon 默认的「贴着光标」弹出）。
         let tray = TrayIconBuilder::new()
@@ -1907,6 +1915,31 @@ mod tests {
             "about:blank#x",
             "https://example.com"
         ));
+    }
+
+    /// 弹出菜单的命令 id 是按「位置」回查的（`show_tray_menu`）：HMENU 里的项顺序必须与
+    /// `menu.items()` 一一对应，否则点「开机自动启动」可能触发别的动作。
+    #[test]
+    fn tray_menu_layout_matches_hmenu() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+        let (menu, _mi) = build_tray_menu(true).expect("构建托盘菜单");
+        let items = menu.items();
+        let hmenu = menu.hpopupmenu() as *mut std::ffi::c_void;
+        let count = unsafe { GetMenuItemCount(hmenu) };
+        assert_eq!(count as usize, items.len(), "HMENU 与 items() 项数不一致");
+
+        for (idx, item) in items.iter().enumerate() {
+            let id = unsafe { GetMenuItemID(hmenu, idx as i32) };
+            if item.id().0.is_empty() {
+                // 分隔符在 HMENU 里没有命令 id。
+                assert_eq!(id, 0, "分隔符不该有命令 id（位置 {idx}）");
+            } else {
+                assert_ne!(id, 0, "菜单项缺少命令 id（位置 {idx}）");
+            }
+        }
+        // 「开机自动启动」必须排在 open / install / 分隔符 之后。
+        assert_eq!(items[3].id().0, "autostart");
     }
 
     #[test]

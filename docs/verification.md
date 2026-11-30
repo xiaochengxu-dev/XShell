@@ -26,6 +26,8 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 | 安装完成后点应用图标 | 新窗口打开测试台，顶部横幅显示「已连接 XShell 桥 · shell 0.1」 |
 | 右键托盘图标 | 原生菜单按任务栏所在边朝工作区内侧弹出（底部任务栏时整体在任务栏上方），不压住任务栏 / 托盘图标；点击菜单项生效 |
 | 勾选「开机自动启动」 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 出现 `XShell = "<exe>" --autostart`；取消勾选后值被删除；exe 换路径后下次启动自动重写 |
+| 注销 / 重启后（已勾选自启） | 不出现 Data Root 选择框，托盘直接出现；若此时已有手动启动的实例在跑，自启实例静默退出、不弹「已在运行」 |
+| 把 `config.json` 的 `data_root` 改成不可用路径后由自启拉起 | 约 10 秒后进程退出且**不弹框**（命令行带 `--autostart`）；不带该开关手动启动时仍会弹出目录选择框 |
 | 托盘菜单「打开数据目录」 | 资源管理器打开 Data Root |
 | 重复启动 `xshell.exe` | 弹窗提示「XShell 已在运行」，不出现第二个托盘图标 |
 
@@ -86,7 +88,8 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 
 每行一个 JSON 对象，字段：`ts` / `event` / `app_id` / `pid` / `seq` / `detail`。
 关键事件：`install.commit` / `app.open` / `bridge.call` / `bridge.deny` / `bridge.reject` /
-`nav.blocked` / `perm.grant` / `perm.revoke` / `dir.add` / `dir.remove` / `uninstall`。
+`nav.blocked` / `perm.grant` / `perm.revoke` / `dir.add` / `dir.remove` / `uninstall` /
+`shell.autostart`（开关切换，含 `enabled` 实际状态与 `wanted` 期望值）。
 审计**不含文件正文**，只记录 `bytes` 长度与 `dir`/`rel` 元数据。
 
 ## 8. 自动化测试
@@ -102,6 +105,10 @@ origin 归一化、sha256 / base64、capability 的 EPERM / EROFS / EINVAL / ENO
 面板几何另有纯函数用例（`src/layout.rs`）：四种任务栏位置、自动隐藏任务栏、窄屏 / 150% DPI
 尺寸收敛、从左 / 上边缘拖拽时锚定边不动、最小尺寸与工作区边界；
 托盘图标绘制也有像素级断言（`src/icon.rs`）：四角透明、品牌蓝底、白色提示符、16px 可辨认。
+
+开机自启在真实 `HKCU` 上做一次「写 → 读 → 覆盖写 → 删」往返（`src/autostart.rs`，只用独立值名
+`XShell_selftest_autostart`，不碰用户自己的 `XShell` 项）；托盘菜单另有 HMENU 对齐用例
+（`src/main.rs`）：`GetMenuItemCount` 必须等于 `menu.items()`，否则右键菜单会「点 A 触发 B」。
 
 ## 9. 设计文档 §17.1 三项待实测的现状
 

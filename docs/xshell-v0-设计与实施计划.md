@@ -358,6 +358,14 @@ App  → 壳: { __xshell__: 1, id, token, cap, args }
 ### 9.5 窗口配置
 - 以 `app_id` 为键保存宽高、是否置顶等；宽高可漫游、坐标本机绑定（§5.4）。
 
+### 9.6 开机自启
+- 托盘右键菜单与面板「更多」提供「开机自动启动」勾选项，勾选状态即注册表里有没有这一项。
+- **只写** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `XShell` 值：免管理员、不弹 UAC、
+  不影响其他用户，也不建计划任务 / 不改启动文件夹；用户可在「任务管理器 → 启动」单独禁用。
+- 命令行 = `"<exe>" --autostart`：登录拉起时静默——不弹 Data Root 选择框，已有实例在跑就直接退出。
+- 期望状态记在 `%APPDATA%\XShell\config.json` 的 `autostart`，每次启动与注册表比对一次，
+  exe 换目录 / 注册表值被清掉都能自愈。
+
 ---
 
 ## 10. 存储与隔离
