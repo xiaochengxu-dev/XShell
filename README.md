@@ -1,0 +1,196 @@
+# XShell v0
+
+专注**远程 PWA** 的 Windows 宿主 + 跨源可信能力桥 + 托盘启动器。
+
+> 设计依据：[docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md)（下称「设计文档」）。
+> 本仓库是该文档的 **v0 落地实现**：Rust + `tao` / `wry` / `tray-icon` + WebView2 + SQLite。
+
+---
+
+## 它是什么
+
+Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell 把 iOS / Android 式的治理方式
+搬到桌面：应用只是**远程 PWA**，壳负责**注册、授权、注入会话凭据、校验每次调用、按需清理数据**。
+
+壳**不打包、不签名代码**，只提供四件事：
+
+| 能力 | 说明 |
+|---|---|
+| 安装 = 注册一条记录 | 只认 URL 加载的远程 PWA，无本地包 |
+| 权限 = 声明上限 + 用户批准 | manifest 的 `x_shell.permissions` 是上限，批准不能越界 |
+| 会话 = 每次开窗重签 token | token 只回答「你是谁」，**不携带权限** |
+| 卸载 = 零残留 | 吊销会话 → 清 WebView2 分区 → 删私有目录 → 删记录 |
+
+---
+
+## 实现状态（对应设计文档 §14 路线）
+
+| 阶段 | 内容 | 状态 | 落地位置 |
+|---|---|---|---|
+| **P0 骨架** | 托盘 + 弹出面板 + 单窗口托管 + 桥握手 | 完成 | `main.rs` / `panel.rs` / `bridge.rs` |
+| **P1 注册/安装** | URL 安装 + manifest 解析 + 审批 UI | 完成 | `manifest.rs` / `panel.rs` |
+| **P2 权限门禁** | token + 授权表 + `fs.own` 打通 | 完成 | `main.rs`（校验链）/ `core.rs` / `capability.rs` |
+| **P3 目录申请** | `fs.dir.request` → `shared/<slug>/` | 完成 | `core.rs` / `panel.rs` |
+| **P4 权限管理** | 详情页 + 增删/撤销实时生效 | 完成 | `panel.rs` / `core.rs` |
+| **P5 卸载闭环** | 吊销 + 清分区 + 删目录 + 删记录 | 完成 | `main.rs` / `core.rs` |
+| **P6 迁移** | 可漫游区抽取 | 未实现（仅按 §5.4 分区存放） | — |
+
+文档 §17.2 / §17.3 中的待办也已补齐：
+
+- 桥 API 清单 + 错误码（设计文档 §8.4）
+- manifest 权限变更 → 重新审批（`core::update_manifest` + 面板「检查更新」）
+- 单实例锁 + 托盘菜单项（打开数据目录 / 关于）
+- 审计日志（`<DataRoot>/audit/shell-YYYYMMDD.jsonl`）
+
+---
+
+## 架构
+
+```text
+┌─────────────────────────────────────────────────────────┐
+│ 渲染层  每个 App 一个 WebView2（主框架注入桥 + session_token）│
+└───────────────▲─────────────────────────┬───────────────┘
+                │ 桥调用（带 token）        │ 注入 / 导航守卫 / 权限请求
+┌───────────────┴─────────────────────────▼───────────────┐
+│ 壳内核   窗口·托盘·注册表·§7.3 校验链·审计               │
+└───────────────▲─────────────────────────┬───────────────┘
+                │                          │
+     shell.db（注册表/权限/窗口配置）     Data Root（App 私域与授权目录）
+```
+
+### 数据布局
+
+```text
+<DataRoot>/
+├── apps/<app_id>/data|tmp      # App 私有目录（安装时由壳创建并授权）
+├── shared/<slug>/              # 申请型共享目录（壳创建后授权）
+├── webview/<app_id>/           # 每个 App 独立 WebView2 分区（本机绑定）
+├── audit/shell-YYYYMMDD.jsonl  # 审计日志（保留最近 30 天）
+└── shell.db                    # 注册表 / 权限表 / 目录授权 / 窗口配置
+```
+
+壳自身配置（与 Data Root 解耦）：`%APPDATA%\XShell\config.json`。
+
+### 模块
+
+| 文件 | 职责 |
+|---|---|
+| `src/main.rs` | 事件循环、托盘、窗口生命周期、§7.3 校验链、导航守卫、权限处理器 |
+| `src/core.rs` | 安装/卸载/更新、权限与目录授权、「能力 → 权限」映射、审计埋点 |
+| `src/capability.rs` | 已授权后的实际执行；`cap-std` 句柄级隔离与路径校验 |
+| `src/bridge.rs` | 注入脚本（主框架判据、不可写入口）与信封解析 |
+| `src/panel.rs` | 壳本地页：应用网格、安装审批、更新审批、权限详情 |
+| `src/manifest.rs` | manifest 拉取/解析（含 `<link rel="manifest">` 发现）、版本门槛、体积上限 |
+| `src/db.rs` | SQLite 持久层（含级联删除） |
+| `src/paths.rs` | Data Root / 配置目录布局 |
+| `src/audit.rs` | 追加写 JSONL 审计与按天保留 |
+| `src/model.rs` | 数据模型与内置权限清单 |
+| `src/util.rs` | origin 解析、相对路径归一化、slug 校验、token/hash/base64 |
+
+---
+
+## 安全模型（对应设计文档 §7.3 / §8.3 / §11）
+
+每次桥调用都必须通过完整校验链，**缺一即拒**：
+
+1. `token` 合法且未失效（窗口关闭 / 卸载即失效）；
+2. 调用来源 `origin` == 该 App 注册的 `origin`；
+3. 调用窗口 == token 绑定的窗口实例；
+4. 目标能力属于**当前**授权表（每次现查，撤销实时生效）；
+5. 参数落在目录授权作用域内（`grant_id` + 归一化相对路径 + `cap-std` 句柄隔离）。
+
+补充防线：
+
+- **导航守卫**：主框架尝试跳离注册 origin 时直接取消导航并审计（`NavBlocked`）。
+- **仅主框架持有桥**：WebView2 会把初始化脚本注入子框架，注入脚本用
+  `window.top === window.self` 兜底，跨源 iframe 拿不到 `window.__XSHELL__`。
+- **token 不外露**：引导脚本内部持有 token，`window.__XSHELL__` 冻结且不含 token 字段。
+- **权限处理器默认拒绝**：`notify` / `clipboard` 之外（相机、麦克风、定位、MIDI…）一律 `Deny`。
+- **路径规则**：拒绝 `..`、盘符、UNC、保留设备名（含 `NUL.txt`）、ADS（`:`）、结尾点/空格、控制字符。
+- **体积上限**：单次读写 32MB；manifest 与图标各 4MB。
+
+错误码（设计文档 §8.4.3）：`EAUTH` / `EPERM` / `EROFS` / `EINVAL` / `ENOENT` / `ETOOLARGE` /
+`EUNSUPPORTED` / `EIO`。
+
+---
+
+## 桥协议 v0.1（摘要）
+
+页面侧入口：
+
+- App 窗口：`window.__XSHELL__.call(cap, args) → Promise`
+- 壳本地页：`window.xshellHost.call(cmd, args) → Promise`
+
+线路格式：
+
+```text
+App → 壳   { __xshell__: 1, id, token, cap, args }
+壳 → App   window.__XSHELL__._resolve(id, ok, data, code, msg)
+壳页 → 壳 { __xshell_shell__: 1, id, cmd, args }
+壳 → 壳页 window.xshellHost._resolve(id, ok, data, code, msg)
+```
+
+能力与命令的完整清单见设计文档 §8.4.1 / §8.4.2。`args.dir` 一律是 **grant_id**，
+`args.rel` 是可省略的相对路径（`fs.list` 省略即列出授权根；显式传空串视为非法）。
+
+---
+
+## 构建与运行
+
+环境：Windows 10/11 + WebView2 Runtime + Rust 1.88+（edition 2024）。
+
+```powershell
+cargo run                 # 调试运行
+cargo build --release     # 产物 target/release/xshell.exe（体积优先配置）
+cargo test                # 单元测试
+cargo clippy --all-targets
+cargo fmt --check
+```
+
+首次启动会要求选择 **Data Root**（默认 `%USERPROFILE%\XShellData`）；之后壳常驻托盘，
+左键点击托盘图标打开面板，菜单里可安装应用、打开数据目录、查看版本。
+
+---
+
+## 本地测试台（`test-pwa/`）
+
+用于手工验证桥能力与反例：
+
+```powershell
+pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
+```
+
+在壳中安装 `http://127.0.0.1:8787/`，批准 `fs.dir.request`、`notify` 后即可逐项点击测试台按钮：
+
+- 正向：`sys.info` / `fs.dirs` / 自有目录读写 / 申请 `shared/demo` / Notification；
+- 反例：伪造 `grant_id` → `EPERM`；`../../shell.db` → `EINVAL`；未知能力 → `EUNSUPPORTED`；
+  未授权能力 → `EPERM`；跨源导航 → 被拦截；iframe 内桥注入 → 无桥。
+
+验收清单与逐条预期见 [docs/verification.md](docs/verification.md)。
+
+---
+
+## 与设计文档的偏差（v0 有意为之）
+
+1. **安装/更新审批在托盘面板内完成**，而非独立的居中模态窗口（§9.2）：两者都是壳本地页，
+   安全边界一致；面板复用一套 `xshellHost` 命令路由。
+2. **每个 App 独立 WebView2 `UserDataFolder`**（§10.2 的备选方案）：换取卸载时「整目录删除」
+   即可彻底清空 cookies / localStorage / IndexedDB / Cache，代价是内存底噪更高。
+3. **跨源导航直接拦截**（§8.3 的「可阻止」选项）：因此 OAuth 等需要跨源跳转的流程在 v0 不适用；
+   文档 §15 已将类似流程列为开放问题。
+4. **开机自启未实现**（§17.2-3 的遗留项）；单实例锁、托盘菜单已实现。
+5. **外链 Data Root 之外的既有目录**（如 `D:\Music`）未实现，参见设计文档 §15-1。
+
+---
+
+## 已知限制
+
+- 离线能力完全依赖站点自身的 Service Worker，壳不落地资源。
+- 远程 PWA 在 WebView2 中的 SW / 存储清理粒度已按每 App 独立分区规避，但未做跨版本回归实测。
+- `net.proxy` / `sys.*` 仍为占位权限，未提供实际能力。
+
+---
+
+## 许可
+
+未指定许可证；如需开源发布请先补充 `LICENSE`。
