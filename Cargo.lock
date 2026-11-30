@@ -3575,6 +3575,7 @@ dependencies = [
  "anyhow",
  "base64",
  "cap-std",
+ "png",
  "raw-window-handle",
  "rfd",
  "rusqlite",

@@ -2,6 +2,16 @@
 name = "xshell"
 version = "0.1.0"
 edition = "2024"
+description = "Windows 托盘应用壳：远程 PWA + 跨源可信能力桥 + 零残留卸载"
+license = "MIT"
+repository = "https://github.com/xiaozhai-dev/XShell"
+readme = "README.md"
+rust-version = "1.88"
+
+[dev-dependencies]
+# 只给 `examples/gen_icon.rs` 用：把 `src/icon.rs` 的程序内图标渲染成 `assets/xshell.ico`
+# 的 128/256 两个 PNG 段。examples 不参与 release 构建，所以它不进 exe。
+png = "0.18"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -23,6 +33,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_System_Console",
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
