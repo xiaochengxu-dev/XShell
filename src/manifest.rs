@@ -1,0 +1,335 @@
+//! Manifest 获取与解析（§4.2 / §6.3 / §6.5）。
+//!
+//! 壳只解析 manifest，**绝不执行 App 代码**。支持：
+//! - 直接指向 JSON manifest 的 URL；
+//! - 指向 HTML 页面的 URL（自动发现 `<link rel="manifest">`）。
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use url::Url;
+
+use crate::model::SHELL_VERSION;
+use crate::util::{origin_of, sha256_hex};
+
+#[derive(Debug, Deserialize)]
+struct RawManifest {
+    name: Option<String>,
+    short_name: Option<String>,
+    id: Option<String>,
+    start_url: Option<String>,
+    icons: Option<Vec<RawIcon>>,
+    #[serde(default)]
+    x_shell: Option<XShellExt>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIcon {
+    src: Option<String>,
+    sizes: Option<String>,
+    #[serde(rename = "type")]
+    mime: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XShellExt {
+    min_shell_version: Option<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
+}
+
+/// 拉取并规范化后的 manifest。
+#[derive(Debug, Clone)]
+pub struct FetchedManifest {
+    pub manifest_url: String,
+    /// manifest 声明的 `id`（缺省为空串）；参与 `app_id` 派生。
+    pub id: Option<String>,
+    pub origin: String,
+    pub start_url: String,
+    pub name: String,
+    /// manifest 声明的权限上限（已与内置清单求交）。
+    pub declared_perms: Vec<String>,
+    /// 声明中出现的、壳并不认识或本版不支持的权限（用于提示）。
+    pub unknown_perms: Vec<String>,
+    pub icon_url: Option<String>,
+    /// manifest 原文快照。
+    pub snapshot: String,
+    pub hash: String,
+    pub min_shell_version: Option<String>,
+}
+
+fn agent() -> ureq::Agent {
+    let cfg = ureq::config::Config::builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .user_agent("XShell/0.1")
+        .build();
+    ureq::Agent::new_with_config(cfg)
+}
+
+/// 规范化用户输入的 URL（补齐 scheme）。
+pub fn normalize_input_url(input: &str) -> Result<String, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("请输入应用 URL".into());
+    }
+    let with_scheme = if s.contains("://") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    };
+    let u = Url::parse(&with_scheme).map_err(|e| format!("URL 非法: {e}"))?;
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return Err("仅支持 http/https URL".into());
+    }
+    Ok(u.to_string())
+}
+
+fn get_text(url: &str) -> Result<String, String> {
+    let res = agent()
+        .get(url)
+        .call()
+        .map_err(|e| format!("请求失败: {e}"))?;
+    let mut body = res.into_body();
+    body.read_to_string()
+        .map_err(|e| format!("读取响应失败: {e}"))
+}
+
+/// 从 HTML 中粗提取 `<link rel="manifest" href="...">`。
+fn find_manifest_link(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut idx = 0;
+    while let Some(pos) = lower[idx..].find("<link") {
+        let start = idx + pos;
+        let end = lower[start..]
+            .find('>')
+            .map(|e| start + e)
+            .unwrap_or(lower.len());
+        let tag = &html[start..end.min(html.len())];
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower.contains("rel=\"manifest\"")
+            || tag_lower.contains("rel='manifest'")
+            || tag_lower.contains("rel=manifest")
+        {
+            if let Some(href) = extract_attr(tag, "href") {
+                return Some(href);
+            }
+        }
+        idx = end + 1;
+        if idx >= lower.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let key = format!("{attr}=");
+    let pos = lower.find(&key)? + key.len();
+    let rest = tag[pos..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        Some(inner[..end].to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+/// 选择一个图标 URL（优先尺寸最大的 png/svg）。
+fn pick_icon(manifest: &RawManifest, base: &Url) -> Option<String> {
+    let icons = manifest.icons.as_ref()?;
+    let mut best: Option<(u32, String)> = None;
+    for ic in icons {
+        let src = ic.src.as_ref()?;
+        let size = ic
+            .sizes
+            .as_deref()
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.split('x').next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        // 跳过掩码图标
+        if ic.mime.as_deref() == Some("image/svg+xml") && size == 0 {
+            continue;
+        }
+        let abs = base.join(src).ok()?.to_string();
+        if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
+            best = Some((size, abs));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+/// 比较语义化版本号 `a >= b`（宽松实现）。
+fn version_ge(a: &str, b: &str) -> bool {
+    fn parts(v: &str) -> Vec<u32> {
+        v.split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    }
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let x = *pa.get(i).unwrap_or(&0);
+        let y = *pb.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    true
+}
+
+/// 拉取并解析 manifest。
+pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
+    let start = normalize_input_url(input_url)?;
+    let base = Url::parse(&start).map_err(|e| e.to_string())?;
+
+    // 1. 先尝试直接按 manifest 解析
+    let first = get_text(&start)?;
+    let (manifest_text, manifest_url) = match serde_json::from_str::<RawManifest>(&first) {
+        Ok(_) => (first.clone(), start.clone()),
+        Err(_) => {
+            // 2. 退化为 HTML 页面：发现 manifest 链接
+            let href = find_manifest_link(&first).ok_or_else(|| {
+                "该页面未声明 <link rel=\"manifest\">，无法作为 PWA 安装".to_string()
+            })?;
+            let murl = base
+                .join(&href)
+                .map_err(|e| format!("manifest 链接非法: {e}"))?
+                .to_string();
+            let text = get_text(&murl)?;
+            (text, murl)
+        }
+    };
+
+    let raw: RawManifest =
+        serde_json::from_str(&manifest_text).map_err(|e| format!("manifest 不是合法 JSON: {e}"))?;
+
+    let murl = Url::parse(&manifest_url).map_err(|e| e.to_string())?;
+
+    // start_url：相对 manifest URL 解析；缺省则回退到页面 URL 的 origin 根。
+    let start_url = match raw.start_url.as_deref() {
+        Some(s) => murl
+            .join(s)
+            .map_err(|e| format!("start_url 非法: {e}"))?
+            .to_string(),
+        None => format!(
+            "{}/",
+            origin_of(&manifest_url).unwrap_or_else(|| manifest_url.clone())
+        ),
+    };
+
+    let origin = origin_of(&start_url)
+        .or_else(|| origin_of(&manifest_url))
+        .ok_or_else(|| "无法确定应用 origin".to_string())?;
+
+    let name = raw
+        .name
+        .clone()
+        .or(raw.short_name.clone())
+        .unwrap_or_else(|| origin.clone());
+
+    // 版本门槛
+    if let Some(min) = raw
+        .x_shell
+        .as_ref()
+        .and_then(|x| x.min_shell_version.clone())
+    {
+        if !version_ge(SHELL_VERSION, &min) {
+            return Err(format!("该应用要求壳版本 >= {min}，当前 {SHELL_VERSION}"));
+        }
+    }
+
+    // 权限：声明的上限中，剔除壳不认识的（记录为 unknown），并排除基线权限（基线免声明即得）。
+    let known: Vec<&str> = crate::model::REQUESTABLE_PERMS
+        .iter()
+        .map(|(p, _)| *p)
+        .collect();
+    let mut declared = Vec::new();
+    let mut unknown = Vec::new();
+    for p in raw
+        .x_shell
+        .as_ref()
+        .map(|x| x.permissions.clone())
+        .unwrap_or_default()
+    {
+        if crate::model::BASELINE_PERMS.contains(&p.as_str()) {
+            continue;
+        }
+        if known.contains(&p.as_str()) {
+            if !declared.contains(&p) {
+                declared.push(p);
+            }
+        } else if !unknown.contains(&p) {
+            unknown.push(p);
+        }
+    }
+
+    let icon_url = pick_icon(&raw, &murl);
+    let snapshot = manifest_text.clone();
+    let hash = sha256_hex(snapshot.as_bytes());
+
+    Ok(FetchedManifest {
+        manifest_url,
+        id: raw.id.clone(),
+        origin,
+        start_url,
+        name,
+        declared_perms: declared,
+        unknown_perms: unknown,
+        icon_url,
+        snapshot,
+        hash,
+        min_shell_version: raw.x_shell.and_then(|x| x.min_shell_version),
+    })
+}
+
+/// 下载图标字节。
+pub fn fetch_bytes(url: &str) -> Option<(Vec<u8>, String)> {
+    let res = agent().get(url).call().ok()?;
+    let ct = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut body = res.into_body();
+    let bytes = body.read_to_vec().ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext = if ct.contains("png") {
+        "png"
+    } else if ct.contains("svg") {
+        "svg"
+    } else if ct.contains("webp") {
+        "webp"
+    } else if ct.contains("jpeg") || ct.contains("jpg") {
+        "jpg"
+    } else if ct.contains("x-icon") || ct.contains("ico") {
+        "ico"
+    } else {
+        // 依 URL 后缀
+        match url
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+        {
+            "png" => "png",
+            "svg" => "svg",
+            "webp" => "webp",
+            "jpg" | "jpeg" => "jpg",
+            "ico" => "ico",
+            _ => "png",
+        }
+    };
+    Some((bytes, ext.to_string()))
+}

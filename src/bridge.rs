@@ -1,0 +1,178 @@
+//! 桥 / IPC 协议（§8）。
+//!
+//! 通道选型：WebView2 WebMessage（`window.chrome.webview.postMessage`），进程内、**不开网络端口**。
+//! wry 会注入 `window.ipc.postMessage`，我们在页面文档开始时再包一层 `window.__XSHELL__`。
+//!
+//! 安全前提（§7.2）：宿主注入脚本运行在页面**主世界**。因此"桥只对已注册 origin 可用"
+//! 完全依赖 `core` 中的 origin 校验，不能寄望于运行环境隔离。
+
+use serde_json::Value;
+
+use crate::capability::CapError;
+
+/// 注入到 App 窗口的桥引导脚本（携带本次窗口的 `session_token`）。
+///
+/// `token` 会以字符串字面量嵌入；调用方保证其为高熵随机串（无引号/反斜杠等）。
+pub fn app_bootstrap_js(token: &str) -> String {
+    format!(
+        r#"(function () {{
+  if (window.__XSHELL__) {{ return; }}
+  var TOKEN = {token_lit};
+  var seq = 0;
+  var pending = Object.create(null);
+  function deliver(id, ok, data, code, msg) {{
+    var p = pending[id];
+    if (!p) {{ return; }}
+    delete pending[id];
+    if (ok) {{ p.resolve(data); }} else {{ p.reject({{ code: code || 'EIO', message: msg || '' }}); }}
+  }}
+  var api = {{
+    version: {version_lit},
+    platform: 'windows',
+    token: TOKEN,
+    resolve: function (p) {{ return p; }},
+    call: function (cap, args) {{
+      return new Promise(function (resolve, reject) {{
+        var id = 'c' + (++seq) + '_' + Math.random().toString(36).slice(2);
+        pending[id] = {{ resolve: resolve, reject: reject }};
+        try {{
+          window.ipc.postMessage(JSON.stringify({{ __xshell__: 1, id: id, token: TOKEN, cap: cap, args: args || {{}} }}));
+        }} catch (e) {{
+          delete pending[id];
+          reject({{ code: 'EIO', message: String(e) }});
+        }}
+      }});
+    }},
+    _resolve: deliver
+  }};
+  try {{
+    Object.defineProperty(window, '__XSHELL__', {{ value: Object.freeze(api), writable: false, configurable: false, enumerable: false }});
+  }} catch (e) {{
+    window.__XSHELL__ = api;
+  }}
+}})();"#,
+        token_lit = js_str_lit(token),
+        version_lit = js_str_lit(crate::model::SHELL_VERSION),
+    )
+}
+
+/// 注入到壳本地页（面板 / 安装 / 权限页）的宿主脚本。
+///
+/// 壳页面是**受信**的，命令直接进入内核（与 App 的桥分开两条入口，避免混淆）。
+pub fn shell_host_js() -> &'static str {
+    r#"(function () {
+  if (window.xshellHost) { return; }
+  var seq = 0;
+  var pending = Object.create(null);
+  var api = {
+    call: function (cmd, args) {
+      return new Promise(function (resolve, reject) {
+        var id = 's' + (++seq);
+        pending[id] = { resolve: resolve, reject: reject };
+        try {
+          window.ipc.postMessage(JSON.stringify({ __xshell_shell__: 1, id: id, cmd: cmd, args: args || {} }));
+        } catch (e) {
+          delete pending[id];
+          reject({ code: 'EIO', message: String(e) });
+        }
+      });
+    },
+    _resolve: function (id, ok, data, code, msg) {
+      var p = pending[id];
+      if (!p) { return; }
+      delete pending[id];
+      if (ok) { p.resolve(data); } else { p.reject({ code: code || 'EIO', message: msg || '' }); }
+    }
+  };
+  Object.defineProperty(window, 'xshellHost', { value: Object.freeze(api), writable: false, configurable: false, enumerable: false });
+})();"#
+}
+
+/// App 侧桥调用的信封。
+#[derive(Debug)]
+pub struct AppEnvelope {
+    pub id: String,
+    pub token: String,
+    pub cap: String,
+    pub args: Value,
+}
+
+/// 壳页面命令的信封。
+#[derive(Debug)]
+pub struct ShellEnvelope {
+    pub id: String,
+    pub cmd: String,
+    pub args: Value,
+}
+
+/// 解析 App 桥消息。
+pub fn parse_app(payload: &str) -> Option<AppEnvelope> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    if v.get("__xshell__")?.as_i64()? != 1 {
+        return None;
+    }
+    Some(AppEnvelope {
+        id: v.get("id")?.as_str()?.to_string(),
+        token: v.get("token")?.as_str()?.to_string(),
+        cap: v.get("cap")?.as_str()?.to_string(),
+        args: v
+            .get("args")
+            .cloned()
+            .unwrap_or(Value::Object(Default::default())),
+    })
+}
+
+/// 解析壳页面命令。
+pub fn parse_shell(payload: &str) -> Option<ShellEnvelope> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    if v.get("__xshell_shell__")?.as_i64()? != 1 {
+        return None;
+    }
+    Some(ShellEnvelope {
+        id: v.get("id")?.as_str()?.to_string(),
+        cmd: v.get("cmd")?.as_str()?.to_string(),
+        args: v
+            .get("args")
+            .cloned()
+            .unwrap_or(Value::Object(Default::default())),
+    })
+}
+
+/// 生成回传 App 调用结果的 `evaluate_script` 语句。
+pub fn app_result_js(id: &str, r: &Result<Value, CapError>) -> String {
+    match r {
+        Ok(data) => format!(
+            "window.__XSHELL__ && window.__XSHELL__._resolve({}, true, {}, '', '');",
+            js_str_lit(id),
+            serde_json::to_string(data).unwrap_or_else(|_| "null".into())
+        ),
+        Err(e) => format!(
+            "window.__XSHELL__ && window.__XSHELL__._resolve({}, false, null, {}, {});",
+            js_str_lit(id),
+            js_str_lit(e.code),
+            js_str_lit(&e.msg)
+        ),
+    }
+}
+
+/// 生成回传壳页面命令结果的 `evaluate_script` 语句。
+pub fn shell_result_js(id: &str, r: &Result<Value, CapError>) -> String {
+    match r {
+        Ok(data) => format!(
+            "window.xshellHost && window.xshellHost._resolve({}, true, {}, '', '');",
+            js_str_lit(id),
+            serde_json::to_string(data).unwrap_or_else(|_| "null".into())
+        ),
+        Err(e) => format!(
+            "window.xshellHost && window.xshellHost._resolve({}, false, null, {}, {});",
+            js_str_lit(id),
+            js_str_lit(e.code),
+            js_str_lit(&e.msg)
+        ),
+    }
+}
+
+/// 把 Rust 字符串转成 JS 字符串字面量（复用 JSON 转义，JSON 是 JS 的子集）。
+fn js_str_lit(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}

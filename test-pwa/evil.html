@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨源反例页</title>
+<style>
+  body { margin: 0; font: 14px/1.6 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #1a0f0f; color: #ffd7d7; padding: 24px; }
+  h1 { font-size: 16px; }
+  pre { background: #241414; border: 1px solid #662020; border-radius: 10px; padding: 12px;
+        font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+  .ok { color: #7ee2a8; } .err { color: #ff9a9a; }
+</style>
+</head>
+<body>
+<h1>跨源反例页（另一 origin）</h1>
+<p>本页与已安装应用**不同源**（host 不同）。它同样被注入了桥引导脚本并携带同一 token，
+但按 §7.3-2，调用来源 origin 必须等于该 App 注册的 origin，故所有调用应被拒绝（EPERM）。</p>
+<pre id="out">检测桥…</pre>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  function log(s, cls) {
+    out.innerHTML += (cls ? '<span class="' + cls + '">' + s + '</span>' : s) + '\n';
+  }
+  log('location.origin = ' + location.origin);
+  if (typeof window.__XSHELL__ === 'undefined' || !window.__XSHELL__) {
+    log('未检测到桥（若如此，本页在普通浏览器中打开，或壳未注入）。', 'err');
+    return;
+  }
+  log('检测到桥，开始用同一 token 调用 sys.info …');
+  window.__XSHELL__.call('sys.info').then(function (d) {
+    log('✗ 未按预期被拒！返回：' + JSON.stringify(d), 'err');
+  }, function (e) {
+    var ok = e.code === 'EPERM';
+    log((ok ? '✓ 已按预期拒绝' : '△ 被拒但错误码不同') + '  code=' + e.code + '  msg=' + e.message,
+        ok ? 'ok' : 'err');
+  });
+})();
+</script>
+</body>
+</html>

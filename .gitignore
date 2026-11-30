@@ -1,0 +1,21 @@
+# ---- Rust 构建产物 ----
+/target/
+**/*.rs.bk
+*.pdb
+
+# ---- 本地工具 / 调试产物 ----
+.screenshots/
+.trae-html-share-packages/
+*.log
+
+# ---- 壳运行时数据目录（默认落在用户目录，若改到仓库内也不应入库）----
+/XShellData/
+/.xshell/
+
+# ---- 编辑器与系统文件 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
