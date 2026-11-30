@@ -29,6 +29,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.88.0
+          # 默认 profile=minimal，不含 rustfmt；发布前要跑 `cargo fmt --check`。
+          components: rustfmt
 
       - name: 缓存 cargo 依赖与构建产物
         uses: Swatinem/rust-cache@v2

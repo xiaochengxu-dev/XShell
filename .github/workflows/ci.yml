@@ -34,7 +34,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.88.0
-          components: clippy
+          # dtolnay/rust-toolchain 默认 profile=minimal，不带 rustfmt/clippy，
+          # 不显式列出的话 `cargo fmt --check` 会报 'cargo-fmt.exe' is not installed。
+          components: rustfmt, clippy
 
       - name: 缓存 cargo 依赖与构建产物
         uses: Swatinem/rust-cache@v2
