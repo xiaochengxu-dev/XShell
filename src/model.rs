@@ -80,6 +80,16 @@ impl WindowPref {
     }
 }
 
+/// 安装 / 更新审批时用户指定的共享目录申请（§6.5-3）。
+///
+/// 只有 `fs.dir.request` 获批时才允许携带；目录由壳创建在 `<DataRoot>/shared/<slug>/`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirRequestSpec {
+    pub slug: String,
+    /// "rw"（默认） | "ro"。
+    pub mode: String,
+}
+
 /// 面板中展示的 App 视图模型（合并注册表 + 运行态 + 权限计数）。
 #[derive(Debug, Clone, Serialize)]
 pub struct AppView {

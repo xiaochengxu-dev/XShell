@@ -18,6 +18,6 @@
   ],
   "x_shell": {
     "min_shell_version": "0.1",
-    "permissions": ["fs.dir.request"]
+    "permissions": ["fs.dir.request", "notify"]
   }
 }

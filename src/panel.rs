@@ -103,7 +103,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 
 <script>
 (function () {
-  var state = { view: 'list', apps: [], current: null, manifest: null, q: '' };
+  var state = { view: 'list', apps: [], current: null, manifest: null, q: '',
+                reqDirs: [], update: null };
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
     return ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[c]; }); };
@@ -160,8 +161,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     }
   }
   function refresh() {
-    host('apps.list', {}).then(function (r) { state.apps = r.apps || []; renderList(); })
-      .catch(function (e) { toastErr(e); });
+    host('apps.list', {}).then(function (r) {
+      state.apps = r.apps || [];
+      if (state.view === 'list') { renderList(); }
+    }).catch(function (e) { toastErr(e); });
   }
   function openApp(appId) {
     host('apps.open', { app_id: appId }).then(function () {
@@ -180,6 +183,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     m.innerHTML =
       '<div data-a="open">打开</div>' +
       '<div data-a="perms">权限详情</div>' +
+      '<div data-a="update">检查更新 / 权限变更</div>' +
       (a.running ? '<div data-a="stop">结束运行</div>' : '') +
       '<div data-a="uninstall" class="danger">卸载删除</div>';
     m.style.left = Math.min(x, window.innerWidth - 160) + 'px';
@@ -192,6 +196,11 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       closeMenu();
       if (act === 'open') { openApp(appId); }
       else if (act === 'perms') { renderPerms(appId); }
+      else if (act === 'update') {
+        host('apps.check_update', { app_id: appId }).then(function () {
+          toastInfo('正在检查 manifest 更新…');
+        }).catch(function (e) { toastErr(e); });
+      }
       else if (act === 'stop') { host('apps.stop', { app_id: appId }).then(refresh); }
       else if (act === 'uninstall') {
         if (confirm('卸载该应用？将删除其权限、目录数据与本地存储分区，且不可恢复。')) {
@@ -209,6 +218,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     setView('install');
     $('hdTitle').textContent = '安装应用';
     state.manifest = null;
+    state.reqDirs = [];
     $('main').innerHTML =
       '<div class="card">' +
         '<div class="muted" style="margin-bottom:8px">输入 PWA 的 URL（含 Web App Manifest），壳只解析 manifest，不会执行应用代码。</div>' +
@@ -265,6 +275,14 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       }
     }
     html += '</div>';
+    var needsDirs = m.declared_perms && m.declared_perms.indexOf('fs.dir.request') >= 0;
+    if (needsDirs) {
+      html += '<div class="section">申请共享目录（可选，目录由壳在 Data Root 下创建）</div>' +
+              '<div class="card"><div class="row">' +
+              '<input type="text" id="reqSlug" placeholder="目录名，如 music" style="flex:1">' +
+              '<button id="reqAdd">添加</button></div>' +
+              '<div id="reqDirs"></div></div>';
+    }
     html += '<div class="card" style="margin-top:12px"><div class="muted" style="font-size:12px">' +
             '基线权限（免审批）：渲染自己的受控窗口、读写应用私有目录、私域快存。</div></div>';
     html += '<div class="btnrow"><button class="primary" id="doInstall">安装</button>' +
@@ -275,17 +293,131 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     for (var k = 0; k < sws.length; k++) {
       (function (el) { el.onclick = function () { el.classList.toggle('on'); }; })(sws[k]);
     }
+    if (needsDirs) {
+      paintReqDirs();
+      var addBtn = document.getElementById('reqAdd');
+      var slugEl = document.getElementById('reqSlug');
+      var addReq = function () {
+        var slug = slugEl.value.trim();
+        if (!slug) { return; }
+        if (!/^[A-Za-z0-9_-]{1,48}$/.test(slug)) {
+          toastErr({ message: '目录名仅允许字母、数字、- 和 _（1-48 位）' });
+          return;
+        }
+        for (var i = 0; i < state.reqDirs.length; i++) {
+          if (state.reqDirs[i].slug === slug) { return; }
+        }
+        if (state.reqDirs.length >= 8) {
+          toastErr({ message: '一次最多申请 8 个目录' });
+          return;
+        }
+        state.reqDirs.push({ slug: slug, mode: 'rw' });
+        slugEl.value = '';
+        paintReqDirs();
+      };
+      addBtn.onclick = addReq;
+      slugEl.onkeydown = function (e) { if (e.key === 'Enter') { addReq(); } };
+    }
     $('doInstall').onclick = function () {
       var approved = [];
       var on = container.querySelectorAll('.switch[data-perm].on');
       for (var t = 0; t < on.length; t++) { approved.push(on[t].getAttribute('data-perm')); }
+      // 只有获批 fs.dir.request 时才带上申请目录（§6.5-3）。
+      var dirs = approved.indexOf('fs.dir.request') >= 0 ? state.reqDirs.slice() : [];
       $('doInstall').disabled = true;
-      host('install.commit', { approved: approved }).catch(function (e) {
+      host('install.commit', { approved: approved, dirs: dirs }).catch(function (e) {
         $('doInstall').disabled = false;
         toastErr(e);
       });
     };
     $('cancel2').onclick = function () { host('install.cancel', {}); renderList(); };
+  }
+
+  function paintReqDirs() {
+    var box = document.getElementById('reqDirs');
+    if (!box) { return; }
+    if (!state.reqDirs.length) {
+      box.innerHTML = '<div class="muted" style="font-size:12px;margin-top:8px">尚未申请额外目录。</div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < state.reqDirs.length; i++) {
+      var d = state.reqDirs[i];
+      html += '<div class="perm"><div class="grow"><div class="pname">shared/' + esc(d.slug) +
+              ' <span class="badge">' + esc(d.mode) + '</span></div></div>' +
+              '<button class="ghost" data-mode="' + i + '">' + (d.mode === 'rw' ? '改只读' : '改读写') + '</button>' +
+              '<button class="ghost" data-rm="' + i + '">移除</button></div>';
+    }
+    box.innerHTML = html;
+    var btns = box.querySelectorAll('button[data-mode]');
+    for (var k = 0; k < btns.length; k++) {
+      (function (el) {
+        el.onclick = function () {
+          var i = parseInt(el.getAttribute('data-mode'), 10);
+          state.reqDirs[i].mode = state.reqDirs[i].mode === 'rw' ? 'ro' : 'rw';
+          paintReqDirs();
+        };
+      })(btns[k]);
+    }
+    var rms = box.querySelectorAll('button[data-rm]');
+    for (var r = 0; r < rms.length; r++) {
+      (function (el) {
+        el.onclick = function () {
+          state.reqDirs.splice(parseInt(el.getAttribute('data-rm'), 10), 1);
+          paintReqDirs();
+        };
+      })(rms[r]);
+    }
+  }
+
+  // ---------- 更新 / 权限变更再审批（§15-3） ----------
+  function renderUpdate(m, appId, currentGrants) {
+    setView('update');
+    state.update = { appId: appId, current: currentGrants || [], manifest: m };
+    $('hdTitle').textContent = '更新应用';
+    var html = '<div class="banner info">该应用的 manifest 声明了新的权限，需要你重新确认。</div>';
+    html += '<div class="card">' +
+      '<div class="kv"><span class="k">应用</span><span class="v">' + esc(m.name) + '</span></div>' +
+      '<div class="kv"><span class="k">来源</span><span class="v">' + esc(m.origin) + '</span></div>' +
+      '<div class="kv"><span class="k">Manifest</span><span class="v">' + esc(m.manifest_url || '') + '</span></div>';
+    if (m.added_perms && m.added_perms.length) {
+      html += '<div class="kv"><span class="k">新增权限</span><span class="v">' + esc(m.added_perms.join('、')) + '</span></div>';
+    }
+    if (m.removed_perms && m.removed_perms.length) {
+      html += '<div class="kv"><span class="k">移除权限</span><span class="v">' + esc(m.removed_perms.join('、')) + '</span></div>';
+    }
+    html += '</div>';
+    html += '<div class="section">批准权限（仅可批准 manifest 已声明的）</div>';
+    if (!m.declared_perms || !m.declared_perms.length) {
+      html += '<div class="muted">该应用未声明任何期望权限。</div>';
+    } else {
+      for (var i = 0; i < m.declared_perms.length; i++) {
+        var p = m.declared_perms[i];
+        var on = (currentGrants || []).indexOf(p) >= 0;
+        html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p) + '</div>' +
+                '<div class="pdesc">' + esc(m.descs[p] || '') + '</div></div>' +
+                '<div class="switch' + (on ? ' on' : '') + '" data-perm="' + esc(p) + '"></div></div>';
+      }
+    }
+    html += '<div class="btnrow"><button class="primary" id="doUpdate">应用更新</button>' +
+            '<button id="cancelUpd">暂不更新</button></div>';
+    $('main').innerHTML = html;
+
+    var sws = $('main').querySelectorAll('.switch[data-perm]');
+    for (var k = 0; k < sws.length; k++) {
+      (function (el) { el.onclick = function () { el.classList.toggle('on'); }; })(sws[k]);
+    }
+    $('doUpdate').onclick = function () {
+      var approved = [];
+      var on = $('main').querySelectorAll('.switch[data-perm].on');
+      for (var t = 0; t < on.length; t++) { approved.push(on[t].getAttribute('data-perm')); }
+      $('doUpdate').disabled = true;
+      host('install.commit', { approved: approved }).catch(function (e) {
+        $('doUpdate').disabled = false;
+        toastErr(e);
+      });
+    };
+    $('cancelUpd').onclick = function () { host('install.cancel', {}); renderList(); };
   }
 
   // ---------- 权限详情 ----------
@@ -395,14 +527,31 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 
   // ---------- 工具 ----------
   function toastErr(e) {
-    var msg = (e && (e.message || e.code)) || '操作失败';
+    toastBanner('err', (e && (e.message || e.code)) || '操作失败');
+  }
+  function toastInfo(msg) { toastBanner('info', msg); }
+  function toastBanner(kind, msg) {
     var banner = document.createElement('div');
-    banner.className = 'banner err';
+    banner.className = 'banner ' + kind;
     banner.style.margin = '10px 0';
     banner.textContent = msg;
     var main = $('main');
     main.insertBefore(banner, main.firstChild);
     setTimeout(function () { banner.remove(); }, 4000);
+  }
+
+  // 安全提示（导航拦截等）：固定在面板顶部，不随视图切换丢失。
+  function showAlert(msg) {
+    var old = document.getElementById('alertBar');
+    if (old) { old.remove(); }
+    var bar = document.createElement('div');
+    bar.id = 'alertBar';
+    bar.className = 'banner warn';
+    bar.style.cssText = 'position:fixed;left:10px;right:10px;top:10px;z-index:80;' +
+                        'box-shadow:0 8px 24px #0007;';
+    bar.textContent = msg;
+    document.body.appendChild(bar);
+    setTimeout(function () { bar.remove(); }, 8000);
   }
 
   $('search').oninput = function () { state.q = $('search').value; renderList(); };
@@ -422,7 +571,14 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var f = document.getElementById('fetch');
       if (f) { f.disabled = false; }
     },
-    onInstalled: function () { renderList(); refresh(); }
+    onInstalled: function () { renderList(); refresh(); },
+    onUpdateAvailable: function (m, appId, currentGrants) {
+      renderUpdate(m, appId, currentGrants);
+    },
+    onUpdateNone: function () { renderList(); refresh(); toastInfo('已是最新 manifest，无权限变化。'); },
+    onUpdateError: function (msg) { toastErr({ message: msg }); },
+    onUpdated: function () { renderList(); refresh(); toastInfo('应用信息已更新。'); },
+    onAlert: function (msg) { showAlert(msg); }
   };
 
   refresh();

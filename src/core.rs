@@ -1,4 +1,4 @@
-//! 壳内核：注册表 / 权限 / 目录授权的业务逻辑，以及 §7.3 能力校验链的落地。
+//! 壳内核：注册表 / 权限 / 目录授权 / 更新检测的业务逻辑，以及 §7.3 能力校验链的落地。
 //!
 //! 校验链中「token 合法 / origin 匹配 / 窗口实例匹配」三项依赖运行态（会话表、窗口表），
 //! 由 `main` 中的窗口管理器完成；本模块负责「能力 ∈ granted_perms」与「参数落在目录授权
@@ -10,19 +10,22 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::audit::Audit;
 use crate::capability::{self, CapError};
 use crate::db::Db;
 use crate::manifest::FetchedManifest;
 use crate::model::{
-    AppRecord, AppView, BASELINE_PERMS, DirGrant, PermView, REQUESTABLE_PERMS, WindowPref,
+    AppRecord, AppView, BASELINE_PERMS, DirGrant, DirRequestSpec, PermView, REQUESTABLE_PERMS,
+    WindowPref,
 };
 use crate::paths::DataRoot;
 use crate::util::{b64, new_token, now_ms, sha256_hex, validate_slug};
 
-/// 壳内核：持有 Data Root 与数据库句柄。
+/// 壳内核：持有 Data Root、数据库句柄与审计日志。
 pub struct Core {
     pub data_root: DataRoot,
     pub db: Db,
+    pub audit: Audit,
 }
 
 impl Core {
@@ -31,7 +34,12 @@ impl Core {
             .init_layout()
             .context("初始化 Data Root 布局失败")?;
         let db = Db::open(&data_root.db_path())?;
-        Ok(Self { data_root, db })
+        let audit = Audit::new(&data_root.root);
+        Ok(Self {
+            data_root,
+            db,
+            audit,
+        })
     }
 
     // ---------------- 视图模型 ----------------
@@ -86,9 +94,18 @@ impl Core {
         Ok((perms, dirs))
     }
 
+    /// 当前生效的权限集合（供窗口权限处理器实时查询）。
+    pub fn granted(&self, app_id: &str) -> Result<HashSet<String>> {
+        Ok(self
+            .db
+            .list_grants(app_id)?
+            .into_iter()
+            .collect::<HashSet<String>>())
+    }
+
     // ---------------- 安装 / 卸载 ----------------
 
-    /// 安装：注册一条记录 + 建目录 + 写权限表 + 授予自有目录。
+    /// 安装：注册一条记录 + 建目录 + 写权限表 + 授予自有目录 + 创建并授予申请目录。
     ///
     /// 原子性（§4.3）：任一步失败即回滚已建的目录与数据库行，避免半装中间态。
     pub fn install(
@@ -96,13 +113,20 @@ impl Core {
         m: &FetchedManifest,
         app_id: &str,
         approved: &[String],
+        dirs: &[DirRequestSpec],
         icon: Option<(Vec<u8>, String)>,
     ) -> Result<()> {
         if self.db.get_app(app_id)?.is_some() {
             anyhow::bail!("该应用已安装");
         }
+        // 申请目录必须先获批 fs.dir.request（§6.5-3）。
+        let dirs_permitted = m.declared_perms.iter().any(|p| p == "fs.dir.request")
+            && approved.iter().any(|p| p == "fs.dir.request");
+        if !dirs.is_empty() && !dirs_permitted {
+            anyhow::bail!("未批准 fs.dir.request 权限，不能创建申请目录");
+        }
 
-        let result = self.install_inner(m, app_id, approved, icon);
+        let result = self.install_inner(m, app_id, approved, dirs, icon);
         if result.is_err() {
             // 回滚（先删库再删目录；库删失败也不阻断目录清理）
             let _ = self.db.delete_app(app_id);
@@ -116,6 +140,7 @@ impl Core {
         m: &FetchedManifest,
         app_id: &str,
         approved: &[String],
+        dirs: &[DirRequestSpec],
         icon: Option<(Vec<u8>, String)>,
     ) -> Result<()> {
         // 1. 目录：App 私有目录由壳在 Data Root 下创建（§5.2）
@@ -166,6 +191,114 @@ impl Core {
             source: "own".to_string(),
         };
         self.db.add_dir_grant(&own)?;
+
+        // 7. 安装时申请的共享目录（§6.5-3）：同样由壳在 Data Root 下创建
+        for spec in dirs {
+            let g = self.create_shared_grant(app_id, &spec.slug, &spec.mode)?;
+            self.audit.record(
+                "dir.add",
+                Some(app_id),
+                json!({ "grant_id": g.grant_id, "rel_path": g.rel_path, "mode": g.mode }),
+            );
+        }
+
+        self.audit.record(
+            "install.commit",
+            Some(app_id),
+            json!({
+                "name": rec.name,
+                "origin": rec.origin,
+                "declared_perms": rec.declared_perms,
+                "granted_perms": approved,
+                "dirs": dirs.iter().map(|d| d.slug.clone()).collect::<Vec<_>>(),
+            }),
+        );
+        Ok(())
+    }
+
+    /// 权限变化后重新落库 manifest 快照（§15-3 / §17.3-1）。
+    ///
+    /// - 权限上限收敛：已不在新 declared 中的授权立即吊销；
+    /// - `approved` 为 `Some` 时表示经过了再审批：declared 内按该清单授予 / 回收；
+    /// - `approved` 为 `None` 时表示仅为内容更新：保留现有声明内授权。
+    pub fn update_manifest(
+        &self,
+        app_id: &str,
+        m: &FetchedManifest,
+        approved: Option<&[String]>,
+    ) -> Result<()> {
+        let mut rec = self
+            .db
+            .get_app(app_id)?
+            .ok_or_else(|| anyhow::anyhow!("应用不存在"))?;
+        if rec.origin != m.origin {
+            anyhow::bail!("manifest 的 origin 已变化，需卸载后重新安装");
+        }
+
+        let current = self.db.list_grants(app_id)?;
+
+        // 1. 超出新 declared 上限的权限一律吊销（§6.4）
+        for p in &current {
+            if BASELINE_PERMS.contains(&p.as_str()) {
+                continue;
+            }
+            if !m.declared_perms.iter().any(|d| d == p) {
+                self.db.set_perm(app_id, p, false)?;
+                self.audit.record(
+                    "perm.revoke",
+                    Some(app_id),
+                    json!({ "perm": p, "reason": "no-longer-declared" }),
+                );
+            }
+        }
+
+        // 2. 再审批结果落地（预先勾选当前授权，故这里按清单整体覆盖）
+        if let Some(list) = approved {
+            for p in &m.declared_perms {
+                let want = list.iter().any(|a| a == p);
+                let had = current.iter().any(|c| c == p);
+                if want && !had {
+                    self.db.set_perm(app_id, p, true)?;
+                    self.audit
+                        .record("perm.grant", Some(app_id), json!({ "perm": p }));
+                } else if !want && had {
+                    self.db.set_perm(app_id, p, false)?;
+                    self.audit
+                        .record("perm.revoke", Some(app_id), json!({ "perm": p }));
+                }
+            }
+        }
+
+        // 3. fs.dir.request 失效 → 申请型目录授权一并失效
+        if !self.db.has_grant(app_id, "fs.dir.request")? {
+            for g in self.db.list_dir_grants(app_id)? {
+                if g.source != "own" {
+                    self.db.remove_dir_grant(&g.grant_id)?;
+                    self.audit.record(
+                        "dir.remove",
+                        Some(app_id),
+                        json!({ "grant_id": g.grant_id, "rel_path": g.rel_path }),
+                    );
+                }
+            }
+        }
+
+        // 4. 更新注册表内容
+        rec.name = m.name.clone();
+        rec.start_url = m.start_url.clone();
+        rec.manifest_snapshot = m.snapshot.clone();
+        rec.manifest_hash = m.hash.clone();
+        rec.declared_perms = m.declared_perms.clone();
+        self.db.update_app(&rec)?;
+
+        self.audit.record(
+            "manifest.update",
+            Some(app_id),
+            json!({
+                "declared_perms": rec.declared_perms,
+                "re_approved": approved.is_some(),
+            }),
+        );
         Ok(())
     }
 
@@ -175,6 +308,7 @@ impl Core {
     pub fn uninstall(&self, app_id: &str) -> Result<()> {
         self.db.delete_app(app_id)?;
         let _ = std::fs::remove_dir_all(self.data_root.app_dir(app_id));
+        self.audit.record("uninstall", Some(app_id), json!({}));
         Ok(())
     }
 
@@ -194,7 +328,27 @@ impl Core {
         if is_baseline && !granted {
             anyhow::bail!("基线权限不可撤销: {perm}");
         }
-        self.db.set_perm(app_id, perm, granted)
+        self.db.set_perm(app_id, perm, granted)?;
+
+        // 撤销 fs.dir.request 时，其名下的申请目录授权必须同步失效（§6.4 实时生效）。
+        if perm == "fs.dir.request" && !granted {
+            for g in self.db.list_dir_grants(app_id)? {
+                if g.source != "own" {
+                    self.db.remove_dir_grant(&g.grant_id)?;
+                    self.audit.record(
+                        "dir.remove",
+                        Some(app_id),
+                        json!({ "grant_id": g.grant_id, "rel_path": g.rel_path, "reason": "perm-revoked" }),
+                    );
+                }
+            }
+        }
+        self.audit.record(
+            if granted { "perm.grant" } else { "perm.revoke" },
+            Some(app_id),
+            json!({ "perm": perm }),
+        );
+        Ok(())
     }
 
     /// 一键全部撤销：清空期望权限与申请型目录授权，仅保留基线与自有目录。
@@ -207,6 +361,8 @@ impl Core {
                 self.db.remove_dir_grant(&g.grant_id)?;
             }
         }
+        self.audit
+            .record("perm.revoke_all", Some(app_id), json!({}));
         Ok(())
     }
 
@@ -215,10 +371,21 @@ impl Core {
         if !self.db.has_grant(app_id, "fs.dir.request")? {
             anyhow::bail!("该应用未获得 fs.dir.request 权限");
         }
-        let slug = validate_slug(slug).map_err(|e| anyhow::anyhow!(e))?;
-        if self.db.find_dir_grant_by_label(app_id, &slug)?.is_some() {
+        if self.db.find_dir_grant_by_label(app_id, slug)?.is_some() {
             anyhow::bail!("目录已存在: {slug}");
         }
+        let g = self.create_shared_grant(app_id, slug, mode)?;
+        self.audit.record(
+            "dir.add",
+            Some(app_id),
+            json!({ "grant_id": g.grant_id, "rel_path": g.rel_path, "mode": g.mode }),
+        );
+        Ok(g)
+    }
+
+    /// 创建 `shared/<slug>/` 并写入授权记录（调用方负责权限判定）。
+    fn create_shared_grant(&self, app_id: &str, slug: &str, mode: &str) -> Result<DirGrant> {
+        let slug = validate_slug(slug).map_err(|e| anyhow::anyhow!(e))?;
         let mode = if mode == "ro" { "ro" } else { "rw" };
         std::fs::create_dir_all(self.data_root.shared_app_dir(&slug))?;
         let g = DirGrant {
@@ -234,7 +401,21 @@ impl Core {
     }
 
     pub fn remove_dir_grant(&self, grant_id: &str) -> Result<()> {
-        self.db.remove_dir_grant(grant_id)
+        let owner = self
+            .db
+            .list_all_dir_grants()?
+            .into_iter()
+            .find(|g| g.grant_id == grant_id)
+            .map(|g| (g.app_id, g.rel_path, g.source));
+        self.db.remove_dir_grant(grant_id)?;
+        if let Some((app_id, rel_path, _)) = owner {
+            self.audit.record(
+                "dir.remove",
+                Some(&app_id),
+                json!({ "grant_id": grant_id, "rel_path": rel_path }),
+            );
+        }
+        Ok(())
     }
 
     // ---------------- 能力调用（§7.3 第 4/5 项） ----------------
@@ -253,27 +434,44 @@ impl Core {
         if let Some(needed) = perm_for_cap(cap) {
             let granted = self.db.list_grants(app_id).map_err(eio)?;
             if !granted.iter().any(|p| p == needed) {
+                self.audit.record(
+                    "bridge.deny",
+                    Some(app_id),
+                    json!({ "cap": cap, "code": "EPERM", "need": needed }),
+                );
                 return Err(CapError::new("EPERM", format!("缺少权限: {needed}")));
             }
         }
 
         // 目录申请是写操作，单独处理（§5.3 申请型目录）
-        if cap == "fs.dir.request" {
-            return self.dir_request(app_id, args);
-        }
+        let result = if cap == "fs.dir.request" {
+            self.dir_request(app_id, args)
+        } else {
+            let grants = self.db.list_dir_grants(app_id).map_err(eio)?;
+            let granted = self.db.list_grants(app_id).map_err(eio)?;
+            capability::execute(
+                app_id,
+                origin,
+                &self.data_root.root,
+                &grants,
+                &granted,
+                cap,
+                args,
+            )
+        };
 
-        // §7.3-5：参数落在目录授权作用域内
-        let grants = self.db.list_dir_grants(app_id).map_err(eio)?;
-        let granted = self.db.list_grants(app_id).map_err(eio)?;
-        capability::execute(
-            app_id,
-            origin,
-            &self.data_root.root,
-            &grants,
-            &granted,
-            cap,
-            args,
-        )
+        // 审计：只记元数据，绝不记录文件内容（§17.2-4）
+        let mut detail = audit_args(args);
+        detail["cap"] = json!(cap);
+        match &result {
+            Ok(_) => detail["ok"] = json!(true),
+            Err(e) => {
+                detail["ok"] = json!(false);
+                detail["code"] = json!(e.code);
+            }
+        }
+        self.audit.record("bridge.call", Some(app_id), detail);
+        result
     }
 
     /// 运行时目录申请（§5.3）：创建 `shared/<slug>/` 并授权给该 App。
@@ -313,6 +511,11 @@ impl Core {
             source: "request".to_string(),
         };
         self.db.add_dir_grant(&g).map_err(eio)?;
+        self.audit.record(
+            "dir.request",
+            Some(app_id),
+            json!({ "grant_id": g.grant_id, "rel_path": g.rel_path, "mode": g.mode }),
+        );
         Ok(json!({ "grant_id": g.grant_id, "label": g.label, "mode": g.mode }))
     }
 
@@ -347,6 +550,20 @@ fn perm_for_cap(cap: &str) -> Option<&'static str> {
     }
 }
 
+/// 审计用的调用参数摘要（剔除正文，避免审计文件膨胀 / 泄露内容）。
+fn audit_args(args: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in ["dir", "rel", "encoding", "slug", "mode", "recursive"] {
+        if let Some(v) = args.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    if let Some(data) = args.get("data").and_then(|v| v.as_str()) {
+        out.insert("bytes".to_string(), json!(data.len()));
+    }
+    Value::Object(out)
+}
+
 /// 基线权限的中文说明（权限详情页展示用）。
 const BASELINE_VIEW: &[(&str, &str)] = &[
     ("window.render", "渲染自己的受控窗口"),
@@ -374,4 +591,453 @@ fn icon_data_url(path: &str) -> Option<String> {
         _ => "image/png",
     };
     Some(format!("data:{mime};base64,{}", b64(&bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::DirRequestSpec;
+    use crate::paths::DataRoot;
+    use crate::util::{new_token, sha256_hex};
+
+    /// 测试用 manifest 原文快照。
+    const SNAPSHOT: &str = "{\"name\":\"测试应用\"}";
+
+    struct Env {
+        core: Core,
+        root: std::path::PathBuf,
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("xshell-core-{}", new_token()));
+            std::fs::create_dir_all(&root).unwrap();
+            let core = Core::new(DataRoot::new(root.clone())).unwrap();
+            Self { core, root }
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn manifest(origin: &str, declared: &[&str]) -> FetchedManifest {
+        FetchedManifest {
+            manifest_url: format!("{origin}/manifest.webmanifest"),
+            id: Some("id-1".into()),
+            origin: origin.into(),
+            start_url: format!("{origin}/"),
+            name: "测试应用".into(),
+            declared_perms: declared.iter().map(|s| s.to_string()).collect(),
+            unknown_perms: vec![],
+            icon_url: None,
+            snapshot: SNAPSHOT.to_string(),
+            hash: sha256_hex(SNAPSHOT.as_bytes()),
+            min_shell_version: None,
+        }
+    }
+
+    fn own_grant(core: &Core, app_id: &str) -> DirGrant {
+        core.db
+            .list_dir_grants(app_id)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.source == "own")
+            .unwrap()
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn install_grants_baseline_own_dir_and_requested_dirs() {
+        let env = Env::new();
+        let dirs = vec![DirRequestSpec {
+            slug: "music".into(),
+            mode: "rw".into(),
+        }];
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &strings(&["fs.dir.request"]),
+                &dirs,
+                None,
+            )
+            .unwrap();
+
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        assert_eq!(rec.origin, "https://example.com");
+        assert_eq!(rec.declared_perms, strings(&["fs.dir.request"]));
+
+        let granted = env.core.db.list_grants("app-1").unwrap();
+        for p in crate::model::BASELINE_PERMS {
+            assert!(granted.iter().any(|g| g == p), "缺少基线权限 {p}");
+        }
+        assert!(granted.iter().any(|g| g == "fs.dir.request"));
+
+        let dirs_in_db = env.core.db.list_dir_grants("app-1").unwrap();
+        assert_eq!(dirs_in_db.len(), 2);
+        assert!(dirs_in_db.iter().any(|g| g.rel_path == "apps/app-1/data"));
+        assert!(dirs_in_db.iter().any(|g| g.rel_path == "shared/music"));
+
+        // 目录由壳在 Data Root 下真实创建（§5.2）。
+        assert!(env.root.join("apps/app-1/data").is_dir());
+        assert!(env.root.join("shared/music").is_dir());
+    }
+
+    #[test]
+    fn install_rejects_dirs_without_permission() {
+        let env = Env::new();
+        let dirs = vec![DirRequestSpec {
+            slug: "music".into(),
+            mode: "rw".into(),
+        }];
+        let err = env
+            .core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &[],
+                &dirs,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("fs.dir.request"));
+        assert!(env.core.db.get_app("app-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn install_rolls_back_on_invalid_dir_slug() {
+        let env = Env::new();
+        let dirs = vec![DirRequestSpec {
+            slug: "bad slug".into(),
+            mode: "rw".into(),
+        }];
+        assert!(
+            env.core
+                .install(
+                    &manifest("https://example.com", &["fs.dir.request"]),
+                    "app-rollback",
+                    &strings(&["fs.dir.request"]),
+                    &dirs,
+                    None,
+                )
+                .is_err()
+        );
+        // 失败不得留下半装中间态（§4.3）。
+        assert!(env.core.db.get_app("app-rollback").unwrap().is_none());
+        assert!(!env.root.join("apps/app-rollback").exists());
+        assert!(env.core.db.list_grants("app-rollback").unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_perm_respects_declared_upper_bound() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["notify"]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        // 未声明 → 不能授予（§6.4）。
+        assert!(env.core.set_perm("app-1", "clipboard", true).is_err());
+        assert!(env.core.set_perm("app-1", "notify", true).is_ok());
+        // 基线不可撤销。
+        assert!(env.core.set_perm("app-1", "fs.own", false).is_err());
+    }
+
+    #[test]
+    fn revoking_dir_request_drops_request_grants() {
+        let env = Env::new();
+        let dirs = vec![DirRequestSpec {
+            slug: "music".into(),
+            mode: "rw".into(),
+        }];
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &strings(&["fs.dir.request"]),
+                &dirs,
+                None,
+            )
+            .unwrap();
+        env.core.set_perm("app-1", "fs.dir.request", false).unwrap();
+
+        let dirs_in_db = env.core.db.list_dir_grants("app-1").unwrap();
+        assert_eq!(dirs_in_db.len(), 1);
+        assert_eq!(dirs_in_db[0].source, "own");
+        // 授权记录消失但目录仍在（shared 目录可能被其他 App 共享）。
+        assert!(env.root.join("shared/music").is_dir());
+    }
+
+    #[test]
+    fn revoke_all_keeps_baseline_and_own_dir() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["notify", "fs.dir.request"]),
+                "app-1",
+                &strings(&["notify", "fs.dir.request"]),
+                &[DirRequestSpec {
+                    slug: "music".into(),
+                    mode: "rw".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        env.core.revoke_all("app-1").unwrap();
+
+        let granted = env.core.db.list_grants("app-1").unwrap();
+        assert!(granted.iter().any(|p| p == "fs.own"));
+        assert!(!granted.iter().any(|p| p == "notify"));
+        assert!(!granted.iter().any(|p| p == "fs.dir.request"));
+
+        let dirs = env.core.db.list_dir_grants("app-1").unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].source, "own");
+    }
+
+    #[test]
+    fn uninstall_removes_rows_dirs_and_cascades() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &strings(&["fs.dir.request"]),
+                &[DirRequestSpec {
+                    slug: "music".into(),
+                    mode: "rw".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(env.root.join("apps/app-1/data").is_dir());
+
+        env.core.uninstall("app-1").unwrap();
+        assert!(env.core.db.get_app("app-1").unwrap().is_none());
+        assert!(!env.root.join("apps/app-1").exists());
+        assert!(env.core.db.list_grants("app-1").unwrap().is_empty());
+        assert!(env.core.db.list_dir_grants("app-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn app_call_writes_and_reads_inside_own_dir() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let own = own_grant(&env.core, "app-1");
+
+        let w = env
+            .core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.write",
+                &json!({ "dir": own.grant_id, "rel": "notes/hi.txt", "data": "hello" }),
+            )
+            .unwrap();
+        assert_eq!(w["size"], 5);
+        let on_disk =
+            std::fs::read_to_string(env.root.join("apps/app-1/data/notes/hi.txt")).unwrap();
+        assert_eq!(on_disk, "hello");
+
+        let r = env
+            .core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.read",
+                &json!({ "dir": own.grant_id, "rel": "notes/hi.txt" }),
+            )
+            .unwrap();
+        assert_eq!(r["data"], "hello");
+    }
+
+    #[test]
+    fn app_call_denies_capability_without_grant() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let err = env
+            .core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.dir.request",
+                &json!({ "slug": "demo" }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "EPERM");
+        assert!(!env.root.join("shared/demo").exists());
+    }
+
+    #[test]
+    fn dir_request_is_idempotent() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &strings(&["fs.dir.request"]),
+                &[],
+                None,
+            )
+            .unwrap();
+        let a = env
+            .core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.dir.request",
+                &json!({ "slug": "demo" }),
+            )
+            .unwrap();
+        let b = env
+            .core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.dir.request",
+                &json!({ "slug": "demo", "mode": "rw" }),
+            )
+            .unwrap();
+        assert_eq!(a["grant_id"], b["grant_id"]);
+        assert_eq!(env.core.db.list_dir_grants("app-1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn update_manifest_grants_new_declared_perms() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &strings(&["fs.dir.request"]),
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let next = manifest("https://example.com", &["fs.dir.request", "notify"]);
+        env.core
+            .update_manifest(
+                "app-1",
+                &next,
+                Some(&strings(&["fs.dir.request", "notify"])),
+            )
+            .unwrap();
+
+        let granted = env.core.db.list_grants("app-1").unwrap();
+        assert!(granted.iter().any(|p| p == "notify"));
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        assert_eq!(rec.declared_perms, strings(&["fs.dir.request", "notify"]));
+        assert_eq!(rec.manifest_hash, next.hash);
+    }
+
+    #[test]
+    fn update_manifest_shrinks_permissions_and_dirs() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["fs.dir.request"]),
+                "app-1",
+                &strings(&["fs.dir.request"]),
+                &[DirRequestSpec {
+                    slug: "music".into(),
+                    mode: "rw".into(),
+                }],
+                None,
+            )
+            .unwrap();
+
+        // manifest 收缩到不再声明任何期望权限。
+        env.core
+            .update_manifest("app-1", &manifest("https://example.com", &[]), None)
+            .unwrap();
+
+        let granted = env.core.db.list_grants("app-1").unwrap();
+        assert!(!granted.iter().any(|p| p == "fs.dir.request"));
+        let dirs = env.core.db.list_dir_grants("app-1").unwrap();
+        assert_eq!(dirs.len(), 1, "申请型目录授权应随权限失效");
+        assert_eq!(dirs[0].source, "own");
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        assert!(rec.declared_perms.is_empty());
+    }
+
+    #[test]
+    fn update_manifest_rejects_origin_change() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert!(
+            env.core
+                .update_manifest("app-1", &manifest("https://evil.example", &[]), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn app_id_is_stable_and_origin_scoped() {
+        let a = derive_app_id("https://example.com", "id-1");
+        let b = derive_app_id("https://example.com", "id-1");
+        let c = derive_app_id("https://example.com", "id-2");
+        let d = derive_app_id("https://other.example", "id-1");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn perm_views_expose_declared_and_granted() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &["notify"]),
+                "app-1",
+                &strings(&["notify"]),
+                &[],
+                None,
+            )
+            .unwrap();
+        let (perms, dirs) = env.core.perm_views("app-1").unwrap();
+        let notify = perms.iter().find(|p| p.perm == "notify").unwrap();
+        assert!(notify.declared);
+        assert!(notify.granted);
+        let clipboard = perms.iter().find(|p| p.perm == "clipboard").unwrap();
+        assert!(!clipboard.declared);
+        assert!(!clipboard.granted);
+        assert_eq!(dirs.len(), 1);
+    }
 }

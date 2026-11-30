@@ -12,6 +12,11 @@ use url::Url;
 use crate::model::SHELL_VERSION;
 use crate::util::{origin_of, sha256_hex};
 
+/// manifest 响应体上限（防超大批量拉取）。
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// 图标响应体上限。
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     name: Option<String>,
@@ -90,7 +95,9 @@ fn get_text(url: &str) -> Result<String, String> {
         .call()
         .map_err(|e| format!("请求失败: {e}"))?;
     let mut body = res.into_body();
-    body.read_to_string()
+    body.with_config()
+        .limit(MAX_MANIFEST_BYTES)
+        .read_to_string()
         .map_err(|e| format!("读取响应失败: {e}"))
 }
 
@@ -228,6 +235,15 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         .or_else(|| origin_of(&manifest_url))
         .ok_or_else(|| "无法确定应用 origin".to_string())?;
 
+    // PWA 的 start_url 必须与 manifest 同源，否则注册 origin 与用户看到的来源不一致。
+    let manifest_origin =
+        origin_of(&manifest_url).ok_or_else(|| "无法确定 manifest 的 origin".to_string())?;
+    if manifest_origin != origin {
+        return Err(format!(
+            "start_url 的 origin（{origin}）与 manifest 的 origin（{manifest_origin}）不一致"
+        ));
+    }
+
     let name = raw
         .name
         .clone()
@@ -299,7 +315,11 @@ pub fn fetch_bytes(url: &str) -> Option<(Vec<u8>, String)> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let mut body = res.into_body();
-    let bytes = body.read_to_vec().ok()?;
+    let bytes = body
+        .with_config()
+        .limit(MAX_ICON_BYTES)
+        .read_to_vec()
+        .ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -332,4 +352,56 @@ pub fn fetch_bytes(url: &str) -> Option<(Vec<u8>, String)> {
         }
     };
     Some((bytes, ext.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_compare_handles_numeric_parts() {
+        assert!(version_ge("0.1", "0.1"));
+        assert!(version_ge("0.2", "0.1"));
+        assert!(version_ge("1.0.0", "0.9.9"));
+        assert!(version_ge("0.10", "0.9"));
+        assert!(!version_ge("0.1", "0.2"));
+        assert!(!version_ge("1.0", "1.0.1"));
+    }
+
+    #[test]
+    fn discovers_manifest_link_in_html() {
+        assert_eq!(
+            find_manifest_link("<head><link rel=\"manifest\" href=\"/app.webmanifest\"></head>")
+                .as_deref(),
+            Some("/app.webmanifest")
+        );
+        assert_eq!(
+            find_manifest_link("<link rel='manifest' href='m.json'>").as_deref(),
+            Some("m.json")
+        );
+        assert_eq!(
+            find_manifest_link("<link rel=manifest href=https://cdn.example/m.webmanifest>")
+                .as_deref(),
+            Some("https://cdn.example/m.webmanifest")
+        );
+        assert_eq!(
+            find_manifest_link("<html><body>no manifest</body></html>"),
+            None
+        );
+    }
+
+    #[test]
+    fn input_url_is_normalized() {
+        assert_eq!(
+            normalize_input_url("example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            normalize_input_url("  http://127.0.0.1:8787/app  ").unwrap(),
+            "http://127.0.0.1:8787/app"
+        );
+        assert!(normalize_input_url("   ").is_err());
+        assert!(normalize_input_url("ftp://example.com").is_err());
+        assert!(normalize_input_url("file:///C:/x").is_err());
+    }
 }

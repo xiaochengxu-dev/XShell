@@ -52,7 +52,9 @@ fn is_windows_reserved(name: &str) -> bool {
         "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
     ];
     let n = name.trim_end_matches(['.', ' ']);
-    RESERVED.contains(&n)
+    // 带扩展名的写法同样保留（如 `NUL.txt` 在 Windows 上依旧指向设备）。
+    let stem = n.split('.').next().unwrap_or(n);
+    RESERVED.contains(&stem.to_ascii_lowercase().as_str())
 }
 
 /// 归一化并校验 App 传入的相对路径，返回以 `/` 分隔的安全相对路径。
@@ -130,4 +132,117 @@ pub fn new_token() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_is_normalized_without_default_port() {
+        assert_eq!(
+            origin_of("https://example.com/app/index.html").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            origin_of("https://example.com:443/a").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            origin_of("http://127.0.0.1:8787/").as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+        // 非 http(s) 的 opaque origin 一律无效（桥只接受已注册 origin）。
+        assert_eq!(origin_of("about:blank"), None);
+        assert_eq!(origin_of("file:///C:/x.html"), None);
+        assert_eq!(origin_of("not a url"), None);
+    }
+
+    #[test]
+    fn rel_path_rejects_escape_vectors() {
+        for bad in [
+            r"../../shell.db",
+            r"a/../../b",
+            r"..",
+            r"/abs/path",
+            r"\\server\share",
+            r"C:/Windows",
+            r"c:\x",
+            r"a:b",
+            r"a/b:stream",
+            "a.",
+            "a ",
+            "CON",
+            "nul.txt",
+            "aux/file",
+            "",
+            ".",
+            "a\x07b",
+        ] {
+            assert!(
+                normalize_rel_path(bad).is_err(),
+                "应拒绝非法相对路径: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rel_path_is_normalized() {
+        assert_eq!(normalize_rel_path("a/b.txt").unwrap(), "a/b.txt");
+        assert_eq!(normalize_rel_path("a//b").unwrap(), "a/b");
+        assert_eq!(normalize_rel_path("./a/./b").unwrap(), "a/b");
+        assert_eq!(normalize_rel_path(r"a\b\c.txt").unwrap(), "a/b/c.txt");
+        assert_eq!(
+            normalize_rel_path("notes/中文.txt").unwrap(),
+            "notes/中文.txt"
+        );
+    }
+
+    #[test]
+    fn slug_rules() {
+        for ok in ["music", "a-b_c", "A1", "1234567890"] {
+            assert!(validate_slug(ok).is_ok(), "应接受 {ok:?}");
+        }
+        for bad in [
+            "",
+            " ",
+            "con",
+            "NUL",
+            "a b",
+            "a.b",
+            "a/b",
+            "中文",
+            "a-very-long-slug-that-exceeds-the-forty-eight-character-limit",
+        ] {
+            assert!(validate_slug(bad).is_err(), "应拒绝 {bad:?}");
+        }
+    }
+
+    #[test]
+    fn sha256_matches_known_digest() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn base64_roundtrip() {
+        let raw = "hello 世界".as_bytes();
+        assert_eq!(b64_decode(&b64(raw)).unwrap(), raw);
+        assert!(b64_decode("!!!not base64!!!").is_err());
+    }
+
+    #[test]
+    fn tokens_are_unique_and_hex() {
+        let a = new_token();
+        let b = new_token();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
 }

@@ -55,6 +55,11 @@
     <button data-act="own.stat">stat</button>
   </div>
 
+  <h2>能力门禁</h2>
+  <div class="grid">
+    <button data-act="notify">Notification（需 notify 权限）</button>
+  </div>
+
   <h2>申请型共享目录（需 fs.dir.request 权限）</h2>
   <div class="grid">
     <button data-act="shared.request">申请 shared/demo（rw）</button>
@@ -68,7 +73,8 @@
     <button data-act="bad.escape" class="danger">路径越界 ../../shell.db → EINVAL</button>
     <button data-act="bad.unknown_cap" class="danger">未知能力 net.request → EUNSUPPORTED</button>
     <button data-act="bad.perm" class="danger">未授权能力探测</button>
-    <button data-act="bad.origin" class="danger">跳到另一 origin 调用 → EPERM</button>
+    <button data-act="bad.nav" class="danger">跳到另一 origin → 应被拦截</button>
+    <button data-act="bad.iframe" class="danger">iframe 内桥注入 → 应无桥</button>
   </div>
 
   <h2>日志</h2>
@@ -206,12 +212,62 @@
       // fs.dir.request 若未在安装时批准，应返回 EPERM（已批准则为正常成功，属预期）。
       return expectReject('fs.dir.request', { slug: 'probe-' + Date.now(), mode: 'rw' }, null);
     },
-    'bad.origin': function () {
+    'notify': function () {
+      title('系统通知');
+      if (typeof Notification === 'undefined') {
+        line('l-err', '当前环境不支持 Notification');
+        return;
+      }
+      line('l-dim', 'permission = ' + Notification.permission);
+      if (Notification.permission === 'denied') {
+        line('l-err', '✗ 已被壳拒绝（未授予 notify 权限）');
+        return;
+      }
+      return Notification.requestPermission().then(function (p) {
+        line(p === 'granted' ? 'l-ok' : 'l-err', 'requestPermission = ' + p);
+        if (p === 'granted') { new Notification('XShell 测试台', { body: '来自 WebView2 的系统通知' }); }
+      });
+    },
+
+    'bad.nav': function () {
       var other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
       var url = location.protocol + '//' + other + ':' + location.port + '/evil.html';
-      title('跨源反例');
-      line('l-dim', '即将跳转到另一 origin：' + url + '（该页会复用同一 token 调用桥）');
-      setTimeout(function () { location.href = url; }, 700);
+      var before = location.href;
+      title('跨源导航拦截（§8.3）');
+      line('l-dim', '尝试跳转到另一 origin：' + url);
+      setTimeout(function () { location.href = url; }, 300);
+      return new Promise(function (resolve) {
+        setTimeout(function () {
+          if (location.href === before) {
+            line('l-ok', '✓ 导航已被壳拦截，页面仍停留在注册 origin');
+          } else {
+            line('l-err', '✗ 导航未被拦截：' + location.href);
+          }
+          resolve();
+        }, 1600);
+      });
+    },
+
+    'bad.iframe': function () {
+      title('iframe 注入检测（§8.1）');
+      return new Promise(function (resolve) {
+        var f = document.createElement('iframe');
+        f.style.cssText = 'width:1px;height:1px;opacity:0;position:absolute';
+        f.src = './frame-probe.html';
+        f.onload = function () {
+          var has = null;
+          try {
+            var probe = f.contentWindow && f.contentWindow.__XSHELL_PROBE__;
+            has = probe ? probe.hasBridge : (!!(f.contentWindow && f.contentWindow.__XSHELL__));
+          } catch (e) { has = null; }
+          if (has === false) { line('l-ok', '✓ iframe 内无桥（仅主框架持有入口）'); }
+          else if (has === true) { line('l-err', '✗ iframe 内也注入了桥'); }
+          else { line('l-dim', '无法判定（探针不可读）'); }
+          f.remove();
+          resolve();
+        };
+        document.body.appendChild(f);
+      });
     }
   };
 

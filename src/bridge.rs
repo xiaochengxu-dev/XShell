@@ -16,6 +16,9 @@ use crate::capability::CapError;
 pub fn app_bootstrap_js(token: &str) -> String {
     format!(
         r#"(function () {{
+  // WebView2 会把初始化脚本注入所有子框架（含跨源 iframe）；桥只应存在主框架（§8.1）。
+  // 这里用 JS 层判据兜底，避免第三方 iframe 拿到桥入口。
+  try {{ if (window.top !== window.self) {{ return; }} }} catch (e) {{ return; }}
   if (window.__XSHELL__) {{ return; }}
   var TOKEN = {token_lit};
   var seq = 0;
@@ -29,8 +32,6 @@ pub fn app_bootstrap_js(token: &str) -> String {
   var api = {{
     version: {version_lit},
     platform: 'windows',
-    token: TOKEN,
-    resolve: function (p) {{ return p; }},
     call: function (cap, args) {{
       return new Promise(function (resolve, reject) {{
         var id = 'c' + (++seq) + '_' + Math.random().toString(36).slice(2);
@@ -61,6 +62,7 @@ pub fn app_bootstrap_js(token: &str) -> String {
 /// 壳页面是**受信**的，命令直接进入内核（与 App 的桥分开两条入口，避免混淆）。
 pub fn shell_host_js() -> &'static str {
     r#"(function () {
+  try { if (window.top !== window.self) { return; } } catch (e) { return; }
   if (window.xshellHost) { return; }
   var seq = 0;
   var pending = Object.create(null);

@@ -140,6 +140,27 @@ impl Db {
         }))
     }
 
+    /// 更新一条既有记录的 manifest 相关内容（§15-3 更新检测后回写）。
+    pub fn update_app(&self, a: &AppRecord) -> Result<()> {
+        let declared = serde_json::to_string(&a.declared_perms)?;
+        self.conn.execute(
+            "UPDATE apps SET origin = ?2, start_url = ?3, name = ?4, icon_path = ?5,
+                    manifest_snapshot = ?6, manifest_hash = ?7, declared_perms = ?8
+             WHERE app_id = ?1",
+            params![
+                a.app_id,
+                a.origin,
+                a.start_url,
+                a.name,
+                a.icon_path,
+                a.manifest_snapshot,
+                a.manifest_hash,
+                declared,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_apps(&self) -> Result<Vec<AppRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, created_at
@@ -230,6 +251,27 @@ impl Db {
             "SELECT grant_id, app_id, label, rel_path, mode, source FROM dir_grants WHERE app_id = ?1",
         )?;
         let rows = stmt.query_map(params![app_id], |r| {
+            Ok(DirGrant {
+                grant_id: r.get(0)?,
+                app_id: r.get(1)?,
+                label: r.get(2)?,
+                rel_path: r.get(3)?,
+                mode: r.get(4)?,
+                source: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_dir_grants(&self) -> Result<Vec<DirGrant>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT grant_id, app_id, label, rel_path, mode, source FROM dir_grants")?;
+        let rows = stmt.query_map([], |r| {
             Ok(DirGrant {
                 grant_id: r.get(0)?,
                 app_id: r.get(1)?,

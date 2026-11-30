@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>iframe 注入探针</title>
+</head>
+<body>
+<p>iframe 注入探针：主框架读取 <code>window.__XSHELL_PROBE__</code> 判断子框架是否拿到桥。</p>
+<script>
+  window.__XSHELL_PROBE__ = {
+    hasBridge: typeof window.__XSHELL__ !== 'undefined' && !!window.__XSHELL__,
+    isTop: (function () { try { return window.top === window.self; } catch (e) { return 'unknown'; } })()
+  };
+</script>
+</body>
+</html>
