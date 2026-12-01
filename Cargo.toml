@@ -8,13 +8,11 @@ repository = "https://github.com/xiaozhai-dev/XShell"
 readme = "README.md"
 rust-version = "1.88"
 
-[dev-dependencies]
-# 只给 `examples/gen_icon.rs` 用：把 `src/icon.rs` 的程序内图标渲染成 `assets/xshell.ico`
-# 的 128/256 两个 PNG 段。examples 不参与 release 构建，所以它不进 exe。
-png = "0.18"
-
 [dependencies]
 anyhow = "1.0.105"
+# 窗口图标：manifest 缓存的图标是 PNG，解码成 RGBA 交给 tao::window::Icon。
+# （examples/gen_icon.rs 也复用它，所以不再放 dev-dependencies。）
+png = "0.18"
 base64 = "0.23.1"
 cap-std = "4.0.3"
 raw-window-handle = "0.6.2"

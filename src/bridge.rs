@@ -13,7 +13,7 @@ use crate::capability::CapError;
 /// 注入到 App 窗口的桥引导脚本（携带本次窗口的 `session_token`）。
 ///
 /// `token` 会以字符串字面量嵌入；调用方保证其为高熵随机串（无引号/反斜杠等）。
-pub fn app_bootstrap_js(token: &str) -> String {
+pub fn app_bootstrap_js(token: &str, frameless: bool, window_id: &str) -> String {
     format!(
         r#"(function () {{
   // WebView2 会把初始化脚本注入所有子框架（含跨源 iframe）；桥只应存在主框架（§8.1）。
@@ -37,6 +37,7 @@ pub fn app_bootstrap_js(token: &str) -> String {
   var api = {{
     version: {version_lit},
     platform: 'windows',
+    chrome: {{ frameless: {frameless_lit}, window_id: {window_lit}, controls: ['minimize', 'toggle_maximize', 'close', 'start_drag', 'start_resize'] }},
     call: function (cap, args) {{
       return new Promise(function (resolve, reject) {{
         var id = 'c' + (++seq) + '_' + Math.random().toString(36).slice(2);
@@ -69,6 +70,8 @@ pub fn app_bootstrap_js(token: &str) -> String {
 }})();"#,
         token_lit = js_str_lit(token),
         version_lit = js_str_lit(crate::model::SHELL_VERSION),
+        frameless_lit = frameless,
+        window_lit = js_str_lit(window_id),
     )
 }
 

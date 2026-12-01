@@ -128,6 +128,11 @@ pub const CAPS: &[CapDescriptor] = &[
         perm: Some("fs.own"),
     },
     CapDescriptor {
+        name: "win.chrome",
+        since: "0.2",
+        perm: Some("window.frameless"),
+    },
+    CapDescriptor {
         name: "win.create",
         since: "0.2",
         perm: Some("win.overlay"),

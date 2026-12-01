@@ -288,8 +288,10 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 - `net.proxy` / `sys.*` 仍为占位权限，未提供实际能力。
 - 开机拉起时若 Data Root 不可用（外置盘 / 网络盘）、或从没选过 Data Root，本次启动会被跳过且不弹框；
   手动启动时会重新走目录选择流程。
-- **应用窗口图标**：每个 PWA 窗口暂时沿用 exe 图标（任务栏 / Alt+Tab 里所有应用看起来一样），
-  按应用设置窗口图标需要解码 manifest 图标（png/svg/webp/ico），留待后续。
+- **应用窗口图标**：v0.2 起用安装时缓存的 manifest PNG 设置窗口图标（`png` 解码 → `tao::window::Icon`），
+  失败回退 exe 图标；SVG/WebP 暂不支持。
+- **无边框主窗口的尺寸拖拽**：v0.2 增补 `win.chrome {action:"start_resize", direction}`（8 方向，走 tao `drag_resize_window`），
+  网页侧用 8 个透明边缘热区触发；浮层窗口仍是固定尺寸（`win.set` 只能改位置/可见性）。
 - **第三方许可清单**：`THIRD-PARTY-NOTICES.txt` 尚未生成；公开分发二进制前需要补
   （`rusqlite` 的 bundled SQLite、`rustls`、`wry` / `tao` / `tray-icon` 等）。
 

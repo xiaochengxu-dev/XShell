@@ -38,7 +38,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tao::platform::windows::{
     EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
 };
-use tao::window::{Window, WindowBuilder, WindowId};
+use tao::window::{ResizeDirection, Window, WindowBuilder, WindowId};
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{
@@ -1897,6 +1897,7 @@ impl Shell {
             }
             "media.close" => media::close(&self.core.db, app_id, args).map(Some),
             "ev.publish" => self.ev_publish(app_id, window_key, args).map(Some),
+            "win.chrome" => self.win_chrome(app_id, window_key, args).map(Some),
             "win.create" => self.win_create(app_id, window_key, args, elwt).map(Some),
             "win.set" => self.win_set(app_id, args).map(Some),
             "win.close" => self.win_close(app_id, args).map(Some),
@@ -1921,6 +1922,68 @@ impl Shell {
             Err(e) => self.core.audit_bridge(app_id, cap, args, &Err(e.clone())),
         }
         result
+    }
+
+    /// 主窗口原生窗口控制（R11）：最小化 / 最大化切换 / 关闭 / 拖动。
+    ///
+    /// 只对**主窗口**生效；浮层有自己的 `win.close` / `win.set`。
+    /// 权限：`window.frameless`（无边框窗口才有自绘标题栏的需求）。
+    fn win_chrome(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+    ) -> Result<Value, CapError> {
+        if window_key != "main" {
+            return Err(CapError::new("EINVAL", "win.chrome 只作用于主窗口"));
+        }
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 action"))?;
+
+        if action == "close" {
+            self.close_app(app_id);
+            return Ok(json!({ "ok": true }));
+        }
+
+        let Some(app) = self.apps.get(app_id) else {
+            return Err(CapError::new("ENOENT", "主窗口未打开"));
+        };
+        match action {
+            "minimize" => app.window.set_minimized(true),
+            "toggle_maximize" => {
+                let maximized = app.window.is_maximized();
+                app.window.set_maximized(!maximized);
+            }
+            "start_drag" => {
+                let _ = app.window.drag_window();
+            }
+            "start_resize" => {
+                let raw = args
+                    .get("direction")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("south_east");
+                let direction = match raw {
+                    "east" => ResizeDirection::East,
+                    "west" => ResizeDirection::West,
+                    "north" => ResizeDirection::North,
+                    "south" => ResizeDirection::South,
+                    "north_east" => ResizeDirection::NorthEast,
+                    "north_west" => ResizeDirection::NorthWest,
+                    "south_east" => ResizeDirection::SouthEast,
+                    "south_west" => ResizeDirection::SouthWest,
+                    other => {
+                        return Err(CapError::new("EINVAL", format!("未知方向: {other}")));
+                    }
+                };
+                let _ = app.window.drag_resize_window(direction);
+            }
+            other => {
+                return Err(CapError::new("EINVAL", format!("未知 action: {other}")));
+            }
+        }
+        Ok(json!({ "ok": true }))
     }
 
     // ---------- R1：外部目录 ----------
@@ -2159,8 +2222,8 @@ impl Shell {
         }
 
         let token = util::new_token();
-        let bootstrap = bridge::app_bootstrap_js(&token);
         let window_key = format!("overlay:{name}");
+        let bootstrap = bridge::app_bootstrap_js(&token, opts.frameless, &window_key);
         let ipc_proxy = self.proxy.clone();
         let ipc_app = app_id.to_string();
         let ipc_key = window_key.clone();
@@ -2739,6 +2802,10 @@ impl Shell {
         if let (Some(x), Some(y)) = (pref.x, pref.y) {
             wb = wb.with_position(PhysicalPosition::new(x, y));
         }
+        // 窗口图标：优先用安装时缓存的 manifest 图标（PNG），失败则沿用 exe 图标。
+        if let Some(icon) = load_window_icon(rec.icon_path.as_deref()) {
+            wb = wb.with_window_icon(Some(icon));
+        }
         let window = wb.build(elwt)?;
         let window_id = window.id();
 
@@ -2746,7 +2813,7 @@ impl Shell {
         let token = util::new_token();
         std::fs::create_dir_all(self.core.data_root.app_webview_dir(app_id))?;
         let mut ctx = WebContext::new(Some(self.core.data_root.app_webview_dir(app_id)));
-        let bootstrap = bridge::app_bootstrap_js(&token);
+        let bootstrap = bridge::app_bootstrap_js(&token, frameless, "main");
 
         // 权限处理器读取的授权集合：与运行态共享，撤销 / 授权即时生效。
         let perms = Arc::new(RwLock::new(granted.clone()));
@@ -2891,6 +2958,28 @@ impl Shell {
 
 // -------------------- 辅助函数 --------------------
 
+/// 解码缓存的 manifest 图标（PNG）为窗口图标。
+///
+/// 只处理 PNG（manifest 里 192/512 都是 PNG）；SVG/WebP/ICO 直接返回 None，回退 exe 图标。
+fn load_window_icon(path: Option<&str>) -> Option<tao::window::Icon> {
+    let path = path?;
+    let bytes = std::fs::read(path).ok()?;
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    tao::window::Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
 /// 需要壳运行态（窗口 / 媒体句柄 / 热键）的能力；其余一律走 `core::app_call`。
 fn is_shell_cap(cap: &str) -> bool {
     matches!(
@@ -2898,6 +2987,7 @@ fn is_shell_cap(cap: &str) -> bool {
         "fs.dir.pick"
             | "media.open"
             | "media.close"
+            | "win.chrome"
             | "win.create"
             | "win.set"
             | "win.close"
