@@ -55,7 +55,7 @@ v0.1 的 9 个能力（`sys.info` / `fs.dirs` / `fs.list` / `fs.read` / `fs.writ
 | `music` 自定义协议 | （随 `media_id`） | P1 | Range/206/HEAD 的字节通道，**不走桥** |
 | `win.create` / `win.set` / `win.close` / `win.list` | `win.overlay` | P2 | 同 app 的第二个窗口（桌面歌词） |
 | `ev.publish` | 基线（`window.render`） | P2 | 壳 → 该 app 全部窗口的事件广播 |
-| `win.chrome` | `window.frameless` | P2+ | 主窗口 `minimize` / `toggle_maximize` / `close` / `start_drag`（无边框自绘标题栏用；非契约原文，2026-12-01 增补） |
+| `win.chrome` | `window.frameless` | P2+ | 主窗口 `minimize` / `toggle_maximize` / `restore` / `hide_to_tray` / `close` / `start_drag` / `start_resize` / `set_size`（无边框自绘标题栏、「迷你播放器=应用窗口本身」用；非契约原文，2026-12-01 增补） |
 | `hotkey.bind` / `hotkey.list` / `hotkey.unbind` | `hotkey.global` | P2 | 系统级快捷键 → 以 `ev` 事件投递 |
 
 ---
@@ -300,7 +300,9 @@ call("win.create", {
 }) → { window_id: string, name: string, visible: true }
 
 call("win.set", { window_id, opts }) → { ok: true }
-  // 可改：topmost / click_through / focusable / visible / bounds
+  // 可改：topmost / click_through / focusable / visible / x+y / width+height(+anchor)
+  // 尺寸：width / height 逻辑像素（120–8192 截断），只对 resizable:true 的浮层生效
+  // anchor：改尺寸时哪条边不动——"east" 保持右边缘（窗口往左长），缺省保持左上角
   // 不可改：transparent / skip_taskbar / frameless（建窗时定型；tao 的 skip_taskbar 无运行时接口）
 call("win.close", { window_id }) → { ok: true }
 call("win.list", {}) → [{ window_id, name, visible, click_through, topmost }]
@@ -641,7 +643,7 @@ call("hotkey.unbind", { binding_id }) → { ok: true }
 | §5.3 全量 GET | 无 Range 且文件 > 64MB → `416` + `Content-Range: bytes */size` + `X-XShell-Hint: use Range` | 避免一次读 500MB 进内存 |
 | §5.3 CORS | `Access-Control-Allow-Origin` = 该 App 的注册 origin（不是 `*`） | 收紧口径 |
 | §6.1 `win.create` 回包 | `window_id` = `"overlay:<name>"`（不是随机串）；`win.list` 含 `window_id:"main"` | App 侧好记、面板好显示；app 内 name 唯一已足够防混淆 |
-| §6.1 `win.set` 可改字段 | `click_through` / `topmost` / `visible` / `focusable` / `x`+`y`；**不可改** `transparent` / `skip_taskbar` / `frameless` | tao 的 `skip_taskbar` 无运行时接口；另两项建窗即定型 |
+| §6.1 `win.set` 可改字段 | `click_through` / `topmost` / `visible` / `focusable` / `x`+`y` / `width`+`height`(+`anchor`)；**不可改** `transparent` / `skip_taskbar` / `frameless` | tao 的 `skip_taskbar` 无运行时接口；另两项建窗即定型。尺寸为逻辑像素（80–4000 截断），只对 `resizable:true` 的浮层生效；`anchor:"east"` 由壳算新 x（页面拿不到边框宽度，自己算会逐次漂移）（2026-12-01 增补：迷你播放器展开列表用） |
 | §6.2 配额 | 浮层 ≤2/App；第 3 个 `EPERM` | 按契约 |
 | §6.3 Alt+Tab | 除 `with_skip_taskbar` 外**补设** `WS_EX_TOOLWINDOW`（`overlay::apply_ext_style`） | tao 只做 `ITaskbarList::DeleteTab`，不设 TOOLWINDOW |
 | §6.3 共享 environment | 浮层复用主窗口 `WebView::environment()` | wry 每个 builder 默认新建 environment，同 UDF 有失败面 |
@@ -653,7 +655,7 @@ call("hotkey.unbind", { binding_id }) → { ok: true }
 | §12 上限 | 8 个/App（超出 `ETOOLARGE`） | 按契约 |
 | §10 面板命令 | 实际命令：`apps.perms`（含 `dirs` 绝对路径 / `hotkeys` / `windows`）、`apps.check_dir`、`win.list`、`win.control`、`apps.hotkeys`、`apps.bind_hotkey`、`apps.unbind_hotkey`、`apps.set_hotkey_enabled` | 契约 §10 的意图不变，名字以此为准 |
 | §12 壳保留键 | `Ctrl+Alt+L` = 切换所有浮层穿透（`SHELL_SAFETY_ID=0x0001`，不占 App 配额） | 逃生舱 |
-| **新增** `win.chrome` | 主窗口 `minimize` / `toggle_maximize` / `close` / `start_drag` / `start_resize`（8 方向）；权限 `window.frameless`；只接受 `window_key="main"` | 无边框窗口的自绘标题栏与边缘 resize 需要；JS 无法最小化原生窗口（2026-12-01 增补） |
+| **新增** `win.chrome` | 主窗口 `minimize` / `toggle_maximize` / `restore` / `hide_to_tray` / `close` / `start_drag` / `start_resize`（8 方向）/ `set_size`（`width`+`height` 逻辑像素，可选 `anchor:"east"` 保右边缘；改完夹进当前显示器并写回 `window_prefs`）；权限 `window.frameless`；只接受 `window_key="main"` | 无边框窗口的自绘标题栏、边缘 resize、以及「迷你播放器就是应用窗口」需要按档位改整窗尺寸；JS 无法最小化/改原生窗口尺寸。主窗最小内尺寸下调到 320×240 才装得下 360×560 的迷你档位（2026-12-01 增补） |
 | **新增** 窗口图标 | `open_app` 读安装时缓存的 manifest 图标（PNG）→ `png` 解码 → `tao::window::Icon::from_rgba`；失败回退 exe 图标 | 之前所有 App 共用 exe 图标（README 已知限制） |
 | **新增** 注入字段 | `window.__XSHELL__.chrome = { frameless, window_id, controls }`，页面据此决定是否启用自绘标题栏、控制哪个窗口 | 浮层页需要知道自己的 `window_id` 才能 `win.set` 点击穿透/位置 |
 | §4 R2 `fs.readRange` | `offset` 缺省按 0；`len` 必填且 >0；`offset>=size` 返回 `len:0` | 与契约一致 |

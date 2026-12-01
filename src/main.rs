@@ -74,6 +74,17 @@ const MAX_DIR_REQUESTS: usize = 8;
 /// 同一 App 的浮层窗口上限（契约 R4）。
 const MAX_OVERLAYS_PER_APP: usize = 2;
 
+/// `win.set` / `win.chrome set_size` 运行期改尺寸的边界（逻辑像素，与 `win.create` 的
+/// `apply_overlay_opts` 同口径；防止 App 把窗口缩成 0 或撑爆屏幕）。
+const MIN_OVERLAY_W: i64 = 80;
+const MIN_OVERLAY_H: i64 = 40;
+const MAX_OVERLAY_SIDE: i64 = 4000;
+
+/// 主窗口改尺寸的边界：音匣的迷你播放器就是主窗，最窄 360×560，留一点余量不再用
+/// `with_min_inner_size` 卡住它。
+const MIN_MAIN_W: i64 = 320;
+const MIN_MAIN_H: i64 = 240;
+const MAX_MAIN_SIDE: i64 = 10000;
 /// 同一 App 的全局快捷键上限（契约 R10）。
 const MAX_HOTKEYS_PER_APP: i64 = 8;
 
@@ -1924,23 +1935,63 @@ impl Shell {
         result
     }
 
-    /// 主窗口原生窗口控制（R11）：最小化 / 最大化切换 / 关闭 / 拖动。
+    /// 窗口原生控制（R11）。
     ///
-    /// 只对**主窗口**生效；浮层有自己的 `win.close` / `win.set`。
-    /// 权限：`window.frameless`（无边框窗口才有自绘标题栏的需求）。
+    /// 主窗口：最小化 / 最大化切换 / 恢复 / 收进托盘 / 关闭 / 拖动 / 边缘 resize / 按档位改尺寸。
+    /// 浮层：只能 `start_drag` / `start_resize`（桌面歌词要能原生拖动、原生改大小），
+    /// 且只允许操作自己（主窗可以操作自己名下的浮层）。
+    /// 权限：`window.frameless`。
     fn win_chrome(
         &mut self,
         app_id: &str,
         window_key: &str,
         args: &Value,
     ) -> Result<Value, CapError> {
-        if window_key != "main" {
-            return Err(CapError::new("EINVAL", "win.chrome 只作用于主窗口"));
-        }
         let action = args
             .get("action")
             .and_then(|v| v.as_str())
             .ok_or_else(|| CapError::new("EINVAL", "缺少 action"))?;
+        let target = args
+            .get("window_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(window_key);
+
+        if target != "main" {
+            if window_key != "main" && window_key != target {
+                return Err(CapError::new("EPERM", "浮层只能操作自己的窗口"));
+            }
+            let name = target
+                .strip_prefix("overlay:")
+                .ok_or_else(|| CapError::new("EINVAL", "未知 window_id"))?;
+            let wid = self
+                .find_overlay(app_id, name)
+                .ok_or_else(|| CapError::new("ENOENT", "浮层不存在"))?
+                .window
+                .id();
+            let Some(o) = self.overlays.get(&wid) else {
+                return Err(CapError::new("ENOENT", "浮层不存在"));
+            };
+            match action {
+                "start_drag" => {
+                    let _ = o.window.drag_window();
+                }
+                "start_resize" => {
+                    let direction = resize_direction(args)?;
+                    let _ = o.window.drag_resize_window(direction);
+                }
+                other => {
+                    return Err(CapError::new(
+                        "EINVAL",
+                        format!("浮层不支持该窗口动作: {other}"),
+                    ));
+                }
+            }
+            return Ok(json!({ "ok": true }));
+        }
+
+        if window_key != "main" {
+            return Err(CapError::new("EPERM", "浮层不能控制主窗口"));
+        }
 
         if action == "close" {
             self.close_app(app_id);
@@ -1959,24 +2010,59 @@ impl Shell {
             "start_drag" => {
                 let _ = app.window.drag_window();
             }
-            "start_resize" => {
-                let raw = args
-                    .get("direction")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("south_east");
-                let direction = match raw {
-                    "east" => ResizeDirection::East,
-                    "west" => ResizeDirection::West,
-                    "north" => ResizeDirection::North,
-                    "south" => ResizeDirection::South,
-                    "north_east" => ResizeDirection::NorthEast,
-                    "north_west" => ResizeDirection::NorthWest,
-                    "south_east" => ResizeDirection::SouthEast,
-                    "south_west" => ResizeDirection::SouthWest,
-                    other => {
-                        return Err(CapError::new("EINVAL", format!("未知方向: {other}")));
+            // 「迷你播放器 = 应用窗口本身」：页面按档位改整窗尺寸（列表展开/收起、迷你 ↔ 完整界面）。
+            // anchor:"east" 保持右边缘不动（迷你窗贴屏幕右边时不能往右长出去）。
+            "set_size" => {
+                let w = args
+                    .get("width")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少 width"))?;
+                let h = args
+                    .get("height")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少 height"))?;
+                let w = w.clamp(MIN_MAIN_W, MAX_MAIN_SIDE) as u32;
+                let h = h.clamp(MIN_MAIN_H, MAX_MAIN_SIDE) as u32;
+                let anchor = args.get("anchor").and_then(|v| v.as_str());
+                let before = app.window.outer_position().ok().map(|p| (p.x, p.y));
+                let old_inner = app.window.inner_size();
+                app.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
+                if let Some((ox, oy)) = before {
+                    let scale = app.window.scale_factor();
+                    let new_w = (w as f64 * scale).round() as i32;
+                    let new_h = (h as f64 * scale).round() as i32;
+                    let nx = if anchor == Some("east") {
+                        ox + old_inner.width as i32 - new_w
+                    } else {
+                        ox
+                    };
+                    let (cx, cy) = clamp_into_monitor(&app.window, nx, oy, new_w, new_h);
+                    app.window.set_outer_position(PhysicalPosition::new(cx, cy));
+                }
+                // 记住尺寸与位置：下次开窗直接按上次的样子来（迷你档位也一并记住）
+                if let Ok(mut pref) = self.core.get_pref(app_id) {
+                    pref.width = w;
+                    pref.height = h;
+                    if let Ok(p) = app.window.outer_position() {
+                        pref.x = Some(p.x);
+                        pref.y = Some(p.y);
                     }
-                };
+                    let _ = self.core.save_pref(&pref);
+                }
+            }
+            "hide_to_tray" => {
+                // 隐藏窗口（任务栏按钮一起消失）；面板里点应用会 set_visible(true) 恢复
+                app.window.set_visible(false);
+            }
+            // 迷你窗「完整界面」：把隐藏/最小化的主窗捞回来（浮层没有还原能力，由主窗发指令）
+            "restore" => {
+                app.window.set_minimized(false);
+                app.window.set_visible(true);
+                app.window.set_focus();
+                let _ = app.webview.focus();
+            }
+            "start_resize" => {
+                let direction = resize_direction(args)?;
                 let _ = app.window.drag_resize_window(direction);
             }
             other => {
@@ -2359,12 +2445,45 @@ impl Shell {
             if let Some(v) = opts.get("focusable").and_then(|v| v.as_bool()) {
                 o.window.set_focusable(v);
             }
+            if opts.get("focus").and_then(|v| v.as_bool()).unwrap_or(false) {
+                // 浮层建窗时 with_focused(false)，需要显式抬到前台（迷你播放器窗口）
+                o.window.set_visible(true);
+                o.window.set_focus();
+            }
             if let Some(x) = opts.get("x").and_then(|v| v.as_i64()) {
                 if let Some(y) = opts.get("y").and_then(|v| v.as_i64()) {
                     o.window
                         .set_outer_position(PhysicalPosition::new(x as i32, y as i32));
                     pref.x = Some(x as i32);
                     pref.y = Some(y as i32);
+                    changed = true;
+                }
+            }
+            // 运行期改尺寸：迷你播放器「展开/收起列表」时整窗变宽，而不是把列表挤进小窗。
+            // `anchor` 让壳自己保持某条边不动（页面拿不到窗口边框宽度，算坐标会一点点漂移）：
+            //   "east" = 右边缘不动、窗口往左长；不传则左上角不动（tao 默认）。
+            if let Some(w) = opts.get("width").and_then(|v| v.as_i64()) {
+                if let Some(h) = opts.get("height").and_then(|v| v.as_i64()) {
+                    let w = w.clamp(MIN_OVERLAY_W, MAX_OVERLAY_SIDE) as u32;
+                    let h = h.clamp(MIN_OVERLAY_H, MAX_OVERLAY_SIDE) as u32;
+                    let anchor = opts.get("anchor").and_then(|v| v.as_str());
+                    let before = if anchor == Some("east") {
+                        Some(overlay::bounds(&o.window))
+                    } else {
+                        None
+                    };
+                    overlay::set_size(&o.window, w, h);
+                    if let Some((x, y, old_w, _)) = before {
+                        if let (Some(x), Some(y)) = (x, y) {
+                            let phys_w = (w as f64 * o.window.scale_factor()).round() as i32;
+                            let nx = x + old_w as i32 - phys_w;
+                            o.window.set_outer_position(PhysicalPosition::new(nx, y));
+                            pref.x = Some(nx);
+                            pref.y = Some(y);
+                        }
+                    }
+                    pref.width = w;
+                    pref.height = h;
                     changed = true;
                 }
             }
@@ -2771,7 +2890,20 @@ impl Shell {
     ) -> anyhow::Result<()> {
         // 已运行 → 唤起到前台
         if let Some(a) = self.apps.get(app_id) {
+            // 有可见浮层（默认启动=迷你播放器时主窗是最小化的）→ 先把浮层拉到前台；
+            // 否则恢复最小化的主窗，不能只是 set_visible（最小化窗口看不见也唤不起来）。
+            let overlay = self
+                .overlays
+                .values()
+                .filter(|o| o.app_id == app_id && o.visible)
+                .max_by_key(|o| u8::from(o.name == "mini"));
+            if let Some(o) = overlay {
+                o.window.set_visible(true);
+                o.window.set_focus();
+                return Ok(());
+            }
             a.window.set_visible(true);
+            a.window.set_minimized(false);
             a.window.set_focus();
             let _ = a.webview.focus();
             return Ok(());
@@ -2792,7 +2924,7 @@ impl Shell {
         let mut wb = WindowBuilder::new()
             .with_title(&rec.name)
             .with_inner_size(LogicalSize::new(pref.width as f64, pref.height as f64))
-            .with_min_inner_size(LogicalSize::new(420.0, 320.0));
+            .with_min_inner_size(LogicalSize::new(320.0, 240.0));
         if frameless {
             wb = wb.with_decorations(false);
         }
@@ -2978,6 +3110,52 @@ fn load_window_icon(path: Option<&str>) -> Option<tao::window::Icon> {
         _ => return None,
     };
     tao::window::Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+/// `win.chrome start_resize` 的 8 方向参数。
+fn resize_direction(args: &Value) -> Result<ResizeDirection, CapError> {
+    let raw = args
+        .get("direction")
+        .and_then(|v| v.as_str())
+        .unwrap_or("south_east");
+    Ok(match raw {
+        "east" => ResizeDirection::East,
+        "west" => ResizeDirection::West,
+        "north" => ResizeDirection::North,
+        "south" => ResizeDirection::South,
+        "north_east" => ResizeDirection::NorthEast,
+        "north_west" => ResizeDirection::NorthWest,
+        "south_east" => ResizeDirection::SouthEast,
+        "south_west" => ResizeDirection::SouthWest,
+        other => {
+            return Err(CapError::new("EINVAL", format!("未知方向: {other}")));
+        }
+    })
+}
+
+/// 把窗口位置夹进**整个虚拟桌面**（所有显示器的并集）。
+///
+/// 只夹到「当前显示器」会把跨屏相邻的窗口硬拉回来——迷你播放器贴着两块屏的分界线时，
+/// 往右展开（露出播放列表）就会被推回去，看起来像整页往左跳。
+fn clamp_into_monitor(window: &Window, x: i32, y: i32, w_phys: i32, h_phys: i32) -> (i32, i32) {
+    let mut left = i32::MAX;
+    let mut top = i32::MAX;
+    let mut right = i32::MIN;
+    let mut bottom = i32::MIN;
+    for mon in window.available_monitors() {
+        let pos = mon.position();
+        let size = mon.size();
+        left = left.min(pos.x);
+        top = top.min(pos.y);
+        right = right.max(pos.x + size.width as i32);
+        bottom = bottom.max(pos.y + size.height as i32);
+    }
+    if left == i32::MAX || right == i32::MIN {
+        return (x, y);
+    }
+    let max_x = (right - w_phys).max(left);
+    let max_y = (bottom - h_phys).max(top);
+    (x.clamp(left, max_x), y.clamp(top, max_y))
 }
 
 /// 需要壳运行态（窗口 / 媒体句柄 / 热键）的能力；其余一律走 `core::app_call`。

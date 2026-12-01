@@ -101,6 +101,12 @@ pub fn build<T: 'static>(
         .with_browser_accelerator_keys(false)
         .with_navigation_handler(on_nav)
         .with_ipc_handler(move |req| on_ipc(req.body().clone(), req.uri().to_string()));
+    // 透明浮层（桌面歌词）：WebView2 默认会铺一层不透明白底，必须在 controller 上把背景设成
+    // alpha=0，否则窗是透明的、内容却是块白板（「没有半透明」就是这么来的）。
+    // wry 的约定：alpha 只有 0 才生效（其它值会被抬成 255）。
+    if opts.transparent {
+        builder = builder.with_background_color((0, 0, 0, 0));
+    }
     // 与首窗口共享 environment：同 UserDataFolder 下多 environment 有失败风险。
     if let Some(first) = shared_env {
         builder = builder.with_environment(first.environment());
@@ -156,6 +162,14 @@ pub fn set_click_through(window: &Window, on: bool) -> Result<(), String> {
 
 pub fn set_topmost(window: &Window, on: bool) {
     window.set_always_on_top(on);
+}
+
+/// 运行期改尺寸（`win.set { width, height }`，逻辑像素）。
+///
+/// 迷你播放器靠它做「展开 / 收起列表」：窗口整体变宽，而不是把列表挤进小窗。
+/// 只能作用于 `resizable: true` 建出来的浮层；非 resizable 的窗口 tao 会忽略。
+pub fn set_size(window: &Window, width: u32, height: u32) {
+    window.set_inner_size(LogicalSize::new(width as f64, height as f64));
 }
 
 /// 读取当前窗口矩形（物理像素）用于持久化。
