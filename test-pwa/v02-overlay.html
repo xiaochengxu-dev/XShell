@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>歌词浮层探针</title>
+<style>
+  /* 浮层页要透明：不要给 body 铺底色。 */
+  html, body { margin: 0; background: transparent; }
+  body { font: 15px/1.5 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; color: #fff; }
+  #lyric {
+    margin: 10px; padding: 12px 16px; border-radius: 14px;
+    background: rgba(10, 12, 16, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+    text-align: center; white-space: pre-wrap; word-break: break-word;
+  }
+  #meta { margin: 0 12px; font-size: 11px; color: rgba(255, 255, 255, 0.55); text-align: center; }
+  .row { display: flex; gap: 8px; justify-content: center; margin-top: 8px; }
+  button {
+    font: 12px/1 system-ui, sans-serif; padding: 6px 10px; border-radius: 8px; cursor: pointer;
+    color: #e6e8ec; background: rgba(30, 34, 42, 0.85); border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  button:hover { background: rgba(44, 50, 62, 0.9); }
+</style>
+</head>
+<body>
+<div id="lyric">等待主窗口推送歌词…</div>
+<div id="meta">浮层探针 · 拖动窗口可记住位置</div>
+<div class="row">
+  <button id="btnLock">锁定穿透</button>
+  <button id="btnClose">关闭</button>
+</div>
+<script>
+(function () {
+  'use strict';
+  var lyric = document.getElementById('lyric');
+  var meta = document.getElementById('meta');
+  var shell = window.__XSHELL__;
+  if (!shell) {
+    meta.textContent = '不在 XShell 里（无桥）';
+    return;
+  }
+  meta.textContent = '浮层已连接壳桥 ' + (shell.version || '');
+
+  window.__XSHELL_EV__ = function (topic, data) {
+    if (topic === 'lyric' && data && data.text) {
+      lyric.textContent = data.text;
+      return;
+    }
+    meta.textContent = '事件 ' + topic + '：' + JSON.stringify(data);
+  };
+
+  function selfId() {
+    // 浮层自己的 window_id 由主窗创建时决定（overlay:<name>）；这里固定用 name。
+    return 'overlay:lyric';
+  }
+  document.getElementById('btnLock').onclick = function () {
+    shell.call('win.set', { window_id: selfId(), opts: { click_through: true } })
+      .then(function () { meta.textContent = '已锁定穿透：用 Ctrl+Alt+L 或壳面板收回'; })
+      .catch(function (e) { meta.textContent = '失败 ' + (e.code || '') + ' ' + (e.message || ''); });
+  };
+  document.getElementById('btnClose').onclick = function () {
+    shell.call('win.close', { window_id: selfId() })
+      .catch(function (e) { meta.textContent = '失败 ' + (e.code || '') + ' ' + (e.message || ''); });
+  };
+})();
+</script>
+</body>
+</html>

@@ -27,7 +27,12 @@ pub fn app_bootstrap_js(token: &str) -> String {
     var p = pending[id];
     if (!p) {{ return; }}
     delete pending[id];
-    if (ok) {{ p.resolve(data); }} else {{ p.reject({{ code: code || 'EIO', message: msg || '' }}); }}
+    if (ok) {{ p.resolve(data); }}
+    else {{
+      var err = {{ code: code || 'EIO', message: msg || '' }};
+      if (data != null) {{ err.data = data; }}
+      p.reject(err);
+    }}
   }}
   var api = {{
     version: {version_lit},
@@ -51,6 +56,16 @@ pub fn app_bootstrap_js(token: &str) -> String {
   }} catch (e) {{
     window.__XSHELL__ = api;
   }}
+  // 壳 → App 事件通道（R5 ev.publish / R10 hotkey）：应用自行赋值，壳用 evaluate_script 调用。
+  // 必须可写，否则应用订阅会抛 TypeError。
+  try {{
+    Object.defineProperty(window, '__XSHELL_EV__', {{
+      value: window.__XSHELL_EV__,
+      writable: true,
+      configurable: true,
+      enumerable: false
+    }});
+  }} catch (e) {{}}
 }})();"#,
         token_lit = js_str_lit(token),
         version_lit = js_str_lit(crate::model::SHELL_VERSION),
@@ -149,12 +164,25 @@ pub fn app_result_js(id: &str, r: &Result<Value, CapError>) -> String {
             serde_json::to_string(data).unwrap_or_else(|_| "null".into())
         ),
         Err(e) => format!(
-            "window.__XSHELL__ && window.__XSHELL__._resolve({}, false, null, {}, {});",
+            "window.__XSHELL__ && window.__XSHELL__._resolve({}, false, {}, {}, {});",
             js_str_lit(id),
+            serde_json::to_string(&e.data).unwrap_or_else(|_| "null".into()),
             js_str_lit(e.code),
             js_str_lit(&e.msg)
         ),
     }
+}
+
+/// 生成壳 → App 事件投递语句（R5 `ev.publish` / R10 `hotkey`）。
+///
+/// 页面侧约定 `window.__XSHELL_EV__(topic, data, meta)`；未订阅时是空操作。
+pub fn event_js(topic: &str, data: &Value, meta: &Value) -> String {
+    format!(
+        "window.__XSHELL_EV__ && window.__XSHELL_EV__({}, {}, {});",
+        js_str_lit(topic),
+        serde_json::to_string(data).unwrap_or_else(|_| "null".into()),
+        serde_json::to_string(meta).unwrap_or_else(|_| "null".into()),
+    )
 }
 
 /// 生成回传壳页面命令结果的 `evaluate_script` 语句。

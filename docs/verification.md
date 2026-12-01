@@ -148,3 +148,104 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVe
 | `cap-std` 对 Junction / 符号链接的越界拦截 | 未做 Junction 实测；`..` / 盘符 / UNC / 保留名 / ADS 的字典级校验已有自动化用例 |
 
 > 上述第 2、3 项在真实发布前仍需按设计文档 §17.1 补做实测。
+
+## 11. v0.2 验收（R1–R10，bridge 0.2）
+
+> 对应 `docs/xshell-v0.2-能力契约.md` §16。执行环境同上；测试台新增 `test-pwa/v02.html` +
+> `test-pwa/v02-overlay.html`，安装测试台时需批准 `fs.dir.external` / `win.overlay` / `hotkey.global`。
+
+### 11.1 准备
+
+```powershell
+pwsh test-pwa/serve.ps1            # 本地测试台 http://127.0.0.1:8787/
+cargo run                          # 起壳
+```
+
+安装 `http://127.0.0.1:8787/` → 审批页应出现新增三项权限（`fs.dir.external` / `win.overlay` /
+`hotkey.global`）→ 全部批准 → 打开测试台 → 点「v0.2 探针」。
+
+### 11.2 能力探测（R6）
+
+| 步骤 | 预期 |
+|---|---|
+| 探针页点 `sys.info → caps` | 显示 `bridge=0.2`；`caps` 含 `fs.dir.pick` / `fs.readRange` / `media.open` / `win.create` / `ev.publish` / `hotkey.bind` |
+| 老测试台（index.html）原有按钮 | 行为与 v0.1 完全一致（回归） |
+
+### 11.3 媒体协议 + 定点读（R2 / R3）
+
+| 步骤 | 预期 |
+|---|---|
+| 点「生成 2s WAV → media.open → 播放」 | 日志出现 `mime=audio/wav size=176444 url=https://music.localhost/m/...`；音频可播放，`duration≈2.0` |
+| DevTools（F12，壳内可用）看网络 | 媒体请求带 `Range`，响应 `206` + `Content-Range`；`HEAD` 返回 `Content-Length` |
+| 点「seek 到 1.0s」 | 立即跳转（本地 SSD 首字节 < 300ms） |
+| `fs.readRange(0,64)` | `len=64`、头部含 `RIFF` 标识 |
+| `len=5MB` | `ETOOLARGE` |
+| 播完后点「关闭浮层」/切歌 | 不泄漏句柄（面板权限页仍可操作；`shell.db` 里 `media_handles` 行数受 TTL 清理） |
+
+### 11.4 外部目录（R1）
+
+| 步骤 | 预期 |
+|---|---|
+| 未批准 `fs.dir.external` 时点 `fs.dir.pick` | `EPERM`，**不弹**系统目录框 |
+| 批准后点 `fs.dir.pick` | 弹出系统目录框（不在 WebView 内）；选一个音乐目录 → 日志出现 `display_path`（如 `D:\Music`）与 `grant_id` |
+| 点「fs.list 已选目录」 | 列出子项 |
+| 面板权限页 | 该目录显示为「外部」+ 绝对路径 + 「重新检查」「撤销」 |
+| 面板撤销该目录 | 探针页再点 `fs.list` → 立即 `EPERM`（不重启） |
+| 重启壳后再 `fs.list` | 仍可用（grant 持久化），不重复弹框 |
+| 把目录改名后 `fs.list` | `ENOENT` 且 `message` 提示可能已移动；面板显示「目录已失效」 |
+
+### 11.5 桌面歌词浮层（R4 / R5 / R8）
+
+| 步骤 | 预期 |
+|---|---|
+| 点「win.create 歌词窗」 | 出现第二个窗口：透明背景、无边框、置顶；主窗口不被遮挡 |
+| 任务栏 | 只有主窗口一个按钮 |
+| Alt+Tab | **看不到**浮层（`WS_EX_TOOLWINDOW` 生效） |
+| 点浮层上的按钮 | 能点击（未穿透时）；创建时不抢焦点（主窗口焦点不跳） |
+| 点「ev.publish 推送一行歌词」 | 浮层文字在 16ms 级更新 |
+| 点「切换浮层穿透」 | 鼠标点击穿透到下层窗口；`Ctrl+Alt+L` 或面板「切换穿透」可收回 |
+| 点「关闭浮层」/关主窗口 | 浮层消失，无残留 |
+| 重启壳 | 浮层位置/尺寸按上次恢复（`overlay_prefs`） |
+| 面板「权限与目录」页 | 显示浮层窗口，可「切换穿透」「关闭」 |
+
+### 11.6 全局快捷键（R10）
+
+| 步骤 | 预期 |
+|---|---|
+| 点「绑 Ctrl+Alt+Space → play_pause」 | 返回 `registered=true` |
+| 焦点切到记事本按 `Ctrl+Alt+Space` | 探针页收到 `hotkey` 事件（切回可见文字更新）；按住 3 秒只触发 1 次（`MOD_NOREPEAT`） |
+| 点「绑 Ctrl+Alt+L」 | `EINVAL`（壳保留逃生键） |
+| 绑一个已被其它程序占用的组合 | `ECONFLICT`，其余绑定不受影响 |
+| 面板 App 详情「全局快捷键」区 | 列出绑定，可移除；状态显示已注册/未注册 |
+| 关闭应用主窗口 | 快捷键不再占用（记事本里按键无反应）；重开应用后自动恢复 |
+| 撤销 `hotkey.global` | 立即注销，下一次按键不再触发 |
+
+### 11.7 安全反例（全绿才算过）
+
+| 步骤 | 预期 |
+|---|---|
+| 探针页直接 `fs.readRange` 读 `../../shell.db` | `EINVAL` |
+| 用别的 app 的 `grant_id` 调 `fs.list` | `EPERM` |
+| 用别的 app 的 `media_id` 请求 `https://music.localhost/m/<id>` | `404`（审计 `media.deny`） |
+| `win.create` 传 `path: "https://evil.com/x"` 或 `"../admin/"` | `EPERM`/`EINVAL`，不创建窗口 |
+| 连开 3 个浮层 | 第 3 个 `EPERM` |
+| `ev.publish` 100KB payload | `ETOOLARGE`；1 秒 200 次 → 合并（不报错） |
+| 第 9 个 `hotkey.bind` | `ETOOLARGE` |
+
+### 11.8 工程门禁
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets          # 0 warning
+cargo test --all-targets            # 含迁移 / Range 解析 / 快捷键解析用例
+cargo build --locked --release
+./tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVersion 0.2.0
+```
+
+| 步骤 | 预期 |
+|---|---|
+| 用 v0.1 的 `shell.db` 启动 | 自动迁移到 user_version=1，生成 `shell.db.bak-v<旧版本>`，原有 App/权限/窗口偏好不变 |
+| 迁移后打开旧 App | 一切照旧；`sys.info.caps` 多出 v0.2 能力 |
+
+> 迁移已用真实 v0 库副本演练过（`XSHELL_LEGACY_DB=<副本路径> cargo test migrates_real_legacy_db_snapshot`）；
+> 现场仍需确认一遍：**先退出旧版 `xshell.exe`**（单实例锁 + 库文件占用），再启动新版。

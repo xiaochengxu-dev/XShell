@@ -66,7 +66,7 @@ pub struct FetchedManifest {
 fn agent() -> ureq::Agent {
     let cfg = ureq::config::Config::builder()
         .timeout_global(Some(Duration::from_secs(20)))
-        .user_agent("XShell/0.1")
+        .user_agent(concat!("XShell/", env!("CARGO_PKG_VERSION")))
         .build();
     ureq::Agent::new_with_config(cfg)
 }

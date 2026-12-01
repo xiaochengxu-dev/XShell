@@ -18,6 +18,12 @@
   ],
   "x_shell": {
     "min_shell_version": "0.1",
-    "permissions": ["fs.dir.request", "notify"]
+    "permissions": [
+      "fs.dir.request",
+      "fs.dir.external",
+      "win.overlay",
+      "hotkey.global",
+      "notify"
+    ]
   }
 }

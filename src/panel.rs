@@ -918,11 +918,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
                 (p.declared ? 1 : 0) + '" data-baseline="' + (p.baseline ? 1 : 0) + '"></div></div>';
       }
       html += '</div>';
-      html += '<div class="section">目录授权（均在 Data Root 内）</div><div class="card" id="dirsBox"></div>';
+      html += '<div class="section">目录授权（Data Root 内 + 用户选择的外部目录）</div><div class="card" id="dirsBox"></div>';
+      html += '<div class="section">浮层窗口（桌面歌词等）</div><div class="card" id="winBox"></div>';
+      html += '<div class="section">全局快捷键（关闭应用即失效）</div><div class="card" id="hotkeyBox"></div>';
       html += '<div class="btnrow"><button class="danger" id="revokeAll">一键全部撤销</button></div>';
       $('main').innerHTML = html;
 
       renderDirs(r.dirs);
+      renderOverlays(r.windows);
+      renderHotkeys(r.hotkeys);
       var sws = $('main').querySelectorAll('.switch[data-perm]');
       for (var k = 0; k < sws.length; k++) {
         (function (el) {
@@ -933,7 +937,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
             var on = !el.classList.contains('on');
             host('apps.set_perm', { app_id: appId, perm: perm, granted: on }).then(function () {
               el.classList.toggle('on', on);
-              if (perm === 'fs.dir.request') { reloadPerms(appId); }
+              if (perm === 'fs.dir.request' || perm === 'fs.dir.external' ||
+                  perm === 'win.overlay' || perm === 'hotkey.global') {
+                reloadPerms(appId);
+              }
             }).catch(function (e) { toastErr(e); });
           };
           el.onclick = toggle;
@@ -941,7 +948,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         })(sws[k]);
       }
       $('revokeAll').onclick = function () {
-        if (!window.confirm('撤销该应用全部期望权限与申请型目录？')) { return; }
+        if (!window.confirm('撤销该应用全部期望权限、外部/申请目录与浮层窗口？')) { return; }
         host('apps.revoke_all', { app_id: appId }).then(function () { reloadPerms(appId); })
           .catch(function (e) { toastErr(e); });
       };
@@ -952,6 +959,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       state.current = r;
       var box = document.getElementById('dirsBox');
       if (box) { renderDirs(r.dirs); }
+      renderOverlays(r.windows);
+      renderHotkeys(r.hotkeys);
       var sws = $('main').querySelectorAll('.switch[data-perm]');
       for (var i = 0; i < sws.length; i++) {
         var el = sws[i];
@@ -969,15 +978,22 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var html = '';
     for (var i = 0; i < dirs.length; i++) {
       var d = dirs[i];
-      var kind = d.source === 'own' ? '<span class="badge ok">自有</span>' : '<span class="badge">申请</span>';
-      var rm = d.source === 'own' ? '' : '<button class="ghost" data-grant="' + esc(d.grant_id) + '">移除</button>';
+      var kind = d.root_kind === 'external'
+        ? '<span class="badge">外部</span>'
+        : (d.source === 'own' ? '<span class="badge ok">自有</span>' : '<span class="badge">申请</span>');
+      var stale = d.stale ? ' <span class="badge">目录已失效</span>' : '';
+      var rm = d.source === 'own' ? '' : '<button class="ghost" data-grant="' + esc(d.grant_id) + '">撤销</button>';
+      var check = d.root_kind === 'external'
+        ? '<button class="ghost" data-check="' + esc(d.grant_id) + '">重新检查</button>' : '';
       html += '<div class="perm"><div class="grow"><div class="pname">' + esc(d.label) + ' ' + kind +
-              ' <span class="badge">' + esc(d.mode) + '</span></div>' +
-              '<div class="pdesc">' + esc(d.rel_path) + '</div></div>' + rm + '</div>';
+              ' <span class="badge">' + esc(d.mode) + '</span>' + stale + '</div>' +
+              '<div class="pdesc">' + esc(d.display_path || d.rel_path) + '</div></div>' + check + rm + '</div>';
     }
+    if (!dirs.length) { html += '<div class="pdesc">还没有目录授权</div>'; }
     html += '<div class="row" style="display:flex;gap:8px;margin-top:10px">' +
-            '<input type="text" id="slugInput" placeholder="新目录名，如 music" style="flex:1">' +
-            '<button id="addDir">添加</button></div>';
+            '<input type="text" id="slugInput" placeholder="新共享目录名，如 music" style="flex:1">' +
+            '<button id="addDir">添加</button></div>' +
+            '<div class="pdesc" style="margin-top:6px">外部目录（如 D:\\Music）只能由应用运行时发起选择，壳弹系统目录框，绝不自动授权。</div>';
     box.innerHTML = html;
     var rms = box.querySelectorAll('button[data-grant]');
     for (var k = 0; k < rms.length; k++) {
@@ -989,6 +1005,17 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         };
       })(rms[k]);
     }
+    var checks = box.querySelectorAll('button[data-check]');
+    for (var c = 0; c < checks.length; c++) {
+      (function (el) {
+        el.onclick = function () {
+          host('apps.check_dir', { grant_id: el.getAttribute('data-check') }).then(function (r) {
+            toastInfo(r.ok ? '目录可访问' : '目录已失效，请让应用重新选择');
+            reloadPerms(state.current.app.app_id);
+          }).catch(function (e) { toastErr(e); });
+        };
+      })(checks[c]);
+    }
     var addBtn = document.getElementById('addDir');
     if (addBtn) {
       addBtn.onclick = function () {
@@ -996,6 +1023,99 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         if (!slug) { return; }
         host('apps.add_dir', { app_id: state.current.app.app_id, slug: slug, mode: 'rw' })
           .then(function () { reloadPerms(state.current.app.app_id); })
+          .catch(function (e) { toastErr(e); });
+      };
+    }
+  }
+
+  // ---------- 浮层窗口（R4） ----------
+  function renderOverlays(windows) {
+    var box = document.getElementById('winBox');
+    if (!box) { return; }
+    var appId = state.current.app.app_id;
+    var list = (windows || []).filter(function (w) { return w.window_id !== 'main'; });
+    if (!list.length) {
+      box.innerHTML = '<div class="pdesc">没有浮层窗口。应用申请桌面歌词窗后会出现在这里，可从这里关闭或收回穿透态。</div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var w = list[i];
+      html += '<div class="perm"><div class="grow"><div class="pname">' + esc(w.name) +
+              ' <span class="badge">' + (w.click_through ? '已穿透（不可点击）' : '可点击') + '</span>' +
+              ' <span class="badge">' + (w.topmost ? '置顶' : '普通') + '</span></div>' +
+              '<div class="pdesc">' + esc(w.window_id) + '</div></div>' +
+              '<button class="ghost" data-win="' + esc(w.window_id) + '" data-act="toggle_click_through">切换穿透</button>' +
+              '<button class="ghost" data-win="' + esc(w.window_id) + '" data-act="close">关闭</button></div>';
+    }
+    box.innerHTML = html;
+    var btns = box.querySelectorAll('button[data-win]');
+    for (var k = 0; k < btns.length; k++) {
+      (function (el) {
+        el.onclick = function () {
+          host('win.control', { app_id: appId, window_id: el.getAttribute('data-win'), action: el.getAttribute('data-act') })
+            .then(function () { reloadPerms(appId); })
+            .catch(function (e) { toastErr(e); });
+        };
+      })(btns[k]);
+    }
+  }
+
+  // ---------- 全局快捷键（R10） ----------
+  var HOTKEY_ACTIONS = [
+    ['play_pause', '播放 / 暂停'], ['next', '下一首'], ['prev', '上一首'],
+    ['vol_up', '音量 +'], ['vol_down', '音量 -'], ['mute', '静音'],
+    ['lyric_toggle', '桌面歌词'], ['window_show', '唤出窗口']
+  ];
+  function hotkeyActionLabel(action) {
+    for (var i = 0; i < HOTKEY_ACTIONS.length; i++) {
+      if (HOTKEY_ACTIONS[i][0] === action) { return HOTKEY_ACTIONS[i][1]; }
+    }
+    return action;
+  }
+  function renderHotkeys(bindings) {
+    var box = document.getElementById('hotkeyBox');
+    if (!box) { return; }
+    var appId = state.current.app.app_id;
+    var html = '';
+    for (var i = 0; i < (bindings || []).length; i++) {
+      var b = bindings[i];
+      var stateBadge = b.registered ? '<span class="badge ok">已注册</span>' : '<span class="badge">未注册</span>';
+      html += '<div class="perm"><div class="grow"><div class="pname">' + esc(b.accelerator) + ' ' + stateBadge +
+              '</div><div class="pdesc">' + esc(hotkeyActionLabel(b.action)) +
+              (b.title ? ' · ' + esc(b.title) : '') + '</div></div>' +
+              '<button class="ghost" data-binding="' + esc(b.binding_id) + '">移除</button></div>';
+    }
+    if (!(bindings || []).length) { html += '<div class="pdesc">还没有全局快捷键</div>'; }
+    var opts = '';
+    for (var j = 0; j < HOTKEY_ACTIONS.length; j++) {
+      opts += '<option value="' + HOTKEY_ACTIONS[j][0] + '">' + HOTKEY_ACTIONS[j][1] + '</option>';
+    }
+    html += '<div class="row" style="display:flex;gap:8px;margin-top:10px">' +
+            '<input type="text" id="hotkeyInput" placeholder="如 Ctrl+Alt+Space" style="flex:1">' +
+            '<select id="hotkeyAction">' + opts + '</select>' +
+            '<button id="addHotkey">添加</button></div>' +
+            '<div class="pdesc" style="margin-top:6px">系统级快捷键只在应用窗口打开时占用；' +
+            '被其它程序占用会提示冲突，换一个组合即可。壳保留 Ctrl+Alt+L 用于收回歌词窗穿透态。</div>';
+    box.innerHTML = html;
+    var rms = box.querySelectorAll('button[data-binding]');
+    for (var k = 0; k < rms.length; k++) {
+      (function (el) {
+        el.onclick = function () {
+          host('apps.unbind_hotkey', { app_id: appId, binding_id: el.getAttribute('data-binding') })
+            .then(function () { reloadPerms(appId); })
+            .catch(function (e) { toastErr(e); });
+        };
+      })(rms[k]);
+    }
+    var addBtn = document.getElementById('addHotkey');
+    if (addBtn) {
+      addBtn.onclick = function () {
+        var acc = document.getElementById('hotkeyInput').value.trim();
+        var act = document.getElementById('hotkeyAction').value;
+        if (!acc) { return; }
+        host('apps.bind_hotkey', { app_id: appId, accelerator: acc, action: act })
+          .then(function () { reloadPerms(appId); })
           .catch(function (e) { toastErr(e); });
       };
     }

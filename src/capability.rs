@@ -9,17 +9,22 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use serde_json::{Value, json};
 
-use crate::model::{BASELINE_PERMS, DirGrant, SHELL_VERSION};
+use crate::model::{BASELINE_PERMS, BRIDGE_VERSION, CAPS, DirGrant, SHELL_VERSION};
 use crate::paths::is_within;
 use crate::util::{b64, b64_decode, normalize_rel_path};
 
 /// 单次读写的体积上限（防滥用，§8.4.1）。
 const MAX_IO: usize = 32 * 1024 * 1024;
 
+/// `fs.readRange` 单次上限（R2）。
+const MAX_RANGE: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct CapError {
     pub code: &'static str,
     pub msg: String,
+    /// 结构化附加信息（如 `grant_stale`）；可选，向后兼容。
+    pub data: Option<Value>,
 }
 
 impl CapError {
@@ -27,6 +32,7 @@ impl CapError {
         Self {
             code,
             msg: msg.into(),
+            data: None,
         }
     }
     fn invalid(msg: impl Into<String>) -> Self {
@@ -35,13 +41,18 @@ impl CapError {
     fn io(msg: impl Into<String>) -> Self {
         Self::new("EIO", msg)
     }
+    /// 附带结构化数据的错误（如外部目录已失效：`{grant_stale: true}`）。
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
 }
 
 /// 一次调用的落点：已打开的授权根目录句柄 + 归一化后的相对路径。
-struct Target {
-    dir: Dir,
-    rel: String,
-    grant: DirGrant,
+pub(crate) struct Target {
+    pub(crate) dir: Dir,
+    pub(crate) rel: String,
+    pub(crate) grant: DirGrant,
 }
 
 impl Target {
@@ -73,6 +84,7 @@ pub fn execute(
     match cap {
         "sys.info" => Ok(json!({
             "shell_version": SHELL_VERSION,
+            "bridge_version": BRIDGE_VERSION,
             "app_id": app_id,
             "origin": origin,
             "granted_perms": granted_perms,
@@ -82,7 +94,10 @@ pub fn execute(
                 "label": g.label,
                 "mode": g.mode,
                 "source": g.source,
+                "root_kind": g.root_kind,
             })).collect::<Vec<_>>(),
+            // 能力清单（R6）：应用只按它判断，不比版本号。
+            "caps": CAPS.iter().map(|c| json!({ "name": c.name, "since": c.since })).collect::<Vec<_>>(),
         })),
 
         "fs.dirs" => Ok(json!(
@@ -93,6 +108,7 @@ pub fn execute(
                     "label": g.label,
                     "mode": g.mode,
                     "source": g.source,
+                    "root_kind": g.root_kind,
                 }))
                 .collect::<Vec<_>>()
         )),
@@ -153,6 +169,57 @@ pub fn execute(
                     .map_err(|_| CapError::invalid("文件不是合法 UTF-8，请使用 encoding=base64"))?;
                 Ok(json!({ "encoding": "utf8", "data": s, "size": s.len() }))
             }
+        }
+
+        // R2：定点读（不整读）。`offset + len` 越过文件尾时截断，不报错。
+        "fs.readRange" => {
+            use std::io::{Read, Seek, SeekFrom};
+            let t = resolve(grants, root, args)?;
+            let path = t.require_path()?.to_string();
+            let offset = match args.get("offset").and_then(|v| v.as_u64()) {
+                Some(v) => v,
+                None if args.get("offset").is_none() => 0,
+                None => return Err(CapError::invalid("offset 必须是非负整数")),
+            };
+            let len = match args.get("len").and_then(|v| v.as_u64()) {
+                Some(0) | None => return Err(CapError::invalid("len 必须是大于 0 的整数")),
+                Some(v) => v,
+            };
+            if len as usize > MAX_RANGE {
+                return Err(CapError::new(
+                    "ETOOLARGE",
+                    format!("单次读取超过 {}MB 上限", MAX_RANGE / 1024 / 1024),
+                ));
+            }
+            let meta = t
+                .dir
+                .metadata(&path)
+                .map_err(|e| map_not_found(e, "文件不存在"))?;
+            if meta.is_dir() {
+                return Err(CapError::invalid("目标是目录，不能读取为文件"));
+            }
+            let size = meta.len();
+            if offset >= size {
+                return Ok(json!({
+                    "offset": offset, "len": 0, "size": size,
+                    "encoding": "base64", "data": "",
+                }));
+            }
+            let want = len.min(size - offset) as usize;
+            let mut file = t.dir.open(&path).map_err(|e| CapError::io(e.to_string()))?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| CapError::io(format!("定位失败: {e}")))?;
+            let mut bytes = Vec::with_capacity(want);
+            file.take(want as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| CapError::io(format!("读取失败: {e}")))?;
+            Ok(json!({
+                "offset": offset,
+                "len": bytes.len(),
+                "size": size,
+                "encoding": "base64",
+                "data": b64(&bytes),
+            }))
         }
 
         "fs.write" => {
@@ -273,7 +340,11 @@ fn map_open_error(e: std::io::Error, msg: &str) -> CapError {
 }
 
 /// 依据 `args.dir`（grant_id）与 `args.rel` 解析出受限于该授权的目录句柄与归一化相对路径。
-fn resolve(grants: &[DirGrant], root: &Path, args: &Value) -> Result<Target, CapError> {
+///
+/// Data Root 内的授权保留 `is_within` 兜底；**外部目录**（R1）以 `host_root` 为根，
+/// 越界完全由 `cap-std` 的句柄级隔离兜住（不写前缀字符串比对）。
+/// 外部目录失效时返回 `ENOENT` + `{grant_stale:true}`，且**不回传绝对路径**。
+pub(crate) fn resolve(grants: &[DirGrant], root: &Path, args: &Value) -> Result<Target, CapError> {
     let grant_id = args
         .get("dir")
         .and_then(|v| v.as_str())
@@ -289,14 +360,32 @@ fn resolve(grants: &[DirGrant], root: &Path, args: &Value) -> Result<Target, Cap
         None => String::new(),
     };
 
-    // 所有授权路径都收敛在 Data Root 内 → 越界即无效（§5.2）。
-    let abs = root.join(&grant.rel_path);
-    if !is_within(root, &abs) {
-        return Err(CapError::new("EPERM", "授权路径越出 Data Root"));
-    }
+    let abs = if grant.is_external() {
+        match grant.host_root.as_deref().filter(|s| !s.is_empty()) {
+            Some(host) => std::path::PathBuf::from(host),
+            None => {
+                return Err(CapError::new("ENOENT", "外部目录授权缺少路径")
+                    .with_data(json!({ "grant_stale": true })));
+            }
+        }
+    } else {
+        // 所有 Data Root 内的授权路径都收敛在根内 → 越界即无效（§5.2）。
+        let abs = root.join(&grant.rel_path);
+        if !is_within(root, &abs) {
+            return Err(CapError::new("EPERM", "授权路径越出 Data Root"));
+        }
+        abs
+    };
+
     let dir = Dir::open_ambient_dir(&abs, ambient_authority()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            CapError::new("ENOENT", format!("授权目录不存在: {}", grant.rel_path))
+            if grant.is_external() {
+                // 不把 host_root 写进 message（§3.3 安全约束：绝对路径不回传）。
+                CapError::new("ENOENT", "外部目录不存在或不可访问（可能已移动/改名）")
+                    .with_data(json!({ "grant_stale": true }))
+            } else {
+                CapError::new("ENOENT", format!("授权目录不存在: {}", grant.rel_path))
+            }
         } else {
             CapError::io(format!("打开授权目录失败: {e}"))
         }
@@ -332,22 +421,11 @@ mod tests {
             let own_rel = format!("apps/{APP}/data");
             std::fs::create_dir_all(root.join(&own_rel)).unwrap();
             std::fs::create_dir_all(root.join("shared/demo")).unwrap();
-            let own = DirGrant {
-                grant_id: "g-own".into(),
-                app_id: APP.into(),
-                label: APP.into(),
-                rel_path: own_rel,
-                mode: own_mode.into(),
-                source: "own".into(),
-            };
-            let shared = DirGrant {
-                grant_id: "g-shared".into(),
-                app_id: APP.into(),
-                label: "demo".into(),
-                rel_path: "shared/demo".into(),
-                mode: "rw".into(),
-                source: "request".into(),
-            };
+            let mut own = DirGrant::own(APP);
+            own.grant_id = "g-own".into();
+            own.mode = own_mode.into();
+            let mut shared = DirGrant::shared(APP, "demo", "rw");
+            shared.grant_id = "g-shared".into();
             Self {
                 root,
                 grants: vec![own, shared],

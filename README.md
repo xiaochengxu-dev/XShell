@@ -38,6 +38,28 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 | **P5 卸载闭环** | 吊销 + 清分区 + 删目录 + 删记录 | 完成 | `main.rs` / `core.rs` |
 | **P6 迁移** | 可漫游区抽取 | 未实现（仅按 §5.4 分区存放） | — |
 
+**v0.2（已实现，待手工验收）**：为「音匣 XPlayer」（带桌面歌词的音乐播放器）补四类底座能力 ——
+外部目录授权、定点读、媒体流协议、多窗口浮层/事件通道/全局快捷键。
+契约见 [docs/xshell-v0.2-能力契约.md](docs/xshell-v0.2-能力契约.md)（§18 有实现偏差登记），
+执行计划与落点表见 [docs/xshell-v0.2-实施规划.md](docs/xshell-v0.2-实施规划.md)，
+快捷键设计见 [docs/xshell-快捷键设计.md](docs/xshell-快捷键设计.md)，
+手工验收见 [docs/verification.md](docs/verification.md) §11。
+
+| 能力 | 状态 | 落点 |
+|---|---|---|
+| R1 `fs.dir.pick` 外部目录 | ✅ | `core.rs` / `capability.rs` / `db.rs`（`user_version` 迁移） |
+| R2 `fs.readRange`（≤4MB） | ✅ | `capability.rs` |
+| R3 `media.open` + `music` 协议（206/416/HEAD/OPTIONS） | ✅ | `media.rs`（新） |
+| R4 `win.*` 透明置顶穿透浮层 | ✅ | `overlay.rs`（新） / `main.rs`（多窗口） |
+| R5 `ev.publish` + `__XSHELL_EV__` | ✅ | `bridge.rs` / `main.rs` |
+| R6 `sys.info` → `bridge_version` + `caps` | ✅ | `model.rs` / `capability.rs` |
+| R7 审计与配额 | ✅ | `audit.rs` / `core.rs` / 各模块 |
+| R8 面板权限/目录/浮层/快捷键管理 | ✅ | `panel.rs` / `main.rs` |
+| R9 明确不做（net.proxy / sys.* / 本地包） | 保持 | — |
+| R10 全局快捷键（申请 + 冲突检测） | ✅ | `hotkey.rs`（新） / `main.rs` |
+
+验收探针：`test-pwa/v02.html` + `test-pwa/v02-overlay.html`（安装测试台并批准新增三项权限后使用）。
+
 文档 §17.2 / §17.3 中的待办也已补齐：
 
 - 桥 API 清单 + 错误码（设计文档 §8.4）

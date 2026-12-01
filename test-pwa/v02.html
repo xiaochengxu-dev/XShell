@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XShell v0.2 探针</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.6 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background: #0f1115; color: #e6e8ec; }
+  header { padding: 16px 20px; border-bottom: 1px solid #23262d; display: flex; align-items: center; gap: 10px; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  main { padding: 16px 20px 40px; max-width: 980px; }
+  h2 { font-size: 13px; color: #8b93a1; text-transform: uppercase; letter-spacing: .04em;
+       margin: 22px 0 8px; font-weight: 600; }
+  .grid { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { background: #1b1f27; color: #e6e8ec; border: 1px solid #2c313b; border-radius: 8px;
+           padding: 8px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #222834; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; }
+  pre { margin: 12px 0 0; padding: 12px; background: #14171d; border: 1px solid #23262d;
+        border-radius: 10px; font-size: 12.5px; line-height: 1.55; max-height: 46vh; overflow: auto;
+        white-space: pre-wrap; word-break: break-word; }
+  .l-ok { color: #7ee2a8; } .l-err { color: #ff9a9a; } .l-dim { color: #8b93a1; }
+  .banner { padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; }
+  .banner.warn { background: #3a2f16; color: #ffd489; border: 1px solid #6b5320; }
+  .banner.ok { background: #14331f; color: #7ee2a8; border: 1px solid #1f5c37; }
+  a { color: #7ea6ff; }
+  .kbd { font-family: ui-monospace, Consolas, monospace; background:#14171d; border:1px solid #23262d;
+         border-radius:5px; padding:1px 6px; }
+</style>
+</head>
+<body>
+<header><h1>XShell v0.2 探针（R1–R10）</h1></header>
+<main>
+  <div id="banner" class="banner warn">正在检测桥…</div>
+
+  <h2>能力探测（R6）</h2>
+  <div class="grid">
+    <button id="btnInfo" class="primary">sys.info → caps</button>
+  </div>
+
+  <h2>桥写测试媒体 → 播放（R3）</h2>
+  <div class="grid">
+    <button id="btnMedia" class="primary">生成 2s WAV → media.open → 播放</button>
+    <button id="btnSeek">seek 到 1.0s</button>
+    <button id="btnPrev"></button>
+  </div>
+  <audio id="audio" preload="auto" style="width:100%;margin-top:10px"></audio>
+  <div id="audioInfo" class="l-dim" style="margin-top:6px"></div>
+
+  <h2>定点读（R2）</h2>
+  <div class="grid">
+    <button id="btnRange">fs.readRange(0, 64)</button>
+    <button id="btnRangeBig">len=5MB（应 ETOOLARGE）</button>
+  </div>
+
+  <h2>外部目录（R1）</h2>
+  <div class="grid">
+    <button id="btnPick">fs.dir.pick（用户选目录）</button>
+    <button id="btnListPicked">fs.list 已选目录</button>
+  </div>
+
+  <h2>桌面歌词浮层 + 事件（R4 / R5）</h2>
+  <div class="grid">
+    <button id="btnOverlay" class="primary">win.create 歌词窗</button>
+    <button id="btnPublish">ev.publish 推送一行歌词</button>
+    <button id="btnOverlayLock">切换浮层穿透</button>
+    <button id="btnOverlayClose">关闭浮层</button>
+    <button id="btnWinList">win.list</button>
+  </div>
+
+  <h2>全局快捷键（R10）</h2>
+  <div class="grid">
+    <button id="btnBind">绑 Ctrl+Alt+Space → play_pause</button>
+    <button id="btnBindConflict">绑 Ctrl+Alt+L（应 EINVAL）</button>
+    <button id="btnHotkeys">hotkey.list</button>
+    <button id="btnUnbind">解绑全部</button>
+  </div>
+  <div id="hotkeyInfo" class="l-dim" style="margin-top:6px">
+    绑定后，把焦点切到记事本按 <span class="kbd">Ctrl+Alt+Space</span>，这里应显示收到的事件。
+  </div>
+
+  <h2>日志</h2>
+  <pre id="log"></pre>
+</main>
+<script>
+(function () {
+  'use strict';
+  var logEl = document.getElementById('log');
+  function log(msg, cls) {
+    var line = document.createElement('div');
+    line.className = cls || '';
+    line.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  function err(e) {
+    log('✗ ' + (e && e.code ? e.code + ' ' : '') + (e && e.message ? e.message : String(e)), 'l-err');
+  }
+
+  var shell = window.__XSHELL__;
+  var banner = document.getElementById('banner');
+  if (!shell) {
+    banner.className = 'banner warn';
+    banner.textContent = '不在 XShell 里：本页只用于壳内验收（浏览器里没有能力桥）。';
+    return;
+  }
+  banner.className = 'banner ok';
+  banner.textContent = '已连接 XShell 桥（' + (shell.version || '?') + '）';
+
+  var info = null;
+  var grant = null;          // fs.dir.pick 得到的 grant_id
+  var media = null;          // 当前 media.open 结果
+  var overlayId = null;      // win.create 返回的 window_id
+  function caps() { return (info && info.caps) || []; }
+  function has(name) {
+    for (var i = 0; i < caps().length; i++) { if (caps()[i].name === name) { return true; } }
+    return false;
+  }
+
+  document.getElementById('btnInfo').onclick = function () {
+    shell.call('sys.info', {}).then(function (r) {
+      info = r;
+      log('sys.info: shell=' + r.shell_version + ' bridge=' + r.bridge_version +
+          ' caps=' + caps().map(function (c) { return c.name; }).join(','), 'l-ok');
+      log('dirs: ' + JSON.stringify(r.dirs));
+    }).catch(err);
+  };
+
+  /* ---------------- R3：生成 WAV 并播放 ---------------- */
+  function makeWav(seconds, freq) {
+    var rate = 44100;
+    var n = rate * seconds;
+    var dataSize = n * 2;
+    var buf = new ArrayBuffer(44 + dataSize);
+    var dv = new DataView(buf);
+    var w = function (off, s) { for (var i = 0; i < s.length; i++) { dv.setUint8(off + i, s.charCodeAt(i)); } };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + dataSize, true); w(8, 'WAVE');
+    w(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+    dv.setUint16(22, 1, true); dv.setUint32(24, rate, true);
+    dv.setUint32(28, rate * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    w(36, 'data'); dv.setUint32(40, dataSize, true);
+    for (var i = 0; i < n; i++) {
+      var v = Math.sin((2 * Math.PI * freq * i) / rate) * 0.3;
+      dv.setInt16(44 + i * 2, v * 32767, true);
+    }
+    return new Uint8Array(buf);
+  }
+  function toB64(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) { s += String.fromCharCode(bytes[i]); }
+    return btoa(s);
+  }
+
+  document.getElementById('btnMedia').onclick = function () {
+    shell.call('fs.dirs', {}).then(function (dirs) {
+      var own = dirs.filter(function (d) { return d.source === 'own'; })[0];
+      if (!own) { throw new Error('没有自有目录授权'); }
+      var wav = makeWav(2, 440);
+      log('生成 WAV ' + wav.length + ' 字节，写入 own/tone.wav…');
+      return shell.call('fs.write', {
+        dir: own.grant_id, rel: 'tone.wav', data: toB64(wav), encoding: 'base64'
+      }).then(function () {
+        return shell.call('media.open', { dir: own.grant_id, rel: 'tone.wav' });
+      });
+    }).then(function (m) {
+      media = m;
+      log('media.open: ' + m.mime + ' size=' + m.size + ' url=' + m.url, 'l-ok');
+      var a = document.getElementById('audio');
+      a.src = m.url;
+      a.load();
+      return a.play().then(function () {
+        log('开始播放（duration=' + a.duration + '）', 'l-ok');
+      });
+    }).catch(err);
+  };
+
+  document.getElementById('btnSeek').onclick = function () {
+    var a = document.getElementById('audio');
+    a.currentTime = 1.0;
+    log('seek → 1.0s（会触发 Range 请求，应看到 206）');
+  };
+
+  var audio = document.getElementById('audio');
+  audio.addEventListener('loadedmetadata', function () {
+    document.getElementById('audioInfo').textContent =
+      'mime=' + (media ? media.mime : '?') + ' duration=' + audio.duration.toFixed(2) + 's';
+  });
+  audio.addEventListener('error', function () {
+    log('✗ <audio> 报错：' + (audio.error && audio.error.code), 'l-err');
+  });
+
+  /* ---------------- R2 ---------------- */
+  document.getElementById('btnRange').onclick = function () {
+    shell.call('fs.dirs', {}).then(function (dirs) {
+      var own = dirs.filter(function (d) { return d.source === 'own'; })[0];
+      return shell.call('fs.readRange', { dir: own.grant_id, rel: 'tone.wav', offset: 0, len: 64 });
+    }).then(function (r) {
+      var bin = atob(r.data || '');
+      var bytes = [];
+      for (var i = 0; i < Math.min(12, bin.length); i++) {
+        bytes.push(('0' + bin.charCodeAt(i).toString(16)).slice(-2));
+      }
+      log('readRange len=' + r.len + ' size=' + r.size + ' 头部=' + bytes.join(' ') + '（应含 RIFF）', 'l-ok');
+    }).catch(err);
+  };
+  document.getElementById('btnRangeBig').onclick = function () {
+    shell.call('fs.dirs', {}).then(function (dirs) {
+      var own = dirs.filter(function (d) { return d.source === 'own'; })[0];
+      return shell.call('fs.readRange', { dir: own.grant_id, rel: 'tone.wav', offset: 0, len: 5 * 1024 * 1024 });
+    }).then(function () {
+      log('✗ 5MB 竟然成功了？应 ETOOLARGE', 'l-err');
+    }).catch(function (e) {
+      log('5MB → ' + e.code + '（期望 ETOOLARGE）', e.code === 'ETOOLARGE' ? 'l-ok' : 'l-err');
+    });
+  };
+
+  /* ---------------- R1 ---------------- */
+  document.getElementById('btnPick').onclick = function () {
+    shell.call('fs.dir.pick', { label: '音乐库', mode: 'ro' }).then(function (r) {
+      if (r.cancelled) { log('用户取消选择'); return; }
+      grant = r.grant_id;
+      log('dir.pick: ' + r.display_path + ' grant=' + r.grant_id + ' mode=' + r.mode, 'l-ok');
+    }).catch(err);
+  };
+  document.getElementById('btnListPicked').onclick = function () {
+    if (!grant) { log('还没有选目录'); return; }
+    shell.call('fs.list', { dir: grant }).then(function (r) {
+      log('fs.list: ' + r.items.length + ' 项，前 5 项：' +
+          r.items.slice(0, 5).map(function (i) { return i.name; }).join(', '), 'l-ok');
+    }).catch(err);
+  };
+
+  /* ---------------- R4 / R5 ---------------- */
+  document.getElementById('btnOverlay').onclick = function () {
+    shell.call('win.create', {
+      name: 'lyric',
+      path: 'v02-overlay.html',
+      opts: { width: 560, height: 150, transparent: true, topmost: true, frameless: true }
+    }).then(function (r) {
+      overlayId = r.window_id;
+      log('win.create → ' + r.window_id, 'l-ok');
+    }).catch(err);
+  };
+  document.getElementById('btnOverlayClose').onclick = function () {
+    if (!overlayId) { log('还没有浮层'); return; }
+    shell.call('win.close', { window_id: overlayId }).then(function () {
+      log('浮层已关闭'); overlayId = null;
+    }).catch(err);
+  };
+  document.getElementById('btnOverlayLock').onclick = function () {
+    if (!overlayId) { log('还没有浮层'); return; }
+    shell.call('win.set', { window_id: overlayId, opts: { click_through: true } }).then(function () {
+      log('浮层已切换为点击穿透（此时用 Ctrl+Alt+L 或面板收回）', 'l-ok');
+    }).catch(err);
+  };
+  document.getElementById('btnWinList').onclick = function () {
+    shell.call('win.list', {}).then(function (r) {
+      log('win.list: ' + JSON.stringify(r));
+    }).catch(err);
+  };
+  document.getElementById('btnPublish').onclick = function () {
+    var text = '第 ' + (new Date().getSeconds()) + ' 秒的歌词';
+    shell.call('ev.publish', { topic: 'lyric', data: { text: text } }).then(function (r) {
+      log('ev.publish → delivered=' + r.delivered + '（浮层应立刻更新）', 'l-ok');
+    }).catch(err);
+  };
+
+  /* ---------------- R10 ---------------- */
+  document.getElementById('btnBind').onclick = function () {
+    shell.call('hotkey.bind', { accelerator: 'Ctrl+Alt+Space', action: 'play_pause', title: '播放/暂停' })
+      .then(function (r) {
+        log('hotkey.bind → ' + r.accelerator + ' registered=' + r.registered, 'l-ok');
+      }).catch(err);
+  };
+  document.getElementById('btnBindConflict').onclick = function () {
+    shell.call('hotkey.bind', { accelerator: 'Ctrl+Alt+L', action: 'nope' }).then(function () {
+      log('✗ Ctrl+Alt+L 竟然绑定成功？（应 EINVAL）', 'l-err');
+    }).catch(function (e) {
+      log('Ctrl+Alt+L → ' + e.code + '（期望 EINVAL）', e.code === 'EINVAL' ? 'l-ok' : 'l-err');
+    });
+  };
+  document.getElementById('btnHotkeys').onclick = function () {
+    shell.call('hotkey.list', {}).then(function (r) {
+      log('hotkey.list: ' + JSON.stringify(r.bindings));
+    }).catch(err);
+  };
+  document.getElementById('btnUnbind').onclick = function () {
+    shell.call('hotkey.list', {}).then(function (r) {
+      return Promise.all(r.bindings.map(function (b) {
+        return shell.call('hotkey.unbind', { binding_id: b.binding_id });
+      }));
+    }).then(function () { log('已解绑全部', 'l-ok'); }).catch(err);
+  };
+
+  // 事件通道：先赋值，再接收（壳注入的 __XSHELL_EV__ 是可写占位）。
+  window.__XSHELL_EV__ = function (topic, data, meta) {
+    if (topic === 'hotkey') {
+      document.getElementById('hotkeyInfo').textContent =
+        '收到全局快捷键：' + data.accelerator + ' → ' + data.action;
+      log('hotkey 事件：' + JSON.stringify(data), 'l-ok');
+      return;
+    }
+    log('事件 ' + topic + '：' + JSON.stringify(data) + (meta ? ' from=' + meta.from : ''));
+  };
+
+  // 顶部按钮是占位（防止模板漏项）。
+  document.getElementById('btnPrev').remove();
+})();
+</script>
+</body>
+</html>

@@ -15,11 +15,11 @@ use crate::capability::{self, CapError};
 use crate::db::Db;
 use crate::manifest::FetchedManifest;
 use crate::model::{
-    AppRecord, AppView, BASELINE_PERMS, DirGrant, DirRequestSpec, PermView, REQUESTABLE_PERMS,
-    WindowPref,
+    AppRecord, AppView, BASELINE_PERMS, DirGrant, DirGrantView, DirRequestSpec, PermView,
+    REQUESTABLE_PERMS, WindowPref, perm_for_cap,
 };
 use crate::paths::DataRoot;
-use crate::util::{b64, new_token, now_ms, sha256_hex, validate_slug};
+use crate::util::{b64, now_ms, sha256_hex, validate_slug};
 
 /// 壳内核：持有 Data Root、数据库句柄与审计日志。
 pub struct Core {
@@ -182,14 +182,7 @@ impl Core {
         }
 
         // 6. 自有目录授权：apps/<app_id>/data（rw，安装时自动，§5.3）
-        let own = DirGrant {
-            grant_id: new_token(),
-            app_id: app_id.to_string(),
-            label: app_id.to_string(),
-            rel_path: format!("apps/{app_id}/data"),
-            mode: "rw".to_string(),
-            source: "own".to_string(),
-        };
+        let own = DirGrant::own(app_id);
         self.db.add_dir_grant(&own)?;
 
         // 7. 安装时申请的共享目录（§6.5-3）：同样由壳在 Data Root 下创建
@@ -269,10 +262,10 @@ impl Core {
             }
         }
 
-        // 3. fs.dir.request 失效 → 申请型目录授权一并失效
+        // 3. fs.dir.request / fs.dir.external 失效 → 对应目录授权一并失效
         if !self.db.has_grant(app_id, "fs.dir.request")? {
             for g in self.db.list_dir_grants(app_id)? {
-                if g.source != "own" {
+                if g.source == "request" {
                     self.db.remove_dir_grant(&g.grant_id)?;
                     self.audit.record(
                         "dir.remove",
@@ -281,6 +274,19 @@ impl Core {
                     );
                 }
             }
+        }
+        if !self.db.has_grant(app_id, "fs.dir.external")? {
+            for g in self.db.list_dir_grants(app_id)? {
+                if g.is_external() {
+                    self.db.remove_dir_grant(&g.grant_id)?;
+                    self.audit.record(
+                        "dir.revoke",
+                        Some(app_id),
+                        json!({ "grant_id": g.grant_id, "reason": "perm-no-longer-declared" }),
+                    );
+                }
+            }
+            self.db.delete_media_for_app(app_id)?;
         }
 
         // 4. 更新注册表内容
@@ -333,7 +339,7 @@ impl Core {
         // 撤销 fs.dir.request 时，其名下的申请目录授权必须同步失效（§6.4 实时生效）。
         if perm == "fs.dir.request" && !granted {
             for g in self.db.list_dir_grants(app_id)? {
-                if g.source != "own" {
+                if g.source == "request" {
                     self.db.remove_dir_grant(&g.grant_id)?;
                     self.audit.record(
                         "dir.remove",
@@ -342,6 +348,20 @@ impl Core {
                     );
                 }
             }
+        }
+        // 撤销 fs.dir.external → 外部目录授权与依赖它们的媒体句柄一并失效（R1 + R3）。
+        if perm == "fs.dir.external" && !granted {
+            for g in self.db.list_dir_grants(app_id)? {
+                if g.is_external() {
+                    self.db.remove_dir_grant(&g.grant_id)?;
+                    self.audit.record(
+                        "dir.revoke",
+                        Some(app_id),
+                        json!({ "grant_id": g.grant_id, "reason": "perm-revoked" }),
+                    );
+                }
+            }
+            self.db.delete_media_for_app(app_id)?;
         }
         self.audit.record(
             if granted { "perm.grant" } else { "perm.revoke" },
@@ -361,6 +381,7 @@ impl Core {
                 self.db.remove_dir_grant(&g.grant_id)?;
             }
         }
+        self.db.delete_media_for_app(app_id)?;
         self.audit
             .record("perm.revoke_all", Some(app_id), json!({}));
         Ok(())
@@ -388,14 +409,7 @@ impl Core {
         let slug = validate_slug(slug).map_err(|e| anyhow::anyhow!(e))?;
         let mode = if mode == "ro" { "ro" } else { "rw" };
         std::fs::create_dir_all(self.data_root.shared_app_dir(&slug))?;
-        let g = DirGrant {
-            grant_id: new_token(),
-            app_id: app_id.to_string(),
-            label: slug.clone(),
-            rel_path: format!("shared/{slug}"),
-            mode: mode.to_string(),
-            source: "request".to_string(),
-        };
+        let g = DirGrant::shared(app_id, &slug, mode);
         self.db.add_dir_grant(&g)?;
         Ok(g)
     }
@@ -408,14 +422,73 @@ impl Core {
             .find(|g| g.grant_id == grant_id)
             .map(|g| (g.app_id, g.rel_path, g.source));
         self.db.remove_dir_grant(grant_id)?;
+        // 依赖该目录的媒体句柄一并失效（R3：下次 Range 请求即 404）。
+        self.db.delete_media_for_grant(grant_id)?;
         if let Some((app_id, rel_path, _)) = owner {
             self.audit.record(
-                "dir.remove",
+                "dir.revoke",
                 Some(&app_id),
                 json!({ "grant_id": grant_id, "rel_path": rel_path }),
             );
         }
         Ok(())
+    }
+
+    /// R1：把用户亲自选择的外部目录挂成 grant（幂等：同 app 同绝对路径复用）。
+    pub fn add_external_grant(
+        &self,
+        app_id: &str,
+        host_root: &str,
+        mode: &str,
+    ) -> Result<DirGrant, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        if !self.db.has_grant(app_id, "fs.dir.external").map_err(eio)? {
+            return Err(CapError::new("EPERM", "缺少权限: fs.dir.external"));
+        }
+        if self.db.get_app(app_id).map_err(eio)?.is_none() {
+            return Err(CapError::new("ENOENT", "应用不存在"));
+        }
+        let path = std::path::Path::new(host_root);
+        if !path.is_dir() {
+            return Err(CapError::new("ENOENT", "所选目录不存在或不可访问"));
+        }
+        if let Some(g) = self
+            .db
+            .find_external_grant(app_id, host_root)
+            .map_err(eio)?
+        {
+            return Ok(g);
+        }
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("external")
+            .to_string();
+        let mode = if mode == "rw" { "rw" } else { "ro" };
+        let g = DirGrant::external(app_id, &label, host_root, mode);
+        self.db.add_dir_grant(&g).map_err(eio)?;
+        self.audit.record(
+            "dir.pick",
+            Some(app_id),
+            json!({
+                "grant_id": g.grant_id,
+                "root_kind": "external",
+                "host_root": truncate(host_root, 120),
+                "mode": g.mode,
+            }),
+        );
+        Ok(g)
+    }
+
+    /// 面板用的目录视图（含绝对路径与 stale 标记；只在壳本地页出现）。
+    pub fn dir_views(&self, app_id: &str) -> Result<Vec<DirGrantView>> {
+        Ok(self
+            .db
+            .list_dir_grants(app_id)?
+            .iter()
+            .map(|g| DirGrantView::from_grant(g, &self.data_root.root))
+            .collect())
     }
 
     // ---------------- 能力调用（§7.3 第 4/5 项） ----------------
@@ -428,25 +501,22 @@ impl Core {
         cap: &str,
         args: &Value,
     ) -> Result<Value, CapError> {
-        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
-
-        // §7.3-4：目标能力 ∈ granted_perms（每次现查授权表）
-        if let Some(needed) = perm_for_cap(cap) {
-            let granted = self.db.list_grants(app_id).map_err(eio)?;
-            if !granted.iter().any(|p| p == needed) {
-                self.audit.record(
-                    "bridge.deny",
-                    Some(app_id),
-                    json!({ "cap": cap, "code": "EPERM", "need": needed }),
-                );
-                return Err(CapError::new("EPERM", format!("缺少权限: {needed}")));
-            }
+        // 未知能力在门禁前就拒掉（EUNSUPPORTED），不要让它走到权限判定。
+        if !crate::model::cap_known(cap) {
+            self.audit.record(
+                "bridge.deny",
+                Some(app_id),
+                json!({ "cap": cap, "code": "EUNSUPPORTED" }),
+            );
+            return Err(CapError::new("EUNSUPPORTED", format!("未知能力: {cap}")));
         }
+        self.check_perm(app_id, cap)?;
 
         // 目录申请是写操作，单独处理（§5.3 申请型目录）
         let result = if cap == "fs.dir.request" {
             self.dir_request(app_id, args)
         } else {
+            let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
             let grants = self.db.list_dir_grants(app_id).map_err(eio)?;
             let granted = self.db.list_grants(app_id).map_err(eio)?;
             capability::execute(
@@ -460,10 +530,44 @@ impl Core {
             )
         };
 
-        // 审计：只记元数据，绝不记录文件内容（§17.2-4）
+        self.audit_bridge(app_id, cap, args, &result);
+        result
+    }
+
+    /// §7.3-4：目标能力 ∈ granted_perms（**每次现查**授权表，撤销实时生效）。
+    ///
+    /// 返回所需权限名（`None` 表示会话内即可）。供 `main` 里那些需要壳运行态
+    /// （媒体句柄 / 浮层窗口 / 快捷键）的能力共用同一条门禁。
+    pub fn check_perm(&self, app_id: &str, cap: &str) -> Result<Option<&'static str>, CapError> {
+        let Some(needed) = perm_for_cap(cap) else {
+            return Ok(None);
+        };
+        let granted = self
+            .db
+            .list_grants(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        if !granted.iter().any(|p| p == needed) {
+            self.audit.record(
+                "bridge.deny",
+                Some(app_id),
+                json!({ "cap": cap, "code": "EPERM", "need": needed }),
+            );
+            return Err(CapError::new("EPERM", format!("缺少权限: {needed}")));
+        }
+        Ok(Some(needed))
+    }
+
+    /// 审计一次桥调用：只记元数据，绝不记录文件内容 / 事件正文（§17.2-4）。
+    pub fn audit_bridge(
+        &self,
+        app_id: &str,
+        cap: &str,
+        args: &Value,
+        result: &Result<Value, CapError>,
+    ) {
         let mut detail = audit_args(args);
         detail["cap"] = json!(cap);
-        match &result {
+        match result {
             Ok(_) => detail["ok"] = json!(true),
             Err(e) => {
                 detail["ok"] = json!(false);
@@ -471,7 +575,6 @@ impl Core {
             }
         }
         self.audit.record("bridge.call", Some(app_id), detail);
-        result
     }
 
     /// 运行时目录申请（§5.3）：创建 `shared/<slug>/` 并授权给该 App。
@@ -502,14 +605,7 @@ impl Core {
 
         std::fs::create_dir_all(self.data_root.shared_app_dir(&slug))
             .map_err(|e| CapError::new("EIO", format!("创建目录失败: {e}")))?;
-        let g = DirGrant {
-            grant_id: new_token(),
-            app_id: app_id.to_string(),
-            label: slug.clone(),
-            rel_path: format!("shared/{slug}"),
-            mode: mode.to_string(),
-            source: "request".to_string(),
-        };
+        let g = DirGrant::shared(app_id, &slug, mode);
         self.db.add_dir_grant(&g).map_err(eio)?;
         self.audit.record(
             "dir.request",
@@ -539,21 +635,29 @@ pub fn derive_app_id(origin: &str, manifest_id: &str) -> String {
     h[..16].to_string()
 }
 
-/// 能力 → 所需权限（§7.3-4 的映射表）。
-fn perm_for_cap(cap: &str) -> Option<&'static str> {
-    match cap {
-        "fs.dirs" | "fs.list" | "fs.read" | "fs.write" | "fs.mkdir" | "fs.remove" | "fs.stat" => {
-            Some("fs.own")
-        }
-        "fs.dir.request" => Some("fs.dir.request"),
-        _ => None,
-    }
-}
-
+/// 能力 → 所需权限（§7.3-4 的映射表）由 model::CAPS 派生，避免两处漂移；
+/// 见 docs/xshell-v0.2-能力契约.md §1-7。
 /// 审计用的调用参数摘要（剔除正文，避免审计文件膨胀 / 泄露内容）。
 fn audit_args(args: &Value) -> Value {
     let mut out = serde_json::Map::new();
-    for key in ["dir", "rel", "encoding", "slug", "mode", "recursive"] {
+    for key in [
+        "dir",
+        "rel",
+        "encoding",
+        "slug",
+        "mode",
+        "recursive",
+        "offset",
+        "len",
+        "name",
+        "path",
+        "accelerator",
+        "action",
+        "topic",
+        "window_id",
+        "grant_id",
+        "media_id",
+    ] {
         if let Some(v) = args.get(key) {
             out.insert(key.to_string(), v.clone());
         }
@@ -562,6 +666,14 @@ fn audit_args(args: &Value) -> Value {
         out.insert("bytes".to_string(), json!(data.len()));
     }
     Value::Object(out)
+}
+
+/// 把长字符串截断到 `max` 个字符（按字符边界，不切坏 UTF-8）。
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
 }
 
 /// 基线权限的中文说明（权限详情页展示用）。

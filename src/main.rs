@@ -15,10 +15,13 @@ mod capability;
 mod console;
 mod core;
 mod db;
+mod hotkey;
 mod icon;
 mod layout;
 mod manifest;
+mod media;
 mod model;
+mod overlay;
 mod panel;
 mod paths;
 mod util;
@@ -32,7 +35,9 @@ use serde_json::{Value, json};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::platform::windows::{
+    EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+};
 use tao::window::{Window, WindowBuilder, WindowId};
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -43,7 +48,9 @@ use wry::{
 
 use crate::capability::CapError;
 use crate::core::Core;
-use crate::model::{DirRequestSpec, REQUESTABLE_PERMS, WindowPref};
+use crate::hotkey::HotkeyManager;
+use crate::media::MediaCtx;
+use crate::model::{DirRequestSpec, HotkeyBinding, OverlayPref, REQUESTABLE_PERMS, WindowPref};
 use crate::paths::{DataRoot, PANEL_MIN_H, PANEL_MIN_W, PanelPref, ThemePref};
 
 /// 面板隐藏原因：`Focus` 用来识别「点托盘图标时窗口先失焦」的时序。
@@ -64,13 +71,29 @@ struct ResizeSession {
 /// 一次安装 / 更新审批最多允许申请几个共享目录。
 const MAX_DIR_REQUESTS: usize = 8;
 
+/// 同一 App 的浮层窗口上限（契约 R4）。
+const MAX_OVERLAYS_PER_APP: usize = 2;
+
+/// 同一 App 的全局快捷键上限（契约 R10）。
+const MAX_HOTKEYS_PER_APP: i64 = 8;
+
+/// `ev.publish` 单次 payload 上限（64KB，契约 R5）。
+const MAX_EVENT_BYTES: usize = 64 * 1024;
+
+/// `ev.publish` 的节流窗口（≈30 次/秒；超出按 topic 合并为最后一次）。
+const EVENT_THROTTLE_MS: u128 = 33;
+
 /// 跨线程投递到事件循环的用户事件。
 enum UserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
-    /// App 窗口的桥调用（已附带发送方文档 URL 以便 origin 校验）。
+    /// App 窗口的桥调用（携带发送方文档 URL 以便 origin 校验）。
+    ///
+    /// 用 `(app_id, window_key)` 标识来源窗口，而不是 tao 的 `WindowId`：
+    /// webview 的 ipc 闭包在窗口建好之前就要创建，拿不到 id（也没有 IPC 线程安全的 WindowId）。
     AppIpc {
-        window_id: WindowId,
+        app_id: String,
+        window_key: String,
         url: String,
         body: String,
     },
@@ -89,9 +112,18 @@ enum UserEvent {
     },
     /// 导航守卫拦截到跨源跳转（§8.3）。
     NavBlocked {
-        window_id: WindowId,
+        app_id: String,
         url: String,
     },
+    /// 用户选完外部目录（R1 `fs.dir.pick` 的异步回包）。
+    DirPicked {
+        app_id: String,
+        call_id: String,
+        /// `None` = 用户取消。
+        path: Option<String>,
+    },
+    /// 全局快捷键触发（R10）：`id` 是 `RegisterHotKey` 的 id。
+    Hotkey(i32),
 }
 
 /// 待审批的安装 / 更新。
@@ -126,6 +158,27 @@ struct AppWindow {
     nav_alerted: bool,
 }
 
+/// 一个浮层窗口（R4）：桌面歌词这类「第二个窗口」。
+struct OverlayWindow {
+    app_id: String,
+    name: String,
+    webview: WebView,
+    window: Window,
+    token: String,
+    click_through: bool,
+    topmost: bool,
+    visible: bool,
+}
+
+/// 一次进行中的 `fs.dir.pick`（同一 App 同时只允许一个）。
+struct PendingPick {
+    app_id: String,
+    window_key: String,
+    call_id: String,
+    mode: String,
+    label: String,
+}
+
 /// 壳本地页（面板）窗口。
 struct Panel {
     webview: WebView,
@@ -138,7 +191,11 @@ struct Panel {
 struct Session {
     app_id: String,
     origin: String,
+    /// 绑定时的窗口快照（诊断用；运行期校验用 `(app_id, window_key)`，见 `on_app_ipc`）。
+    #[allow(dead_code)]
     window_id: WindowId,
+    /// `"main"` 或 `"overlay:<name>"`：用于 `win.*` / `ev.publish` 的归属校验。
+    window_key: String,
 }
 
 /// 壳运行态。
@@ -156,7 +213,15 @@ struct Shell {
     /// tray-icon 的隐藏消息窗口：作为原生菜单 owner，保证点击外部能收起。
     tray_window: Option<isize>,
     apps: HashMap<String, AppWindow>,
+    /// 浮层窗口（按 tao 的 WindowId 索引；同一 App 上限见 `MAX_OVERLAYS_PER_APP`）。
+    overlays: HashMap<WindowId, OverlayWindow>,
     sessions: HashMap<String, Session>,
+    /// 全局快捷键注册表（R10，事件循环线程内独占）。
+    hotkeys: HotkeyManager,
+    /// 进行中的外部目录选择（R1）。
+    pending_pick: Option<PendingPick>,
+    /// `ev.publish` 的节流时间戳：`"<app_id>|<topic>" -> 上次投递时刻`。
+    event_seen: HashMap<String, Instant>,
     pending: Option<PendingInstall>,
     /// 待面板展示的一次性安全提示。
     alert: Option<String>,
@@ -227,8 +292,21 @@ fn main() {
     println!("XShell 已启动，Data Root = {}", data_root.display());
 
     // ---- 2. 事件循环与托盘事件转发 ----
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let mut el_builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    // WM_HOTKEY 在消息泵里截获（RegisterHotKey 的投递线程 = 事件循环线程）。
+    el_builder.with_msg_hook(hotkey::msg_hook);
+    let event_loop = el_builder.build();
     let proxy = event_loop.create_proxy();
+
+    // 钩子是无捕获函数指针，用一次性全局转发接到事件循环。
+    let hotkey_proxy = proxy.clone();
+    hotkey::set_fire_handler(move |id| {
+        let _ = hotkey_proxy.send_event(UserEvent::Hotkey(id));
+    });
+    // 壳自留的穿透逃生快捷键：注册失败不致命（面板/托盘还有两条收回路径）。
+    if !hotkey::register_safety() {
+        eprintln!("警告：Ctrl+Alt+L（浮层穿透逃生键）注册失败，可能被其它程序占用");
+    }
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |e| {
@@ -475,6 +553,8 @@ impl Shell {
     ) -> anyhow::Result<Self> {
         let cfg = paths::load_config();
         let panel_pref = cfg.panel.sanitized();
+        // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
+        let _ = core.db.prune_expired_media(util::now_ms());
         // 按 config.json 的期望同步一次注册表：exe 换过路径、值被清理工具删掉都能自愈。
         let autostart = sync_autostart(cfg.autostart);
         let panel_work = layout::primary_work_area()
@@ -541,7 +621,11 @@ impl Shell {
             autostart,
             tray_window,
             apps: HashMap::new(),
+            overlays: HashMap::new(),
             sessions: HashMap::new(),
+            hotkeys: HotkeyManager::new(),
+            pending_pick: None,
+            event_seen: HashMap::new(),
             pending: None,
             alert: None,
             last_tray_rect: None,
@@ -571,14 +655,21 @@ impl Shell {
             UserEvent::Tray(e) => self.on_tray(e, elwt, cf),
             UserEvent::Menu(e) => self.on_menu(&e, elwt, cf),
             UserEvent::AppIpc {
-                window_id,
+                app_id,
+                window_key,
                 url,
                 body,
-            } => self.on_app_ipc(window_id, &url, &body),
+            } => self.on_app_ipc(&app_id, &window_key, &url, &body, elwt),
             UserEvent::PanelIpc { body } => self.on_panel_ipc(&body, elwt, cf),
             UserEvent::InstallFetched { result } => self.on_install_fetched(*result),
             UserEvent::UpdateFetched { app_id, result } => self.on_update_fetched(&app_id, *result),
-            UserEvent::NavBlocked { window_id, url } => self.on_nav_blocked(window_id, &url),
+            UserEvent::NavBlocked { app_id, url } => self.on_nav_blocked(&app_id, &url),
+            UserEvent::DirPicked {
+                app_id,
+                call_id,
+                path,
+            } => self.on_dir_picked(&app_id, &call_id, path),
+            UserEvent::Hotkey(id) => self.on_hotkey(id),
         }
     }
 
@@ -606,6 +697,16 @@ impl Shell {
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     self.panel_scale = scale_factor;
                 }
+                _ => {}
+            }
+            return;
+        }
+
+        // 浮层窗口（R4）
+        if self.overlays.contains_key(&window_id) {
+            match event {
+                WindowEvent::CloseRequested => self.close_overlay(window_id, "user"),
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => self.persist_overlay(window_id),
                 _ => {}
             }
             return;
@@ -853,6 +954,8 @@ impl Shell {
         } else if id == "quit" {
             self.capture_panel_size();
             self.save_panel_pref();
+            // 退出前把壳自留热键注销掉（进程退出系统也会回收，这里显式收尾）。
+            hotkey::unregister_safety();
             *cf = ControlFlow::Exit;
         }
     }
@@ -1073,6 +1176,8 @@ impl Shell {
         json!({
             "name": model::APP_NAME,
             "version": model::SHELL_VERSION,
+            "bridge_version": model::BRIDGE_VERSION,
+            "caps": model::CAPS.iter().map(|c| json!({ "name": c.name, "since": c.since })).collect::<Vec<_>>(),
             "build": {
                 "commit": build_info::COMMIT,
                 "dirty": build_info::dirty(),
@@ -1153,7 +1258,9 @@ impl Shell {
                     .get_app(&app_id)
                     .map_err(ioe)?
                     .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
-                let (perms, dirs) = self.core.perm_views(&app_id).map_err(ioe)?;
+                let (perms, _dirs) = self.core.perm_views(&app_id).map_err(ioe)?;
+                // 目录视图带绝对路径 / stale 标记，**只**能出现在壳本地页。
+                let dirs = self.core.dir_views(&app_id).map_err(ioe)?;
                 Ok(json!({
                     "app": {
                         "app_id": app.app_id,
@@ -1164,8 +1271,133 @@ impl Shell {
                     },
                     "perms": perms,
                     "dirs": dirs,
+                    "hotkeys": self.hotkeys_view(&app_id),
+                    "windows": self.win_list(&app_id),
                     "running": self.apps.contains_key(&app_id),
                 }))
+            }
+            "apps.check_dir" => {
+                let grant_id = str_arg(args, "grant_id")?;
+                let grant = self
+                    .core
+                    .db
+                    .get_dir_grant(&grant_id)
+                    .map_err(ioe)?
+                    .ok_or_else(|| CapError::new("ENOENT", "目录授权不存在"))?;
+                if grant.is_external() {
+                    let ok = grant
+                        .host_root
+                        .as_deref()
+                        .map(|p| std::path::Path::new(p).is_dir())
+                        .unwrap_or(false);
+                    Ok(json!({ "ok": ok, "stale": !ok, "root_kind": "external" }))
+                } else {
+                    let ok = self.core.data_root.root.join(&grant.rel_path).is_dir();
+                    Ok(json!({ "ok": ok, "stale": !ok, "root_kind": "data_root" }))
+                }
+            }
+            "win.list" => {
+                let app_id = str_arg(args, "app_id")?;
+                Ok(json!({ "windows": self.win_list(&app_id) }))
+            }
+            "win.control" => {
+                let app_id = str_arg(args, "app_id")?;
+                let window_id = str_arg(args, "window_id")?;
+                let action = str_arg(args, "action")?;
+                let name = window_id
+                    .strip_prefix("overlay:")
+                    .ok_or_else(|| CapError::new("EINVAL", "只能控制浮层窗口"))?;
+                let target = self
+                    .find_overlay(&app_id, name)
+                    .ok_or_else(|| CapError::new("ENOENT", "浮层不存在"))?;
+                let wid = target.window.id();
+                match action.as_str() {
+                    "close" => self.close_overlay(wid, "panel"),
+                    "toggle_click_through" => {
+                        let next = !target.click_through;
+                        overlay::set_click_through(&target.window, next)
+                            .map_err(|m| CapError::new("EIO", m))?;
+                        if let Some(o) = self.overlays.get_mut(&wid) {
+                            o.click_through = next;
+                        }
+                        if let Ok(Some(mut p)) = self.core.db.get_overlay_pref(&app_id, name) {
+                            p.click_through = next;
+                            let _ = self.core.db.save_overlay_pref(&p);
+                        }
+                        self.core.audit.record(
+                            "win.set",
+                            Some(&app_id),
+                            json!({ "name": name, "click_through": next, "by": "panel" }),
+                        );
+                    }
+                    "toggle_topmost" => {
+                        let next = !target.topmost;
+                        overlay::set_topmost(&target.window, next);
+                        if let Some(o) = self.overlays.get_mut(&wid) {
+                            o.topmost = next;
+                        }
+                        if let Ok(Some(mut p)) = self.core.db.get_overlay_pref(&app_id, name) {
+                            p.topmost = next;
+                            let _ = self.core.db.save_overlay_pref(&p);
+                        }
+                    }
+                    other => {
+                        return Err(CapError::new("EINVAL", format!("未知 action: {other}")));
+                    }
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "apps.hotkeys" => {
+                let app_id = str_arg(args, "app_id")?;
+                Ok(json!({ "bindings": self.hotkeys_view(&app_id) }))
+            }
+            "apps.bind_hotkey" => {
+                let app_id = str_arg(args, "app_id")?;
+                // 面板是受信页，但仍要求该 App 已获批 hotkey.global（否则注册了也不会投递）。
+                if !self
+                    .core
+                    .db
+                    .has_grant(&app_id, "hotkey.global")
+                    .map_err(ioe)?
+                {
+                    return Err(CapError::new("EPERM", "该应用未获得 hotkey.global 权限"));
+                }
+                let accelerator = str_arg(args, "accelerator")?;
+                let action = str_arg(args, "action")?;
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let mut bind_args = json!({ "accelerator": accelerator, "action": action });
+                if let Some(t) = title {
+                    bind_args["title"] = json!(t);
+                }
+                self.hotkey_bind(&app_id, &bind_args)
+            }
+            "apps.unbind_hotkey" => {
+                let app_id = str_arg(args, "app_id")?;
+                let binding_id = str_arg(args, "binding_id")?;
+                self.hotkey_unbind(&app_id, &json!({ "binding_id": binding_id }))
+            }
+            "apps.set_hotkey_enabled" => {
+                let _app_id = str_arg(args, "app_id")?;
+                let binding_id = str_arg(args, "binding_id")?;
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.core
+                    .db
+                    .set_hotkey_enabled(&binding_id, enabled)
+                    .map_err(ioe)?;
+                if !enabled {
+                    self.hotkeys.unregister_binding(&binding_id);
+                } else if let Some(b) = self.core.db.get_hotkey(&binding_id).map_err(ioe)? {
+                    if self.apps.contains_key(&b.app_id) {
+                        let _ = self.hotkeys.register(&b);
+                    }
+                }
+                Ok(json!({ "ok": true }))
             }
             "apps.set_perm" => {
                 let app_id = str_arg(args, "app_id")?;
@@ -1176,12 +1408,15 @@ impl Shell {
                     .unwrap_or(false);
                 self.core.set_perm(&app_id, &perm, granted).map_err(ioe)?;
                 self.sync_running_perms(&app_id);
+                self.apply_perm_side_effects(&app_id, &perm, granted);
                 Ok(json!({ "ok": true }))
             }
             "apps.revoke_all" => {
                 let app_id = str_arg(args, "app_id")?;
                 self.core.revoke_all(&app_id).map_err(ioe)?;
                 self.sync_running_perms(&app_id);
+                self.close_app_overlays(&app_id, "perm-revoked");
+                self.hotkeys.unregister_app(&app_id);
                 Ok(json!({ "ok": true }))
             }
             "apps.add_dir" => {
@@ -1528,12 +1763,20 @@ impl Shell {
 
     // -------------------- App 桥调用（§7.3 强制校验链） --------------------
 
-    fn on_app_ipc(&mut self, window_id: WindowId, url: &str, body: &str) {
+    fn on_app_ipc(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        url: &str,
+        body: &str,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+    ) {
         let Some(env) = bridge::parse_app(body) else {
             return;
         };
 
-        let result: Result<Value, CapError> = (|| {
+        // 返回 `None` 表示「异步回包」（目前只有 fs.dir.pick：等用户在系统目录框里选完）。
+        let outcome: Result<Option<Value>, CapError> = (|| {
             // 1. token 合法且未失效
             let sess = match self.sessions.get(&env.token) {
                 Some(s) => s,
@@ -1546,27 +1789,29 @@ impl Shell {
                     return Err(CapError::new("EAUTH", "会话无效或已过期"));
                 }
             };
-            // 3. 调用窗口 == token 绑定的窗口实例
-            if sess.window_id != window_id {
+            // 3. 调用窗口 == token 绑定的窗口实例（用 app_id + window_key 比对）
+            if sess.app_id != app_id || sess.window_key != window_key {
+                let owner = sess.app_id.clone();
                 self.core.audit.record(
                     "bridge.reject",
-                    Some(&sess.app_id),
+                    Some(&owner),
                     json!({ "cap": env.cap, "code": "EAUTH", "reason": "window" }),
                 );
                 return Err(CapError::new("EAUTH", "窗口实例不匹配"));
             }
+            let origin = sess.origin.clone();
             // 2. 调用来源 origin == 该 App 注册的 origin
             let from = util::origin_of(url);
-            if from.as_deref() != Some(sess.origin.as_str()) {
+            if from.as_deref() != Some(origin.as_str()) {
                 self.core.audit.record(
                     "bridge.reject",
-                    Some(&sess.app_id),
+                    Some(app_id),
                     json!({
                         "cap": env.cap,
                         "code": "EPERM",
                         "reason": "origin",
                         "from": from.clone(),
-                        "expected": &sess.origin,
+                        "expected": &origin,
                     }),
                 );
                 return Err(CapError::new(
@@ -1574,56 +1819,833 @@ impl Shell {
                     format!("来源 origin 不匹配：{}", from.unwrap_or_else(|| "?".into())),
                 ));
             }
-            let app_id = sess.app_id.clone();
-            let origin = sess.origin.clone();
-            // 4/5 在校心中完成
-            self.core.app_call(&app_id, &origin, &env.cap, &env.args)
+            // 4/5：需要壳运行态的能力在这里处理，其余走 core（含权限与路径门禁）。
+            if is_shell_cap(&env.cap) {
+                self.app_ext_call(
+                    app_id, &origin, window_key, &env.cap, &env.args, &env.id, elwt,
+                )
+            } else {
+                self.core
+                    .app_call(app_id, &origin, &env.cap, &env.args)
+                    .map(Some)
+            }
         })();
 
-        // 回传结果至该 App 的窗口
-        let app_id = self
-            .sessions
-            .get(&env.token)
-            .map(|s| s.app_id.clone())
-            .or_else(|| {
-                self.apps
-                    .iter()
-                    .find(|(_, w)| w.window.id() == window_id)
-                    .map(|(id, _)| id.clone())
-            });
-        if let Some(id) = app_id {
-            if let Some(a) = self.apps.get(&id) {
-                let _ = a
-                    .webview
-                    .evaluate_script(&bridge::app_result_js(&env.id, &result));
+        match outcome {
+            Ok(Some(v)) => self.resolve_window(app_id, window_key, &env.id, &Ok(v)),
+            // 异步：稍后由 DirPicked 用同一个 call_id 回包。
+            Ok(None) => {}
+            Err(e) => self.resolve_window(app_id, window_key, &env.id, &Err(e)),
+        }
+    }
+
+    /// 把一个桥调用的结果回传给指定窗口（主窗口或浮层）。
+    fn resolve_window(
+        &self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        result: &Result<Value, CapError>,
+    ) {
+        let js = bridge::app_result_js(call_id, result);
+        if let Some(wv) = self.window_webview(app_id, window_key) {
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    fn window_webview(&self, app_id: &str, window_key: &str) -> Option<&WebView> {
+        if window_key == "main" {
+            return self.apps.get(app_id).map(|a| &a.webview);
+        }
+        let name = window_key.strip_prefix("overlay:")?;
+        self.overlays
+            .values()
+            .find(|o| o.app_id == app_id && o.name == name)
+            .map(|o| &o.webview)
+    }
+
+    // -------------------- 需要壳运行态的能力（R1/R3/R4/R5/R10） --------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn app_ext_call(
+        &mut self,
+        app_id: &str,
+        origin: &str,
+        window_key: &str,
+        cap: &str,
+        args: &Value,
+        call_id: &str,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+    ) -> Result<Option<Value>, CapError> {
+        // §7.3-4：权限门禁（每次现查）。与 core 的能力共用同一条。
+        self.core.check_perm(app_id, cap)?;
+
+        let result: Result<Option<Value>, CapError> = match cap {
+            "fs.dir.pick" => self.dir_pick(app_id, window_key, args, call_id),
+            "media.open" => {
+                let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+                let grants = self.core.db.list_dir_grants(app_id).map_err(eio)?;
+                media::open(
+                    &self.core.db,
+                    &self.core.data_root.root,
+                    app_id,
+                    origin,
+                    &grants,
+                    args,
+                )
+                .map(Some)
             }
+            "media.close" => media::close(&self.core.db, app_id, args).map(Some),
+            "ev.publish" => self.ev_publish(app_id, window_key, args).map(Some),
+            "win.create" => self.win_create(app_id, window_key, args, elwt).map(Some),
+            "win.set" => self.win_set(app_id, args).map(Some),
+            "win.close" => self.win_close(app_id, args).map(Some),
+            "win.list" => Ok(Some(self.win_list(app_id))),
+            "hotkey.bind" => self.hotkey_bind(app_id, args).map(Some),
+            "hotkey.list" => self.hotkey_list(app_id).map(Some),
+            "hotkey.unbind" => self.hotkey_unbind(app_id, args).map(Some),
+            other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
+        };
+
+        match &result {
+            Ok(Some(v)) => self.core.audit_bridge(app_id, cap, args, &Ok(v.clone())),
+            Ok(None) => {
+                let mut detail = json!({ "cap": cap, "ok": true, "pending": true });
+                for key in ["dir", "rel", "slug", "mode"] {
+                    if let Some(val) = args.get(key) {
+                        detail[key] = val.clone();
+                    }
+                }
+                self.core.audit.record("bridge.call", Some(app_id), detail);
+            }
+            Err(e) => self.core.audit_bridge(app_id, cap, args, &Err(e.clone())),
+        }
+        result
+    }
+
+    // ---------- R1：外部目录 ----------
+
+    fn dir_pick(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        if let Some(p) = &self.pending_pick {
+            if p.app_id == app_id {
+                return Err(CapError::new(
+                    "EBUSY",
+                    "已有进行中的目录选择，请先完成或取消",
+                ));
+            }
+        }
+        let mode = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("ro") {
+            "ro" => "ro",
+            "rw" => "rw",
+            other => {
+                return Err(CapError::new(
+                    "EINVAL",
+                    format!("mode 只能是 ro / rw: {other}"),
+                ));
+            }
+        };
+        let label = args
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("外部目录")
+            .to_string();
+        let th_app = app_id.to_string();
+        let th_call = call_id.to_string();
+        let proxy = self.proxy.clone();
+        // rfd 的同步 API 会阻塞调用线程：绝不能在事件循环线程上弹（会假死整个壳）。
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("选择要授权给应用的文件夹")
+                .pick_folder()
+                .map(|p| p.to_string_lossy().to_string());
+            let _ = proxy.send_event(UserEvent::DirPicked {
+                app_id: th_app,
+                call_id: th_call,
+                path: picked,
+            });
+        });
+        self.pending_pick = Some(PendingPick {
+            app_id: app_id.to_string(),
+            window_key: window_key.to_string(),
+            call_id: call_id.to_string(),
+            mode: mode.to_string(),
+            label,
+        });
+        Ok(None)
+    }
+
+    fn on_dir_picked(&mut self, app_id: &str, call_id: &str, path: Option<String>) {
+        let Some(p) = self.pending_pick.take() else {
+            return;
+        };
+        if p.app_id != app_id || p.call_id != call_id {
+            self.pending_pick = Some(p);
+            return;
+        }
+        // 用户可能在目录框开着的时候关掉了窗口 / 撤销了权限：都不能再建 grant。
+        let alive = self
+            .sessions
+            .values()
+            .any(|s| s.app_id == app_id && s.window_key == p.window_key);
+        let result: Result<Value, CapError> = match path {
+            None => {
+                self.core.audit.record(
+                    "dir.pick.cancel",
+                    Some(app_id),
+                    json!({ "reason": "user-cancel" }),
+                );
+                Ok(json!({ "cancelled": true }))
+            }
+            Some(_) if !alive => {
+                self.core.audit.record(
+                    "dir.pick.cancel",
+                    Some(app_id),
+                    json!({ "reason": "session-gone" }),
+                );
+                Err(CapError::new("EAUTH", "窗口已关闭，目录授权未生效"))
+            }
+            Some(path) => match self.core.add_external_grant(app_id, &path, &p.mode) {
+                Ok(g) => {
+                    let display = g.host_root.clone().unwrap_or_default();
+                    self.sync_running_perms(app_id);
+                    Ok(json!({
+                        "cancelled": false,
+                        "grant_id": g.grant_id,
+                        "label": if p.label.is_empty() { g.label.clone() } else { p.label.clone() },
+                        "mode": g.mode,
+                        "root_kind": "external",
+                        "display_path": display,
+                    }))
+                }
+                Err(e) => Err(e),
+            },
+        };
+        self.resolve_window(app_id, &p.window_key, call_id, &result);
+        self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
+    }
+
+    // ---------- R5：事件通道 ----------
+
+    fn ev_publish(
+        &mut self,
+        app_id: &str,
+        from_key: &str,
+        args: &Value,
+    ) -> Result<Value, CapError> {
+        let topic = args
+            .get("topic")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 topic"))?;
+        if topic.is_empty() || topic.len() > 64 {
+            return Err(CapError::new("EINVAL", "topic 长度须在 1-64 之间"));
+        }
+        if !topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(CapError::new("EINVAL", "topic 仅允许字母、数字、. _ -"));
+        }
+        let data = args.get("data").cloned().unwrap_or(Value::Null);
+        let payload = serde_json::to_string(&data)
+            .map_err(|e| CapError::new("EIO", format!("序列化失败: {e}")))?;
+        if payload.len() > MAX_EVENT_BYTES {
+            return Err(CapError::new("ETOOLARGE", "事件 payload 超过 64KB"));
+        }
+        // 节流：同 app + topic 在窗口内合并为最后一次（超出不报错）。
+        let key = format!("{app_id}|{topic}");
+        let now = Instant::now();
+        if let Some(last) = self.event_seen.get(&key) {
+            if now.duration_since(*last) < Duration::from_millis(EVENT_THROTTLE_MS as u64) {
+                return Ok(json!({ "delivered": 0, "coalesced": true }));
+            }
+        }
+        self.event_seen.insert(key, now);
+
+        let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("all");
+        let meta = json!({ "from": from_key, "ts": util::now_ms() });
+        let js = bridge::event_js(topic, &data, &meta);
+
+        let mut delivered = 0;
+        if let Some(a) = self.apps.get(app_id) {
+            let want = match target {
+                "main" => true,
+                "others" => from_key != "main",
+                _ => true,
+            };
+            if want {
+                let _ = a.webview.evaluate_script(&js);
+                delivered += 1;
+            }
+        }
+        if target != "main" {
+            for o in self.overlays.values().filter(|o| o.app_id == app_id) {
+                let key = format!("overlay:{}", o.name);
+                if target == "others" && key == from_key {
+                    continue;
+                }
+                let _ = o.webview.evaluate_script(&js);
+                delivered += 1;
+            }
+        }
+        Ok(json!({ "delivered": delivered }))
+    }
+
+    // ---------- R4：浮层窗口 ----------
+
+    fn win_create(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+    ) -> Result<Value, CapError> {
+        // 浮层不能创建浮层（防递归）。
+        if window_key != "main" {
+            return Err(CapError::new("EPERM", "只有主窗口可以创建浮层"));
+        }
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 name"))?;
+        overlay::validate_name(name).map_err(|m| CapError::new("EINVAL", m))?;
+        let path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 path"))?;
+        let count = self
+            .overlays
+            .values()
+            .filter(|o| o.app_id == app_id)
+            .count();
+        if count >= MAX_OVERLAYS_PER_APP {
+            return Err(CapError::new(
+                "EPERM",
+                format!("浮层窗口最多 {MAX_OVERLAYS_PER_APP} 个"),
+            ));
+        }
+        if self
+            .overlays
+            .values()
+            .any(|o| o.app_id == app_id && o.name == name)
+        {
+            return Err(CapError::new("EINVAL", format!("浮层已存在: {name}")));
+        }
+        let rec = self
+            .core
+            .db
+            .get_app(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+            .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
+        let url =
+            overlay::overlay_url(&rec.start_url, path).map_err(|m| CapError::new("EINVAL", m))?;
+
+        let mut opts = match self
+            .core
+            .db
+            .get_overlay_pref(app_id, name)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+        {
+            Some(p) => overlay::OverlayOpts::from_pref(&p),
+            None => overlay::OverlayOpts::default(),
+        };
+        if let Some(o) = args.get("opts") {
+            apply_overlay_opts(&mut opts, o);
+        }
+
+        let token = util::new_token();
+        let bootstrap = bridge::app_bootstrap_js(&token);
+        let window_key = format!("overlay:{name}");
+        let ipc_proxy = self.proxy.clone();
+        let ipc_app = app_id.to_string();
+        let ipc_key = window_key.clone();
+        let nav_proxy = self.proxy.clone();
+        let nav_app = app_id.to_string();
+        let nav_origin = rec.origin.clone();
+
+        let Some(a) = self.apps.get_mut(app_id) else {
+            return Err(CapError::new("ENOENT", "主窗口未打开"));
+        };
+        let AppWindow { ctx, webview, .. } = a;
+        let (window, webview2) = overlay::build(
+            elwt,
+            ctx,
+            Some(webview),
+            &url,
+            &bootstrap,
+            &opts,
+            move |body, url| {
+                let _ = ipc_proxy.send_event(UserEvent::AppIpc {
+                    app_id: ipc_app.clone(),
+                    window_key: ipc_key.clone(),
+                    url,
+                    body,
+                });
+            },
+            move |u| {
+                if is_navigation_allowed(&u, &nav_origin) {
+                    true
+                } else {
+                    let _ = nav_proxy.send_event(UserEvent::NavBlocked {
+                        app_id: nav_app.clone(),
+                        url: u,
+                    });
+                    false
+                }
+            },
+        )
+        .map_err(|e| CapError::new("EIO", e))?;
+        let wid = window.id();
+        let prefs = OverlayPref {
+            app_id: app_id.to_string(),
+            name: name.to_string(),
+            x: opts.x,
+            y: opts.y,
+            width: opts.width,
+            height: opts.height,
+            topmost: opts.topmost,
+            click_through: opts.click_through,
+            visible: true,
+        };
+        let _ = self.core.db.save_overlay_pref(&prefs);
+        self.sessions.insert(
+            token.clone(),
+            Session {
+                app_id: app_id.to_string(),
+                origin: rec.origin.clone(),
+                window_id: wid,
+                window_key: window_key.clone(),
+            },
+        );
+        self.overlays.insert(
+            wid,
+            OverlayWindow {
+                app_id: app_id.to_string(),
+                name: name.to_string(),
+                webview: webview2,
+                window,
+                token,
+                click_through: opts.click_through,
+                topmost: opts.topmost,
+                visible: true,
+            },
+        );
+        self.core.audit.record(
+            "win.create",
+            Some(app_id),
+            json!({ "name": name, "url": url, "click_through": opts.click_through }),
+        );
+        Ok(json!({ "window_id": window_key, "name": name, "visible": true }))
+    }
+
+    fn find_overlay(&self, app_id: &str, name: &str) -> Option<&OverlayWindow> {
+        self.overlays
+            .values()
+            .find(|o| o.app_id == app_id && o.name == name)
+    }
+
+    fn win_set(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let window_id = args
+            .get("window_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 window_id"))?;
+        let name = window_id
+            .strip_prefix("overlay:")
+            .ok_or_else(|| CapError::new("EINVAL", "window_id 不是浮层"))?;
+        let opts = args
+            .get("opts")
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 opts"))?;
+        let target_wid = {
+            let o = self
+                .find_overlay(app_id, name)
+                .ok_or_else(|| CapError::new("ENOENT", "浮层不存在"))?;
+            o.window.id()
+        };
+        let mut pref = self
+            .core
+            .db
+            .get_overlay_pref(app_id, name)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+            .unwrap_or_else(|| OverlayPref::new(app_id, name));
+
+        let mut changed = false;
+        if let Some(o) = self.overlays.get_mut(&target_wid) {
+            if let Some(v) = opts.get("click_through").and_then(|v| v.as_bool()) {
+                overlay::set_click_through(&o.window, v).map_err(|m| CapError::new("EIO", m))?;
+                o.click_through = v;
+                pref.click_through = v;
+                changed = true;
+            }
+            if let Some(v) = opts.get("topmost").and_then(|v| v.as_bool()) {
+                overlay::set_topmost(&o.window, v);
+                o.topmost = v;
+                pref.topmost = v;
+                changed = true;
+            }
+            if let Some(v) = opts.get("visible").and_then(|v| v.as_bool()) {
+                o.window.set_visible(v);
+                o.visible = v;
+                pref.visible = v;
+                changed = true;
+            }
+            if let Some(v) = opts.get("focusable").and_then(|v| v.as_bool()) {
+                o.window.set_focusable(v);
+            }
+            if let Some(x) = opts.get("x").and_then(|v| v.as_i64()) {
+                if let Some(y) = opts.get("y").and_then(|v| v.as_i64()) {
+                    o.window
+                        .set_outer_position(PhysicalPosition::new(x as i32, y as i32));
+                    pref.x = Some(x as i32);
+                    pref.y = Some(y as i32);
+                    changed = true;
+                }
+            }
+        }
+        let _ = self.core.db.save_overlay_pref(&pref);
+        if changed {
+            self.core.audit.record(
+                "win.set",
+                Some(app_id),
+                json!({ "name": name, "opts": opts }),
+            );
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn win_close(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let window_id = args
+            .get("window_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 window_id"))?;
+        let name = window_id
+            .strip_prefix("overlay:")
+            .ok_or_else(|| CapError::new("EINVAL", "只能关闭浮层窗口"))?;
+        let wid = self
+            .find_overlay(app_id, name)
+            .ok_or_else(|| CapError::new("ENOENT", "浮层不存在"))?
+            .window
+            .id();
+        self.close_overlay(wid, "app-close");
+        Ok(json!({ "ok": true }))
+    }
+
+    fn win_list(&self, app_id: &str) -> Value {
+        let mut out = Vec::new();
+        if let Some(a) = self.apps.get(app_id) {
+            out.push(json!({
+                "window_id": "main",
+                "name": "main",
+                "visible": a.window.is_visible(),
+                "click_through": false,
+                "topmost": false,
+            }));
+        }
+        for o in self.overlays.values().filter(|o| o.app_id == app_id) {
+            out.push(json!({
+                "window_id": format!("overlay:{}", o.name),
+                "name": o.name,
+                "visible": o.visible,
+                "click_through": o.click_through,
+                "topmost": o.topmost,
+            }));
+        }
+        Value::Array(out)
+    }
+
+    // ---------- R10：全局快捷键 ----------
+
+    fn hotkey_bind(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let accelerator = args
+            .get("accelerator")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 accelerator"))?;
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 action"))?;
+        if action.is_empty() || action.len() > 32 {
+            return Err(CapError::new("EINVAL", "action 长度须在 1-32 之间"));
+        }
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        // 先解析：非法/保留组合直接 EINVAL，不写库。
+        let acc = crate::hotkey::parse_accelerator(accelerator).map_err(map_hotkey_err)?;
+        let canonical = acc.canonical();
+
+        // 幂等：同 accelerator + 同 action → 返回既有绑定。
+        let bindings = self
+            .core
+            .db
+            .list_hotkeys(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        if let Some(existing) = bindings.into_iter().find(|b| b.accelerator == canonical) {
+            if existing.action == action {
+                return Ok(json!({
+                    "binding_id": existing.binding_id,
+                    "accelerator": existing.accelerator,
+                    "registered": self.hotkeys.is_registered(&existing.binding_id),
+                }));
+            }
+            return Err(CapError::new(
+                "ECONFLICT",
+                format!("{canonical} 已绑定到动作 {}", existing.action),
+            ));
+        }
+        if canonical == crate::hotkey::SHELL_SAFETY_ACCELERATOR {
+            return Err(CapError::new(
+                "EINVAL",
+                "Ctrl+Alt+L 是壳保留的穿透逃生快捷键",
+            ));
+        }
+        let count = self
+            .core
+            .db
+            .count_hotkeys(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        if count >= MAX_HOTKEYS_PER_APP {
+            return Err(CapError::new(
+                "ETOOLARGE",
+                format!("每个应用最多 {MAX_HOTKEYS_PER_APP} 个全局快捷键"),
+            ));
+        }
+
+        // 跨应用冲突：别的 App 已占同一组合 → 直接 ECONFLICT（比让 RegisterHotKey 失败更可读）。
+        if let Some(other) = self
+            .core
+            .db
+            .list_all_hotkeys()
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+            .into_iter()
+            .find(|b| b.accelerator == canonical && b.app_id != app_id)
+        {
+            let name = self
+                .core
+                .db
+                .get_app(&other.app_id)
+                .ok()
+                .flatten()
+                .map(|a| a.name)
+                .unwrap_or_else(|| other.app_id.clone());
+            return Err(CapError::new(
+                "ECONFLICT",
+                format!("{canonical} 已被应用「{name}」占用"),
+            ));
+        }
+        if self
+            .hotkeys
+            .duplicate_accelerator(app_id, &canonical, None)
+            .is_some()
+        {
+            return Err(CapError::new(
+                "ECONFLICT",
+                format!("{canonical} 已在运行中的本应用里注册"),
+            ));
+        }
+
+        let binding = HotkeyBinding::new(app_id, &canonical, action, title);
+        // 有窗口才立即注册；没窗口（理论上不会）先落库，开窗时补注册。
+        let registered = if self.apps.contains_key(app_id) {
+            match self.hotkeys.register(&binding) {
+                Ok(()) => true,
+                Err(e) => return Err(map_hotkey_err(e)),
+            }
+        } else {
+            false
+        };
+        self.core
+            .db
+            .insert_hotkey(&binding)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        self.core.audit.record(
+            "hotkey.bind",
+            Some(app_id),
+            json!({ "accelerator": canonical, "action": action }),
+        );
+        Ok(json!({
+            "binding_id": binding.binding_id,
+            "accelerator": binding.accelerator,
+            "registered": registered,
+        }))
+    }
+
+    fn hotkey_list(&self, app_id: &str) -> Result<Value, CapError> {
+        let bindings = self
+            .core
+            .db
+            .list_hotkeys(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        let list: Vec<Value> = bindings
+            .iter()
+            .map(|b| {
+                json!({
+                    "binding_id": b.binding_id,
+                    "accelerator": b.accelerator,
+                    "action": b.action,
+                    "title": b.title,
+                    "enabled": b.enabled,
+                    "registered": self.hotkeys.is_registered(&b.binding_id),
+                })
+            })
+            .collect();
+        Ok(json!({ "bindings": list }))
+    }
+
+    fn hotkey_unbind(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let binding_id = args
+            .get("binding_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 binding_id"))?;
+        let owner = self
+            .core
+            .db
+            .get_hotkey(binding_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        match owner {
+            Some(b) if b.app_id == app_id => {
+                self.hotkeys.unregister_binding(binding_id);
+                self.core
+                    .db
+                    .delete_hotkey(binding_id)
+                    .map_err(|e| CapError::new("EIO", e.to_string()))?;
+                self.core.audit.record(
+                    "hotkey.unbind",
+                    Some(app_id),
+                    json!({ "binding_id": binding_id }),
+                );
+                Ok(json!({ "ok": true }))
+            }
+            Some(_) => Err(CapError::new("EPERM", "绑定不属于该应用")),
+            None => Err(CapError::new("ENOENT", "绑定不存在")),
+        }
+    }
+
+    /// App 打开时按库里的绑定（重新）注册；失败只记审计，不阻断开窗。
+    fn register_app_hotkeys(&mut self, app_id: &str) {
+        let bindings = match self.core.db.list_hotkeys(app_id) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        for b in bindings.into_iter().filter(|b| b.enabled) {
+            if let Err(e) = self.hotkeys.register(&b) {
+                self.core.audit.record(
+                    "hotkey.deny",
+                    Some(app_id),
+                    json!({
+                        "binding_id": b.binding_id,
+                        "accelerator": b.accelerator,
+                        "reason": if e.conflict { "conflict" } else { "invalid" },
+                        "msg": e.msg,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        // 壳自留：切换所有浮层的点击穿透（逃生舱）。
+        if id == crate::hotkey::SHELL_SAFETY_ID {
+            for o in self.overlays.values_mut() {
+                let next = !o.click_through;
+                if overlay::set_click_through(&o.window, next).is_ok() {
+                    o.click_through = next;
+                }
+            }
+            self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
+            return;
+        }
+        let Some(active) = self.hotkeys.fire(id) else {
+            return;
+        };
+        let meta = json!({ "from": "shell", "ts": util::now_ms() });
+        let data = json!({
+            "action": active.action,
+            "accelerator": active.accelerator,
+        });
+        let js = bridge::event_js("hotkey", &data, &meta);
+        if let Some(a) = self.apps.get(&active.app_id) {
+            let _ = a.webview.evaluate_script(&js);
+        }
+        for o in self.overlays.values().filter(|o| o.app_id == active.app_id) {
+            let _ = o.webview.evaluate_script(&js);
+        }
+        self.core.audit.record(
+            "hotkey.fire",
+            Some(&active.app_id),
+            json!({ "accelerator": active.accelerator, "action": active.action }),
+        );
+    }
+
+    // ---------- 浮层生命周期 ----------
+
+    fn close_overlay(&mut self, window_id: WindowId, reason: &str) {
+        let Some(o) = self.overlays.remove(&window_id) else {
+            return;
+        };
+        let (x, y, w, h) = overlay::bounds(&o.window);
+        if let Ok(Some(mut p)) = self.core.db.get_overlay_pref(&o.app_id, &o.name) {
+            p.x = x;
+            p.y = y;
+            p.width = w;
+            p.height = h;
+            p.click_through = o.click_through;
+            p.topmost = o.topmost;
+            let _ = self.core.db.save_overlay_pref(&p);
+        }
+        self.sessions.remove(&o.token);
+        self.core.audit.record(
+            "win.close",
+            Some(&o.app_id),
+            json!({ "name": o.name, "reason": reason }),
+        );
+        drop(o);
+        self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
+    }
+
+    fn close_app_overlays(&mut self, app_id: &str, reason: &str) {
+        let ids: Vec<WindowId> = self
+            .overlays
+            .iter()
+            .filter(|(_, o)| o.app_id == app_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.close_overlay(id, reason);
+        }
+    }
+
+    fn persist_overlay(&mut self, window_id: WindowId) {
+        let Some(o) = self.overlays.get(&window_id) else {
+            return;
+        };
+        let (x, y, w, h) = overlay::bounds(&o.window);
+        if let Ok(Some(mut p)) = self.core.db.get_overlay_pref(&o.app_id, &o.name) {
+            p.x = x;
+            p.y = y;
+            p.width = w;
+            p.height = h;
+            let _ = self.core.db.save_overlay_pref(&p);
         }
     }
 
     // -------------------- 导航劫持守卫（§8.3） --------------------
 
-    fn on_nav_blocked(&mut self, window_id: WindowId, url: &str) {
-        let Some(app_id) = self
-            .apps
-            .iter()
-            .find(|(_, w)| w.window.id() == window_id)
-            .map(|(id, _)| id.clone())
-        else {
-            return;
-        };
+    fn on_nav_blocked(&mut self, app_id: &str, url: &str) {
         self.core
             .audit
-            .record("nav.blocked", Some(&app_id), json!({ "url": url }));
+            .record("nav.blocked", Some(app_id), json!({ "url": url }));
         // 只提示一次，避免页面反复跳转造成刷屏 / 焦点抢占。
-        let already = self
-            .apps
-            .get(&app_id)
-            .map(|w| w.nav_alerted)
-            .unwrap_or(true);
+        let already = self.apps.get(app_id).map(|w| w.nav_alerted).unwrap_or(true);
         if already {
             return;
         }
-        if let Some(w) = self.apps.get_mut(&app_id) {
+        if let Some(w) = self.apps.get_mut(app_id) {
             w.nav_alerted = true;
         }
         self.push_alert(&format!(
@@ -1632,6 +2654,37 @@ impl Shell {
     }
 
     // -------------------- 窗口生命周期 --------------------
+
+    fn hotkeys_view(&self, app_id: &str) -> Value {
+        let bindings = self.core.db.list_hotkeys(app_id).unwrap_or_default();
+        Value::Array(
+            bindings
+                .iter()
+                .map(|b| {
+                    json!({
+                        "binding_id": b.binding_id,
+                        "accelerator": b.accelerator,
+                        "action": b.action,
+                        "title": b.title,
+                        "enabled": b.enabled,
+                        "registered": self.hotkeys.is_registered(&b.binding_id),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// 撤销某个权限后的连带处理（关浮层 / 注销热键）。
+    fn apply_perm_side_effects(&mut self, app_id: &str, perm: &str, granted: bool) {
+        if granted {
+            return;
+        }
+        match perm {
+            "win.overlay" => self.close_app_overlays(app_id, "perm-revoked"),
+            "hotkey.global" => self.hotkeys.unregister_app(app_id),
+            _ => {}
+        }
+    }
 
     fn running_set(&self) -> HashSet<String> {
         self.apps.keys().cloned().collect()
@@ -1702,19 +2755,41 @@ impl Shell {
         // 导航守卫：只允许停留在注册 origin 内（§8.3 / §11）。
         let nav_origin = rec.origin.clone();
         let nav_proxy = self.proxy.clone();
-        let nav_window = window_id;
+        let nav_app = app_id.to_string();
 
         let ipc_proxy = self.proxy.clone();
+        let ipc_app = app_id.to_string();
+        // R3：媒体协议只挂在 App 窗口上（面板不需要，少一个攻击面）。
+        // handler 在 webview 线程，读盘必须投到工作线程。
+        let media_ctx = MediaCtx {
+            app_id: app_id.to_string(),
+            origin: rec.origin.clone(),
+            db_path: self.core.data_root.db_path(),
+            data_root: self.core.data_root.root.clone(),
+        };
         let webview = WebViewBuilder::new_with_web_context(&mut ctx)
             .with_url(&rec.start_url)
             .with_initialization_script(bootstrap)
             .with_clipboard(true)
+            // R3：媒体 URL 是 https://music.localhost/...（默认改写是 http，会被混合内容拦）。
+            .with_https_scheme(true)
+            .with_asynchronous_custom_protocol(
+                media::PROTOCOL.to_string(),
+                move |_id, req, responder| {
+                    let ctx = media_ctx.clone();
+                    let root = ctx.data_root.clone();
+                    std::thread::spawn(move || {
+                        let response = media::serve(&ctx, &req, &root);
+                        responder.respond(response);
+                    });
+                },
+            )
             .with_navigation_handler(move |url| {
                 if is_navigation_allowed(&url, &nav_origin) {
                     true
                 } else {
                     let _ = nav_proxy.send_event(UserEvent::NavBlocked {
-                        window_id: nav_window,
+                        app_id: nav_app.clone(),
                         url,
                     });
                     false
@@ -1723,7 +2798,8 @@ impl Shell {
             .with_permission_handler(move |kind| permission_decision(kind, &perms_for_handler))
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::AppIpc {
-                    window_id,
+                    app_id: ipc_app.clone(),
+                    window_key: "main".into(),
                     url: req.uri().to_string(),
                     body: req.body().clone(),
                 });
@@ -1741,6 +2817,7 @@ impl Shell {
                 app_id: app_id.to_string(),
                 origin: rec.origin.clone(),
                 window_id,
+                window_key: "main".into(),
             },
         );
         self.apps.insert(
@@ -1759,6 +2836,8 @@ impl Shell {
         self.core
             .audit
             .record("app.open", Some(app_id), json!({ "origin": rec.origin }));
+        // R10：App 有窗口时才注册全局快捷键（关窗即注销，不占用户按键）。
+        self.register_app_hotkeys(app_id);
         self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
         Ok(())
     }
@@ -1766,6 +2845,10 @@ impl Shell {
     /// 关闭 App 窗口：吊销会话 + 保存窗口偏好。窗口与 WebView 随之析构。
     fn close_app(&mut self, app_id: &str) {
         if let Some(a) = self.apps.remove(app_id) {
+            // R4/R10/R3：主窗口关闭 = 该 App 的浮层、热键、媒体句柄一起收掉。
+            self.close_app_overlays(app_id, "main-closed");
+            self.hotkeys.unregister_app(app_id);
+            let _ = self.core.db.delete_media_for_app(app_id);
             let mut pref = self
                 .core
                 .get_pref(app_id)
@@ -1807,6 +2890,68 @@ impl Shell {
 }
 
 // -------------------- 辅助函数 --------------------
+
+/// 需要壳运行态（窗口 / 媒体句柄 / 热键）的能力；其余一律走 `core::app_call`。
+fn is_shell_cap(cap: &str) -> bool {
+    matches!(
+        cap,
+        "fs.dir.pick"
+            | "media.open"
+            | "media.close"
+            | "win.create"
+            | "win.set"
+            | "win.close"
+            | "win.list"
+            | "ev.publish"
+            | "hotkey.bind"
+            | "hotkey.list"
+            | "hotkey.unbind"
+    )
+}
+
+fn map_hotkey_err(e: hotkey::HotkeyError) -> CapError {
+    CapError::new(if e.conflict { "ECONFLICT" } else { "EINVAL" }, e.msg)
+}
+
+/// 把 `win.create` 的 `opts` 覆盖到默认值上（只认契约列出的字段，未知字段忽略）。
+fn apply_overlay_opts(opts: &mut overlay::OverlayOpts, v: &Value) {
+    let u32_of = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|n| n as u32);
+    let i32_of = |k: &str| v.get(k).and_then(|x| x.as_i64()).map(|n| n as i32);
+    let bool_of = |k: &str| v.get(k).and_then(|x| x.as_bool());
+    if let Some(n) = u32_of("width") {
+        opts.width = n.clamp(80, 4000);
+    }
+    if let Some(n) = u32_of("height") {
+        opts.height = n.clamp(40, 4000);
+    }
+    if let Some(n) = i32_of("x") {
+        opts.x = Some(n);
+    }
+    if let Some(n) = i32_of("y") {
+        opts.y = Some(n);
+    }
+    if let Some(b) = bool_of("transparent") {
+        opts.transparent = b;
+    }
+    if let Some(b) = bool_of("topmost") {
+        opts.topmost = b;
+    }
+    if let Some(b) = bool_of("frameless") {
+        opts.frameless = b;
+    }
+    if let Some(b) = bool_of("skip_taskbar") {
+        opts.skip_taskbar = b;
+    }
+    if let Some(b) = bool_of("click_through") {
+        opts.click_through = b;
+    }
+    if let Some(b) = bool_of("focusable") {
+        opts.focusable = b;
+    }
+    if let Some(b) = bool_of("resizable") {
+        opts.resizable = b;
+    }
+}
 
 /// 导航白名单：仅允许注册 origin 与 `about:blank`（初始空白页）。
 fn is_navigation_allowed(url: &str, registered_origin: &str) -> bool {

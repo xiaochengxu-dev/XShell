@@ -1,4 +1,7 @@
 //! 壳内核的数据模型（对应设计文档 §4 应用模型 / §5 目录数据模型 / §6 权限模型）。
+//!
+//! v0.2 增补（见 `docs/xshell-v0.2-能力契约.md`）：`BRIDGE_VERSION`、`CAPS` 能力注册表、
+//! 外部目录 grant、媒体句柄、浮层窗口偏好、全局快捷键绑定。
 
 use serde::{Deserialize, Serialize};
 
@@ -12,14 +15,31 @@ pub const APP_NAME: &str = "XShell";
 /// 所以应用里写 `"0.1"` 仍能被 `0.1.0` 满足）。
 pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 桥协议版本（与发布版本**解耦**，见 `docs/xshell-v0.2-实施规划.md` ADR-2）。
+///
+/// 能力探测只看 `sys.info.caps`；`caps[].since` 用这里的语义。
+pub const BRIDGE_VERSION: &str = "0.2";
+
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
 
-/// 期望权限清单（§6.2）：需声明 + 审批。
+/// 期望权限清单（§6.2 + v0.2 R1/R4/R10）：需声明 + 审批。
 pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     (
         "fs.dir.request",
         "申请创建并访问独立数据目录 shared/<slug>/",
+    ),
+    (
+        "fs.dir.external",
+        "访问你在壳里亲自选择的音乐/媒体文件夹（外部目录，不复制文件）",
+    ),
+    (
+        "win.overlay",
+        "创建一个始终置顶、可点击穿透的悬浮窗（用于桌面歌词）",
+    ),
+    (
+        "hotkey.global",
+        "注册系统级快捷键（仅在你打开应用时生效，可随时在壳里改键）",
     ),
     ("notify", "发送系统通知"),
     ("clipboard", "读写剪贴板"),
@@ -27,6 +47,137 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     ("window.topmost", "窗口置顶"),
     ("net.proxy", "经壳代理发起网络请求（v0 占位）"),
 ];
+
+/// 一个能力描述：名称、引入的桥版本、所需权限（`None` 表示会话内即可用）。
+#[derive(Debug, Clone, Copy)]
+pub struct CapDescriptor {
+    pub name: &'static str,
+    pub since: &'static str,
+    pub perm: Option<&'static str>,
+}
+
+/// 能力注册表：`sys.info.caps`、`perm_for_cap`、面板能力区**都从这里派生**（单一真源）。
+///
+/// 顺序只影响面板展示，不影响语义。新增能力必须同时改这里与契约文档。
+pub const CAPS: &[CapDescriptor] = &[
+    // ---- bridge 0.1 ----
+    CapDescriptor {
+        name: "sys.info",
+        since: "0.1",
+        perm: None,
+    },
+    CapDescriptor {
+        name: "fs.dirs",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.list",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.read",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.write",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.mkdir",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.remove",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.stat",
+        since: "0.1",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "fs.dir.request",
+        since: "0.1",
+        perm: Some("fs.dir.request"),
+    },
+    // ---- bridge 0.2 ----
+    CapDescriptor {
+        name: "fs.dir.pick",
+        since: "0.2",
+        perm: Some("fs.dir.external"),
+    },
+    CapDescriptor {
+        name: "fs.readRange",
+        since: "0.2",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "media.open",
+        since: "0.2",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "media.close",
+        since: "0.2",
+        perm: Some("fs.own"),
+    },
+    CapDescriptor {
+        name: "win.create",
+        since: "0.2",
+        perm: Some("win.overlay"),
+    },
+    CapDescriptor {
+        name: "win.set",
+        since: "0.2",
+        perm: Some("win.overlay"),
+    },
+    CapDescriptor {
+        name: "win.close",
+        since: "0.2",
+        perm: Some("win.overlay"),
+    },
+    CapDescriptor {
+        name: "win.list",
+        since: "0.2",
+        perm: Some("win.overlay"),
+    },
+    CapDescriptor {
+        name: "ev.publish",
+        since: "0.2",
+        perm: None,
+    },
+    CapDescriptor {
+        name: "hotkey.bind",
+        since: "0.2",
+        perm: Some("hotkey.global"),
+    },
+    CapDescriptor {
+        name: "hotkey.list",
+        since: "0.2",
+        perm: Some("hotkey.global"),
+    },
+    CapDescriptor {
+        name: "hotkey.unbind",
+        since: "0.2",
+        perm: Some("hotkey.global"),
+    },
+];
+
+/// 能力 → 所需权限（None = 会话内即可）。
+pub fn perm_for_cap(cap: &str) -> Option<&'static str> {
+    CAPS.iter().find(|c| c.name == cap).and_then(|c| c.perm)
+}
+
+/// 能力是否被本版壳实现（`sys.info.caps` 的白名单来源）。
+pub fn cap_known(cap: &str) -> bool {
+    CAPS.iter().any(|c| c.name == cap)
+}
 
 /// App 注册表一行（§4.3）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,18 +198,73 @@ pub struct AppRecord {
 }
 
 /// 目录授权（§5.3）：统一原语 Directory Grant。
+///
+/// v0.2 起支持外部目录：`root_kind = "external"` 时以 `host_root` 为根，
+/// `rel_path` 固定为空串；`host_root` **绝不**经 App 桥回传（只有壳本地页可见）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirGrant {
     pub grant_id: String,
     pub app_id: String,
-    /// 人类可读标签（shared/<slug> 的 slug；自有目录为 app_id）。
+    /// 人类可读标签（shared/<slug> 的 slug；自有目录为 app_id；外部目录默认目录名）。
     pub label: String,
-    /// 相对 Data Root 的路径，例如 `apps/<app_id>/data` 或 `shared/<slug>`。
+    /// 相对 Data Root 的路径，如 `apps/<app_id>/data` / `shared/<slug>`；外部目录为空串。
     pub rel_path: String,
     /// "ro"（只读） | "rw"（读写）。
     pub mode: String,
-    /// "own"（安装时自动授予） | "request"（申请并审批）。
+    /// "own"（安装时自动） | "request"（申请并审批） | "external"（用户亲自选择）。
     pub source: String,
+    /// "data_root" | "external"。
+    pub root_kind: String,
+    /// 外部目录的绝对路径（仅壳内可见）。
+    pub host_root: Option<String>,
+}
+
+impl DirGrant {
+    /// 自有目录：`apps/<app_id>/data`（rw，安装时自动）。
+    pub fn own(app_id: &str) -> Self {
+        Self {
+            grant_id: crate::util::new_token(),
+            app_id: app_id.to_string(),
+            label: app_id.to_string(),
+            rel_path: format!("apps/{app_id}/data"),
+            mode: "rw".into(),
+            source: "own".into(),
+            root_kind: "data_root".into(),
+            host_root: None,
+        }
+    }
+
+    /// 申请型共享目录：`shared/<slug>`。
+    pub fn shared(app_id: &str, slug: &str, mode: &str) -> Self {
+        Self {
+            grant_id: crate::util::new_token(),
+            app_id: app_id.to_string(),
+            label: slug.to_string(),
+            rel_path: format!("shared/{slug}"),
+            mode: mode.to_string(),
+            source: "request".into(),
+            root_kind: "data_root".into(),
+            host_root: None,
+        }
+    }
+
+    /// 外部目录（用户在壳里用系统目录框亲自选择）。
+    pub fn external(app_id: &str, label: &str, host_root: &str, mode: &str) -> Self {
+        Self {
+            grant_id: crate::util::new_token(),
+            app_id: app_id.to_string(),
+            label: label.to_string(),
+            rel_path: String::new(),
+            mode: mode.to_string(),
+            source: "external".into(),
+            root_kind: "external".into(),
+            host_root: Some(host_root.to_string()),
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.root_kind == "external"
+    }
 }
 
 /// 窗口偏好（§9.5 / §5.4）。宽高可漫游，坐标本机绑定。
@@ -83,6 +289,75 @@ impl WindowPref {
             y: None,
             topmost: false,
             frameless: false,
+        }
+    }
+}
+
+/// 浮层窗口偏好（R4）：按 `(app_id, name)` 记忆位置与样式开关。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayPref {
+    pub app_id: String,
+    pub name: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: u32,
+    pub height: u32,
+    pub topmost: bool,
+    pub click_through: bool,
+    pub visible: bool,
+}
+
+impl OverlayPref {
+    pub fn new(app_id: &str, name: &str) -> Self {
+        Self {
+            app_id: app_id.to_string(),
+            name: name.to_string(),
+            x: None,
+            y: None,
+            width: 480,
+            height: 160,
+            topmost: false,
+            click_through: false,
+            visible: true,
+        }
+    }
+}
+
+/// 媒体句柄（R3）：`media.open` 换来的可播放 URL 的生命周期记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaHandle {
+    pub media_id: String,
+    pub app_id: String,
+    pub grant_id: String,
+    pub rel_path: String,
+    pub mime: String,
+    pub size: i64,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// 全局快捷键绑定（R10）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub binding_id: String,
+    pub app_id: String,
+    /// 归一化后的组合，如 `Ctrl+Alt+Space`。
+    pub accelerator: String,
+    /// 动作词（`play_pause` 等），壳不理解语义，只搬运。
+    pub action: String,
+    pub title: Option<String>,
+    pub enabled: bool,
+}
+
+impl HotkeyBinding {
+    pub fn new(app_id: &str, accelerator: &str, action: &str, title: Option<String>) -> Self {
+        Self {
+            binding_id: crate::util::new_token(),
+            app_id: app_id.to_string(),
+            accelerator: accelerator.to_string(),
+            action: action.to_string(),
+            title,
+            enabled: true,
         }
     }
 }
@@ -117,4 +392,44 @@ pub struct PermView {
     pub baseline: bool,
     pub declared: bool,
     pub granted: bool,
+}
+
+/// 面板里的目录授权视图（含绝对路径；**只在壳本地页出现**）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DirGrantView {
+    pub grant_id: String,
+    pub label: String,
+    pub mode: String,
+    pub source: String,
+    pub root_kind: String,
+    pub display_path: String,
+    pub stale: bool,
+}
+
+impl DirGrantView {
+    pub fn from_grant(g: &DirGrant, data_root: &std::path::Path) -> Self {
+        let (display_path, stale) = if g.is_external() {
+            match g.host_root.as_deref() {
+                Some(p) => {
+                    let stale = !std::path::Path::new(p).is_dir();
+                    (p.to_string(), stale)
+                }
+                None => (String::new(), true),
+            }
+        } else {
+            (
+                data_root.join(&g.rel_path).to_string_lossy().to_string(),
+                false,
+            )
+        };
+        Self {
+            grant_id: g.grant_id.clone(),
+            label: g.label.clone(),
+            mode: g.mode.clone(),
+            source: g.source.clone(),
+            root_kind: g.root_kind.clone(),
+            display_path,
+            stale,
+        }
+    }
 }

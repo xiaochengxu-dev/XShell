@@ -1,11 +1,21 @@
 //! 持久层：`shell.db`（SQLite）。承载注册表 / 权限表 / 目录授权 / 窗口配置（§10.1）。
+//!
+//! v0.2 起引入 `PRAGMA user_version` 迁移：
+//! - v0（历史库）：`dir_grants` 无 `root_kind` / `host_root`；
+//! - v1（本版）：`dir_grants` 加两列，新增 `media_handles` / `overlay_prefs` / `hotkey_bindings`。
+//!
+//! 迁移前会把库文件复制成 `shell.db.bak-v<old>`（beta 期保险），迁移在单个事务里完成；
+//! 失败回滚并保留原文件。
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::model::{AppRecord, DirGrant, WindowPref};
+use crate::model::{AppRecord, DirGrant, HotkeyBinding, MediaHandle, OverlayPref, WindowPref};
+
+/// 当前 schema 版本（写入 `PRAGMA user_version`）。
+pub const SCHEMA_VERSION: i64 = 1;
 
 pub struct Db {
     conn: Connection,
@@ -13,15 +23,54 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        // 迁移前先备份：只读探测旧版本号，避免为读版本而触发写入。
+        if path.exists() {
+            let old = probe_version(path);
+            if old < SCHEMA_VERSION {
+                backup(path, old);
+            }
+        }
         let conn = Connection::open(path)
             .with_context(|| format!("打开数据库失败: {}", path.display()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // 主连接写库时若与媒体线程的读连接冲突，最多等 2s 再报错。
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
         let db = Self { conn };
         db.migrate()?;
         Ok(db)
     }
 
+    pub fn version(&self) -> i64 {
+        self.conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(-1)
+    }
+
+    // ---------- 迁移 ----------
+
     fn migrate(&self) -> Result<()> {
+        let current = self.version();
+        if current >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let result = self.migrate_inner(current);
+        match result {
+            Ok(()) => {
+                self.conn
+                    .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e.context("迁移 shell.db 失败（已回滚）"))
+            }
+        }
+    }
+
+    fn migrate_inner(&self, from: i64) -> Result<()> {
+        // 基础表：v0 与 v1 的差别只在 dir_grants 的两列，这里统一按最新形状建。
         self.conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS apps (
@@ -50,6 +99,8 @@ impl Db {
                 rel_path  TEXT NOT NULL,
                 mode      TEXT NOT NULL,
                 source    TEXT NOT NULL,
+                root_kind TEXT NOT NULL DEFAULT 'data_root',
+                host_root TEXT,
                 FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
             );
 
@@ -67,8 +118,68 @@ impl Db {
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            -- v1 新增：媒体句柄（R3）
+            CREATE TABLE IF NOT EXISTS media_handles (
+                media_id   TEXT PRIMARY KEY,
+                app_id     TEXT NOT NULL,
+                grant_id   TEXT NOT NULL,
+                rel_path   TEXT NOT NULL,
+                mime       TEXT NOT NULL,
+                size       INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_app ON media_handles(app_id, created_at);
+
+            -- v1 新增：浮层窗口偏好（R4）
+            CREATE TABLE IF NOT EXISTS overlay_prefs (
+                app_id        TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                x             INTEGER,
+                y             INTEGER,
+                width         INTEGER NOT NULL DEFAULT 480,
+                height        INTEGER NOT NULL DEFAULT 160,
+                topmost       INTEGER NOT NULL DEFAULT 0,
+                click_through INTEGER NOT NULL DEFAULT 0,
+                visible       INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (app_id, name),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+
+            -- v1 新增：全局快捷键绑定（R10）
+            CREATE TABLE IF NOT EXISTS hotkey_bindings (
+                binding_id  TEXT PRIMARY KEY,
+                app_id      TEXT NOT NULL,
+                accelerator TEXT NOT NULL,
+                action      TEXT NOT NULL,
+                title       TEXT,
+                enabled     INTEGER NOT NULL DEFAULT 1,
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_hotkey_app_acc
+                ON hotkey_bindings(app_id, accelerator);
             "#,
         )?;
+
+        // v0 库：dir_grants 是旧形状，CREATE IF NOT EXISTS 不会补列，必须显式 ALTER。
+        if from < 1 {
+            for (col, ddl) in [
+                (
+                    "root_kind",
+                    "ALTER TABLE dir_grants ADD COLUMN root_kind TEXT NOT NULL DEFAULT 'data_root'",
+                ),
+                (
+                    "host_root",
+                    "ALTER TABLE dir_grants ADD COLUMN host_root TEXT",
+                ),
+            ] {
+                if !has_column(&self.conn, "dir_grants", col)? {
+                    self.conn.execute_batch(ddl)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -95,7 +206,8 @@ impl Db {
     }
 
     pub fn delete_app(&self, app_id: &str) -> Result<()> {
-        // 依赖 ON DELETE CASCADE 清理 perm_grants / dir_grants。
+        // 依赖 ON DELETE CASCADE 清理 perm_grants / dir_grants / media_handles /
+        // overlay_prefs / hotkey_bindings；window_prefs 没有外键，单独删。
         self.conn
             .execute("DELETE FROM apps WHERE app_id = ?1", params![app_id])?;
         self.conn.execute(
@@ -112,32 +224,10 @@ impl Db {
                 "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, created_at
                  FROM apps WHERE app_id = ?1",
                 params![app_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, i64>(8)?,
-                    ))
-                },
+                row_to_app,
             )
             .optional()?;
-        Ok(row.map(|t| AppRecord {
-            app_id: t.0,
-            origin: t.1,
-            start_url: t.2,
-            name: t.3,
-            icon_path: t.4,
-            manifest_snapshot: t.5,
-            manifest_hash: t.6,
-            declared_perms: serde_json::from_str(&t.7).unwrap_or_default(),
-            created_at: t.8,
-        }))
+        Ok(row)
     }
 
     /// 更新一条既有记录的 manifest 相关内容（§15-3 更新检测后回写）。
@@ -166,33 +256,10 @@ impl Db {
             "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, created_at
              FROM apps ORDER BY name COLLATE NOCASE",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, i64>(8)?,
-            ))
-        })?;
+        let rows = stmt.query_map([], row_to_app)?;
         let mut out = Vec::new();
         for row in rows {
-            let t = row?;
-            out.push(AppRecord {
-                app_id: t.0,
-                origin: t.1,
-                start_url: t.2,
-                name: t.3,
-                icon_path: t.4,
-                manifest_snapshot: t.5,
-                manifest_hash: t.6,
-                declared_perms: serde_json::from_str(&t.7).unwrap_or_default(),
-                created_at: t.8,
-            });
+            out.push(row?);
         }
         Ok(out)
     }
@@ -239,27 +306,29 @@ impl Db {
 
     pub fn add_dir_grant(&self, g: &DirGrant) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO dir_grants (grant_id, app_id, label, rel_path, mode, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![g.grant_id, g.app_id, g.label, g.rel_path, g.mode, g.source],
+            "INSERT INTO dir_grants (grant_id, app_id, label, rel_path, mode, source, root_kind, host_root)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                g.grant_id,
+                g.app_id,
+                g.label,
+                g.rel_path,
+                g.mode,
+                g.source,
+                g.root_kind,
+                g.host_root,
+            ],
         )?;
         Ok(())
     }
 
     pub fn list_dir_grants(&self, app_id: &str) -> Result<Vec<DirGrant>> {
+        // 旧库没有显式排序键，按 rowid（插入顺序，稳定且不需要迁移）。
         let mut stmt = self.conn.prepare(
-            "SELECT grant_id, app_id, label, rel_path, mode, source FROM dir_grants WHERE app_id = ?1",
+            "SELECT grant_id, app_id, label, rel_path, mode, source, root_kind, host_root
+             FROM dir_grants WHERE app_id = ?1 ORDER BY rowid",
         )?;
-        let rows = stmt.query_map(params![app_id], |r| {
-            Ok(DirGrant {
-                grant_id: r.get(0)?,
-                app_id: r.get(1)?,
-                label: r.get(2)?,
-                rel_path: r.get(3)?,
-                mode: r.get(4)?,
-                source: r.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![app_id], row_to_grant)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -268,19 +337,11 @@ impl Db {
     }
 
     pub fn list_all_dir_grants(&self) -> Result<Vec<DirGrant>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT grant_id, app_id, label, rel_path, mode, source FROM dir_grants")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(DirGrant {
-                grant_id: r.get(0)?,
-                app_id: r.get(1)?,
-                label: r.get(2)?,
-                rel_path: r.get(3)?,
-                mode: r.get(4)?,
-                source: r.get(5)?,
-            })
-        })?;
+        let mut stmt = self.conn.prepare(
+            "SELECT grant_id, app_id, label, rel_path, mode, source, root_kind, host_root
+             FROM dir_grants",
+        )?;
+        let rows = stmt.query_map([], row_to_grant)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -288,22 +349,41 @@ impl Db {
         Ok(out)
     }
 
+    pub fn get_dir_grant(&self, grant_id: &str) -> Result<Option<DirGrant>> {
+        let g = self
+            .conn
+            .query_row(
+                "SELECT grant_id, app_id, label, rel_path, mode, source, root_kind, host_root
+                 FROM dir_grants WHERE grant_id = ?1",
+                params![grant_id],
+                row_to_grant,
+            )
+            .optional()?;
+        Ok(g)
+    }
+
     pub fn find_dir_grant_by_label(&self, app_id: &str, label: &str) -> Result<Option<DirGrant>> {
         let g = self
             .conn
             .query_row(
-                "SELECT grant_id, app_id, label, rel_path, mode, source FROM dir_grants WHERE app_id = ?1 AND label = ?2",
+                "SELECT grant_id, app_id, label, rel_path, mode, source, root_kind, host_root
+                 FROM dir_grants WHERE app_id = ?1 AND label = ?2",
                 params![app_id, label],
-                |r| {
-                    Ok(DirGrant {
-                        grant_id: r.get(0)?,
-                        app_id: r.get(1)?,
-                        label: r.get(2)?,
-                        rel_path: r.get(3)?,
-                        mode: r.get(4)?,
-                        source: r.get(5)?,
-                    })
-                },
+                row_to_grant,
+            )
+            .optional()?;
+        Ok(g)
+    }
+
+    /// 同一 app 下是否已有指向该绝对路径的外部目录授权（R1 幂等）。
+    pub fn find_external_grant(&self, app_id: &str, host_root: &str) -> Result<Option<DirGrant>> {
+        let g = self
+            .conn
+            .query_row(
+                "SELECT grant_id, app_id, label, rel_path, mode, source, root_kind, host_root
+                 FROM dir_grants WHERE app_id = ?1 AND root_kind = 'external' AND host_root = ?2",
+                params![app_id, host_root],
+                row_to_grant,
             )
             .optional()?;
         Ok(g)
@@ -360,5 +440,549 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    // ---------- 浮层偏好（R4） ----------
+
+    pub fn get_overlay_pref(&self, app_id: &str, name: &str) -> Result<Option<OverlayPref>> {
+        let p = self
+            .conn
+            .query_row(
+                "SELECT app_id, name, x, y, width, height, topmost, click_through, visible
+                 FROM overlay_prefs WHERE app_id = ?1 AND name = ?2",
+                params![app_id, name],
+                row_to_overlay,
+            )
+            .optional()?;
+        Ok(p)
+    }
+
+    pub fn save_overlay_pref(&self, p: &OverlayPref) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO overlay_prefs (app_id, name, x, y, width, height, topmost, click_through, visible)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(app_id, name) DO UPDATE SET
+                x=excluded.x, y=excluded.y, width=excluded.width, height=excluded.height,
+                topmost=excluded.topmost, click_through=excluded.click_through,
+                visible=excluded.visible",
+            params![
+                p.app_id,
+                p.name,
+                p.x,
+                p.y,
+                p.width,
+                p.height,
+                p.topmost as i64,
+                p.click_through as i64,
+                p.visible as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // ---------- 媒体句柄（R3） ----------
+
+    pub fn insert_media(&self, h: &MediaHandle) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO media_handles (media_id, app_id, grant_id, rel_path, mime, size, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                h.media_id,
+                h.app_id,
+                h.grant_id,
+                h.rel_path,
+                h.mime,
+                h.size,
+                h.created_at,
+                h.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_media(&self, media_id: &str) -> Result<Option<MediaHandle>> {
+        let h = self
+            .conn
+            .query_row(
+                "SELECT media_id, app_id, grant_id, rel_path, mime, size, created_at, expires_at
+                 FROM media_handles WHERE media_id = ?1",
+                params![media_id],
+                row_to_media,
+            )
+            .optional()?;
+        Ok(h)
+    }
+
+    pub fn delete_media(&self, media_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM media_handles WHERE media_id = ?1",
+            params![media_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_media_for_app(&self, app_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM media_handles WHERE app_id = ?1",
+            params![app_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_media_for_grant(&self, grant_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM media_handles WHERE grant_id = ?1",
+            params![grant_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_media(&self, app_id: &str) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM media_handles WHERE app_id = ?1",
+            params![app_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// 最旧的句柄（超出配额时淘汰）。
+    pub fn oldest_media(&self, app_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT media_id FROM media_handles WHERE app_id = ?1 ORDER BY created_at LIMIT 1",
+                params![app_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    pub fn prune_expired_media(&self, now: i64) -> Result<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM media_handles WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(n)
+    }
+
+    // ---------- 全局快捷键（R10） ----------
+
+    pub fn insert_hotkey(&self, b: &HotkeyBinding) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hotkey_bindings (binding_id, app_id, accelerator, action, title, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                b.binding_id,
+                b.app_id,
+                b.accelerator,
+                b.action,
+                b.title,
+                b.enabled as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_hotkey_enabled(&self, binding_id: &str, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE hotkey_bindings SET enabled = ?2 WHERE binding_id = ?1",
+            params![binding_id, enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hotkeys(&self, app_id: &str) -> Result<Vec<HotkeyBinding>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT binding_id, app_id, accelerator, action, title, enabled
+             FROM hotkey_bindings WHERE app_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![app_id], row_to_hotkey)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_hotkeys(&self) -> Result<Vec<HotkeyBinding>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT binding_id, app_id, accelerator, action, title, enabled
+             FROM hotkey_bindings ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], row_to_hotkey)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_hotkey(&self, binding_id: &str) -> Result<Option<HotkeyBinding>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT binding_id, app_id, accelerator, action, title, enabled
+                 FROM hotkey_bindings WHERE binding_id = ?1",
+                params![binding_id],
+                row_to_hotkey,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_hotkey(&self, binding_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM hotkey_bindings WHERE binding_id = ?1",
+            params![binding_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_hotkeys(&self, app_id: &str) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM hotkey_bindings WHERE app_id = ?1",
+            params![app_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+}
+
+// ---------- 行映射 ----------
+
+fn row_to_app(r: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
+    Ok(AppRecord {
+        app_id: r.get(0)?,
+        origin: r.get(1)?,
+        start_url: r.get(2)?,
+        name: r.get(3)?,
+        icon_path: r.get(4)?,
+        manifest_snapshot: r.get(5)?,
+        manifest_hash: r.get(6)?,
+        declared_perms: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        created_at: r.get(8)?,
+    })
+}
+
+fn row_to_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<DirGrant> {
+    Ok(DirGrant {
+        grant_id: r.get(0)?,
+        app_id: r.get(1)?,
+        label: r.get(2)?,
+        rel_path: r.get(3)?,
+        mode: r.get(4)?,
+        source: r.get(5)?,
+        root_kind: r.get(6)?,
+        host_root: r.get(7)?,
+    })
+}
+
+fn row_to_overlay(r: &rusqlite::Row<'_>) -> rusqlite::Result<OverlayPref> {
+    Ok(OverlayPref {
+        app_id: r.get(0)?,
+        name: r.get(1)?,
+        x: r.get(2)?,
+        y: r.get(3)?,
+        width: r.get(4)?,
+        height: r.get(5)?,
+        topmost: r.get::<_, i64>(6)? != 0,
+        click_through: r.get::<_, i64>(7)? != 0,
+        visible: r.get::<_, i64>(8)? != 0,
+    })
+}
+
+fn row_to_media(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaHandle> {
+    Ok(MediaHandle {
+        media_id: r.get(0)?,
+        app_id: r.get(1)?,
+        grant_id: r.get(2)?,
+        rel_path: r.get(3)?,
+        mime: r.get(4)?,
+        size: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+    })
+}
+
+fn row_to_hotkey(r: &rusqlite::Row<'_>) -> rusqlite::Result<HotkeyBinding> {
+    Ok(HotkeyBinding {
+        binding_id: r.get(0)?,
+        app_id: r.get(1)?,
+        accelerator: r.get(2)?,
+        action: r.get(3)?,
+        title: r.get(4)?,
+        enabled: r.get::<_, i64>(5)? != 0,
+    })
+}
+
+// ---------- 迁移辅助 ----------
+
+fn probe_version(path: &Path) -> i64 {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .and_then(|c| {
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// 迁移前备份（best-effort：失败只警告，不阻断开库——迁移本身仍有事务保护）。
+fn backup(path: &Path, version: i64) {
+    let target = path.with_extension(format!("db.bak-v{version}"));
+    match std::fs::copy(path, &target) {
+        Ok(bytes) => eprintln!(
+            "已备份 shell.db（v{version}，{bytes} 字节）→ {}",
+            target.display()
+        ),
+        Err(e) => eprintln!("备份 shell.db 失败（继续迁移）：{e}"),
+    }
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AppRecord;
+    use std::path::PathBuf;
+
+    fn temp_db(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "xshell-db-{tag}-{}.sqlite",
+            crate::util::new_token()
+        ))
+    }
+
+    fn sample_app(app_id: &str) -> AppRecord {
+        AppRecord {
+            app_id: app_id.into(),
+            origin: "https://example.com".into(),
+            start_url: "https://example.com/".into(),
+            name: "Example".into(),
+            icon_path: None,
+            manifest_snapshot: "{}".into(),
+            manifest_hash: "h".into(),
+            declared_perms: vec!["fs.dir.external".into()],
+            created_at: 1,
+        }
+    }
+
+    /// 造一个 v0 形状的旧库（无 root_kind/host_root、user_version=0），验证迁移。
+    fn make_v0_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE apps (
+                app_id TEXT PRIMARY KEY, origin TEXT NOT NULL, start_url TEXT NOT NULL,
+                name TEXT NOT NULL, icon_path TEXT, manifest_snapshot TEXT NOT NULL,
+                manifest_hash TEXT NOT NULL, declared_perms TEXT NOT NULL, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE perm_grants (
+                app_id TEXT NOT NULL, perm TEXT NOT NULL, PRIMARY KEY (app_id, perm),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+            CREATE TABLE dir_grants (
+                grant_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, label TEXT NOT NULL,
+                rel_path TEXT NOT NULL, mode TEXT NOT NULL, source TEXT NOT NULL,
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+            CREATE TABLE window_prefs (
+                app_id TEXT PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL,
+                x INTEGER, y INTEGER, topmost INTEGER NOT NULL DEFAULT 0,
+                frameless INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO apps VALUES ('a1','https://example.com','https://example.com/','Old',NULL,'{}','h','[]',7);
+            INSERT INTO dir_grants VALUES ('g1','a1','old','apps/a1/data','rw','own');
+            PRAGMA user_version = 0;
+            "#,
+        )
+        .unwrap();
+    }
+
+    /// 真实 v0 库的迁移演练：设置 `XSHELL_LEGACY_DB=<真实 shell.db 的副本>` 时才跑
+    /// （CI 没有这个文件，正常测试跳过）。用来验证「不是只有手写的合成 v0 库能迁」。
+    #[test]
+    fn migrates_real_legacy_db_snapshot() {
+        let Ok(src) = std::env::var("XSHELL_LEGACY_DB") else {
+            return;
+        };
+        let path = temp_db("real");
+        std::fs::copy(&src, &path).unwrap();
+        let before_apps: i64 = {
+            let c = Connection::open(&path).unwrap();
+            c.query_row("SELECT COUNT(*) FROM apps", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.version(), SCHEMA_VERSION);
+        assert_eq!(db.list_apps().unwrap().len() as i64, before_apps);
+        // 旧 grant 全部补默认值，行为不变。
+        for g in db.list_all_dir_grants().unwrap() {
+            assert_eq!(g.root_kind, "data_root");
+            assert!(g.host_root.is_none());
+        }
+        // 迁移前备份存在。
+        assert!(path.with_extension("db.bak-v0").exists());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.bak-v0"));
+    }
+
+    #[test]
+    fn fresh_db_has_current_version_and_new_tables() {
+        let path = temp_db("fresh");
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.version(), SCHEMA_VERSION);
+        assert!(has_column(&db.conn, "dir_grants", "root_kind").unwrap());
+        assert!(has_column(&db.conn, "dir_grants", "host_root").unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_v0_db_and_preserves_rows() {
+        let path = temp_db("v0");
+        make_v0_db(&path);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.version(), SCHEMA_VERSION);
+
+        let app = db.get_app("a1").unwrap().expect("app 应保留");
+        assert_eq!(app.name, "Old");
+
+        let grants = db.list_dir_grants("a1").unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].rel_path, "apps/a1/data");
+        // 旧行补默认值，行为不变。
+        assert_eq!(grants[0].root_kind, "data_root");
+        assert!(grants[0].host_root.is_none());
+
+        // 旧库升级后，新表可写。
+        db.insert_media(&MediaHandle {
+            media_id: "m1".into(),
+            app_id: "a1".into(),
+            grant_id: "g1".into(),
+            rel_path: "a.flac".into(),
+            mime: "audio/flac".into(),
+            size: 10,
+            created_at: 1,
+            expires_at: 2,
+        })
+        .unwrap();
+        assert_eq!(db.count_media("a1").unwrap(), 1);
+
+        drop(db);
+        // 备份存在（迁移前写入）。
+        assert!(path.with_extension("db.bak-v0").exists());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.bak-v0"));
+    }
+
+    #[test]
+    fn reopen_is_idempotent() {
+        let path = temp_db("reopen");
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert_app(&sample_app("a2")).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.version(), SCHEMA_VERSION);
+        assert!(db.get_app("a2").unwrap().is_some());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_grant_roundtrip_and_idempotent_lookup() {
+        let path = temp_db("external");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a3")).unwrap();
+        let g = DirGrant::external("a3", "Music", r"D:\Music", "ro");
+        db.add_dir_grant(&g).unwrap();
+
+        let found = db
+            .find_external_grant("a3", r"D:\Music")
+            .unwrap()
+            .expect("应能按绝对路径查到");
+        assert_eq!(found.grant_id, g.grant_id);
+        assert!(found.is_external());
+        assert_eq!(found.rel_path, "");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deleting_app_cascades_media_overlay_hotkey() {
+        let path = temp_db("cascade");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a4")).unwrap();
+        db.insert_media(&MediaHandle {
+            media_id: "m".into(),
+            app_id: "a4".into(),
+            grant_id: "g".into(),
+            rel_path: "x".into(),
+            mime: "audio/mpeg".into(),
+            size: 1,
+            created_at: 1,
+            expires_at: 2,
+        })
+        .unwrap();
+        db.save_overlay_pref(&OverlayPref::new("a4", "lyric"))
+            .unwrap();
+        db.insert_hotkey(&HotkeyBinding::new(
+            "a4",
+            "Ctrl+Alt+Space",
+            "play_pause",
+            None,
+        ))
+        .unwrap();
+
+        db.delete_app("a4").unwrap();
+        assert_eq!(db.count_media("a4").unwrap(), 0);
+        assert!(db.get_overlay_pref("a4", "lyric").unwrap().is_none());
+        assert!(db.list_hotkeys("a4").unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn media_eviction_picks_oldest() {
+        let path = temp_db("evict");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a5")).unwrap();
+        for (i, id) in ["m1", "m2", "m3"].iter().enumerate() {
+            db.insert_media(&MediaHandle {
+                media_id: (*id).into(),
+                app_id: "a5".into(),
+                grant_id: "g".into(),
+                rel_path: "x".into(),
+                mime: "audio/mpeg".into(),
+                size: 1,
+                created_at: i as i64,
+                expires_at: 100,
+            })
+            .unwrap();
+        }
+        assert_eq!(db.oldest_media("a5").unwrap().as_deref(), Some("m1"));
+        db.prune_expired_media(100).unwrap();
+        assert_eq!(db.count_media("a5").unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }
