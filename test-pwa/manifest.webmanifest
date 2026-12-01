@@ -23,7 +23,9 @@
       "fs.dir.external",
       "win.overlay",
       "hotkey.global",
-      "notify"
+      "notify",
+      "net.fetch",
+      "net.download"
     ]
   }
 }

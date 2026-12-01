@@ -60,6 +60,28 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 
 验收探针：`test-pwa/v02.html` + `test-pwa/v02-overlay.html`（安装测试台并批准新增三项权限后使用）。
 
+**v0.3（已实现，待手工验收）**：网络出口与文件下载。先关闭 wry 默认的页面下载（页面 `a[download]`
+一律拒绝），再提供受策略约束的 `net.fetch` / `net.download`：静态 hosts + 用户运行时批准、
+五段检查（URL / 响应 / 魔数 / 落盘 / sha256）、类型白名单（音频 / 视频 / 图片 / PDF）、
+面板下载历史与缓存清理。设计见
+[docs/xshell-v0.3-网络出口与文件下载能力设计.md](docs/xshell-v0.3-网络出口与文件下载能力设计.md)
+（§18 有实现偏差登记），手工验收见 [docs/verification.md](docs/verification.md) §12。
+
+| 能力 | 状态 | 落点 |
+|---|---|---|
+| `net.download`（流式写盘 + 检查 + 审计） | ✅ | `net.rs`（新） / `main.rs` / `db.rs` |
+| 断点续传（`pause` + `resume:true`） | ✅ | `net.rs` / `main.rs` / `db.rs`（v3 迁移） |
+| 大文件多连接（`threads`，Range/206） | ✅ | `net.rs` |
+| 下载类型审批（`net.types.request`） | ✅ | `main.rs` / `db.rs`（`net_types`） |
+| 进度快照（`status` / `list` / `speed_bps`） | ✅ | `main.rs` |
+| `net.fetch`（文本 / JSON，≤4MB） | ✅ | `net.rs` / `main.rs` |
+| `net.download.cancel` / `net.hosts.request` | ✅ | `main.rs` / `db.rs`（`net_hosts`） |
+| 页面自发下载拦截 + `page.download.denied` 审计 | ✅ | `main.rs` / `overlay.rs` |
+| 面板：网络主机 / 下载历史 / 缓存 | ✅ | `panel.rs` |
+| `media.open` mime 扩到图片 / 视频 / PDF | ✅ | `media.rs` |
+
+验收探针：`test-pwa/v03.html` + `test-pwa/serve-dl.py`（从 8788 安装，页内按钮覆盖正例与反例）。
+
 文档 §17.2 / §17.3 中的待办也已补齐：
 
 - 桥 API 清单 + 错误码（设计文档 §8.4）
@@ -285,7 +307,11 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 
 - 离线能力完全依赖站点自身的 Service Worker，壳不落地资源。
 - 远程 PWA 在 WebView2 中的 SW / 存储清理粒度已按每 App 独立分区规避，但未做跨版本回归实测。
-- `net.proxy` / `sys.*` 仍为占位权限，未提供实际能力。
+- `sys.*` 仍为占位权限；`net.proxy` 在 v0.3 退役，由 `net.fetch` / `net.download` 取代。
+- 页面自发下载（`<a download>` / blob）在 v0.3 起一律被壳拒绝，应用需改用 `net.download`。
+- 下载类型：音频 / 视频 / 图片 / PDF / 文本默认允许；压缩包与其它非可执行文件需
+  `net.types.request` 审批；可执行 / 脚本 / HTML-SVG 永远拒绝。不做 MOTW、不自动打开文件。
+- 断点续传只走单连接；暂停的多连接下载恢复时从连续完成前缀继续（多连接续传留 P2）。
 - 开机拉起时若 Data Root 不可用（外置盘 / 网络盘）、或从没选过 Data Root，本次启动会被跳过且不弹框；
   手动启动时会重新走目录选择流程。
 - **应用窗口图标**：v0.2 起用安装时缓存的 manifest PNG 设置窗口图标（`png` 解码 → `tao::window::Icon`），

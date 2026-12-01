@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XShell v0.3 下载探针</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: #0f1115; color: #e6e8ee;
+         font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  h2 { font-size: 14px; margin: 22px 0 8px; color: #9aa4b2; font-weight: 600; }
+  .banner { padding: 10px 12px; border-radius: 8px; margin: 12px 0;
+            background: #2a1d10; color: #ffcc88; border: 1px solid #5a3a10; }
+  .banner.ok { background: #10251c; color: #8fe3b0; border-color: #1f4a35; }
+  .banner.err { background: #2a1414; color: #ff9b9b; border-color: #5a2020; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { padding: 7px 12px; border-radius: 7px; border: 1px solid #343a46;
+           background: #1a1f28; color: #e6e8ee; cursor: pointer; }
+  button:hover { border-color: #4a5568; background: #202633; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; }
+  button.danger { background: #3a1b1b; border-color: #6a2a2a; }
+  pre { margin-top: 18px; padding: 12px; border-radius: 8px; background: #121620;
+        border: 1px solid #232935; min-height: 140px; max-height: 360px; overflow: auto;
+        white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  .muted { color: #7b8494; font-size: 12px; }
+  audio { width: 100%; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1>XShell v0.3 网络与下载探针</h1>
+<div class="muted">先 <code>python test-pwa/serve-dl.py 8788</code>，再从 <code>http://127.0.0.1:8788/</code> 安装本应用——这样 /dl/* 与页面同源，net.fetch / net.download 无需运行时批准。</div>
+<div id="bridge" class="banner">正在检测 XShell 桥…</div>
+
+<h2>出网</h2>
+<div class="row">
+  <button data-act="info">sys.info（caps / net_hosts）</button>
+  <button data-act="fetch">net.fetch GET JSON</button>
+  <button data-act="echo">net.fetch POST 回显</button>
+  <button data-act="host">net.hosts.request 127.0.0.1:8787</button>
+</div>
+
+<h2>下载（预期成功）</h2>
+<div class="row">
+  <button class="primary" data-act="audio">音频 2MB</button>
+  <button data-act="redirect">302 重定向</button>
+  <button data-act="noext">无扩展名</button>
+  <button data-act="pdf">PDF</button>
+  <button data-act="png">PNG</button>
+</div>
+
+<h2>下载（预期拒绝）</h2>
+<div class="row">
+  <button data-act="masked">HTML 伪装 mp3</button>
+  <button data-act="short">短包（Content-Length 说谎）</button>
+  <button data-act="huge">声明 6GB</button>
+  <button data-act="zip">压缩包</button>
+  <button data-act="evil">重定向到站外</button>
+</div>
+
+<h2>取消 / 页面自下载</h2>
+<div class="row">
+  <button data-act="slow">慢速下载（500ms 后取消）</button>
+  <button class="danger" data-act="page">a[download] 页面下载（应被壳拒绝）</button>
+</div>
+
+<h2>大文件 / 续传 / 类型审批</h2>
+<div class="row">
+  <button data-act="type-archive">申请压缩包类型</button>
+  <button data-act="type-star">申请任意非可执行类型</button>
+  <button data-act="zip">下载 ZIP（需类型）</button>
+  <button data-act="bin">下载未知二进制（需 other）</button>
+  <button data-act="danger">危险扩展名 .js（应拒）</button>
+  <button data-act="svg">SVG 伪装（应拒）</button>
+</div>
+<div class="row" style="margin-top:8px">
+  <button class="primary" data-act="big">80MB · 4 连接</button>
+  <button data-act="pause">可暂停音频（600ms 后暂停）</button>
+  <button data-act="resume">续传上次暂停</button>
+  <button data-act="status">进度快照 status</button>
+  <button data-act="list">下载列表 list</button>
+</div>
+<div class="row" style="margin-top:8px">
+  <button data-act="norange-pause">不支持 Range：下载并暂停</button>
+  <button data-act="norange-resume">不支持 Range：续传（应 restart）</button>
+</div>
+
+<audio id="player" controls></audio>
+<pre id="log"></pre>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var logEl = $('log');
+  var ownGrant = null;
+  var lastStartId = null;
+  var lastPaused = null;
+  var phaseText = {};
+
+  function log(msg, cls) {
+    var line = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+    logEl.textContent = line + '\n' + logEl.textContent;
+  }
+  function bridgeOk() { return !!window.__XSHELL__; }
+  function call(cap, args) {
+    if (!bridgeOk()) { return Promise.reject({ code: 'ENOSHELL', message: '没有 XShell 桥' }); }
+    return window.__XSHELL__.call(cap, args || {});
+  }
+  function errText(e) {
+    var extra = e && e.data ? ' ' + JSON.stringify(e.data) : '';
+    return (e && e.code || 'ERR') + ' ' + (e && e.message || String(e)) + extra;
+  }
+  function own() {
+    if (ownGrant) { return Promise.resolve(ownGrant); }
+    return call('fs.dirs', {}).then(function (r) {
+      var d = (r.dirs || []).filter(function (x) { return x.source === 'own'; })[0];
+      if (!d) { throw { code: 'ENOENT', message: '没有自有目录授权' }; }
+      ownGrant = d.grant_id;
+      return ownGrant;
+    });
+  }
+
+  // 壳 → 页面：download 事件（开始 / 进度 / 完成 / 错误 / 取消）
+  window.__XSHELL_EV__ = function (topic, data) {
+    if (topic !== 'download' || !data) { return; }
+    if (data.phase === 'start') {
+      lastStartId = data.id;
+      log('download start id=' + data.id);
+    } else if (data.phase === 'progress') {
+      phaseText[data.id] = data.received + '/' + (data.total || '?');
+      var pct = data.total ? (' ' + Math.floor(data.received * 100 / data.total) + '%') : '';
+      log('progress ' + data.id.slice(0, 8) + ' ' + phaseText[data.id] + pct);
+    } else if (data.phase === 'done') {
+      log('download done id=' + data.id.slice(0, 8));
+    } else if (data.phase === 'cancel') {
+      log('download cancel id=' + data.id.slice(0, 8));
+    } else if (data.phase === 'error') {
+      log('download error id=' + data.id.slice(0, 8) + ' ' + errText(data.error));
+    }
+  };
+
+  // 桥可能比脚本晚就绪：轮询一下再亮灯。
+  var tries = 0;
+  (function waitBridge() {
+    if (bridgeOk()) {
+      $('bridge').className = 'banner ok';
+      $('bridge').textContent = '已连接 XShell 桥 · ' + (window.__XSHELL__.version || '');
+      call('sys.info', {}).then(function (i) {
+        log('caps: ' + (i.caps || []).map(function (c) { return c.name; }).join(', '));
+      }).catch(function (e) { log('sys.info 失败: ' + errText(e)); });
+      return;
+    }
+    if (++tries > 40) { $('bridge').textContent = '未检测到 XShell 桥（页面下载未启用）'; return; }
+    setTimeout(waitBridge, 100);
+  })();
+
+  function download(rel, route, opts) {
+    return own().then(function (dir) {
+      var args = Object.assign({
+        url: location.origin + route,
+        dir: dir,
+        rel: rel
+      }, opts || {});
+      log('net.download ' + route + ' → ' + rel);
+      return call('net.download', args).then(function (r) {
+        log('完成 ' + r.kind + ' ' + r.mime + ' ' + r.size + 'B sha=' + (r.sha256 || '').slice(0, 12) +
+            ' rel=' + r.rel);
+        return r;
+      });
+    });
+  }
+
+  function expectError(route, opts) {
+    return download('cache/v03/' + route.replace(/\//g, '_'), route, opts).then(function (r) {
+      log('意外成功：' + JSON.stringify(r));
+    }, function (e) {
+      log('按预期拒绝：' + errText(e));
+    });
+  }
+
+  var acts = {
+    info: function () {
+      return call('sys.info', {}).then(function (i) {
+        log('shell=' + i.shell_version + ' bridge=' + i.bridge_version);
+        log('granted=' + (i.granted_perms || []).join(','));
+        log('net_hosts=' + JSON.stringify(i.net_hosts || []));
+      });
+    },
+    fetch: function () {
+      return call('net.fetch', { url: location.origin + '/dl/status' }).then(function (r) {
+        log('net.fetch status=' + r.status + ' body=' + r.body.slice(0, 160));
+      });
+    },
+    echo: function () {
+      return call('net.fetch', {
+        url: location.origin + '/dl/echo',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hello: 'xshell', n: 42 })
+      }).then(function (r) { log('POST status=' + r.status + ' body=' + r.body.slice(0, 160)); });
+    },
+    host: function () {
+      return call('net.hosts.request', { host: '127.0.0.1', port: 8787, scheme: 'http' })
+        .then(function (r) { log('hosts.request → ' + JSON.stringify(r)); });
+    },
+    audio: function () {
+      return download('cache/v03/audio.mp3', '/dl/audio.mp3', { expected: { mime: 'audio/mpeg' } })
+        .then(function (r) {
+          return call('media.open', { dir: r.dir, rel: r.rel }).then(function (m) {
+            $('player').src = m.url;
+            $('player').play().catch(function () {});
+            log('media.open → ' + m.url + ' (' + m.mime + ')');
+          });
+        });
+    },
+    redirect: function () { return download('cache/v03/redirect.mp3', '/dl/redirect'); },
+    noext: function () { return download('cache/v03/noext', '/dl/noext'); },
+    pdf: function () { return download('cache/v03/doc.pdf', '/dl/pdf'); },
+    png: function () { return download('cache/v03/pic.png', '/dl/png'); },
+    masked: function () { return expectError('/dl/masked.mp3'); },
+    short: function () { return expectError('/dl/short'); },
+    huge: function () { return expectError('/dl/huge'); },
+    zip: function () { return download('cache/v03/arc.zip', '/dl/zip'); },
+    bin: function () { return download('cache/v03/raw.bin', '/dl/bin'); },
+    'type-archive': function () {
+      return call('net.types.request', { type: 'archive' })
+        .then(function (r) { log('类型申请 archive → ' + JSON.stringify(r)); });
+    },
+    'type-star': function () {
+      return call('net.types.request', { type: '*' })
+        .then(function (r) { log('类型申请 * → ' + JSON.stringify(r)); });
+    },
+    danger: function () {
+      return own().then(function (dir) {
+        return call('net.download', {
+          url: location.origin + '/dl/audio.mp3',
+          dir: dir,
+          rel: 'cache/v03/evil.js'
+        }).then(function (r) { log('危险扩展名意外成功：' + JSON.stringify(r)); },
+                function (e) { log('按预期拒绝：' + errText(e)); });
+      });
+    },
+    svg: function () { return expectError('/dl/svg'); },
+    evil: function () { return expectError('/dl/redirect-evil'); },
+    big: function () {
+      return download('cache/v03/big.mp3', '/dl/big', { threads: 4 }).then(function (r) {
+        log('大文件完成 size=' + r.size + ' threads=' + r.threads + ' resumed=' + r.resumed);
+      });
+    },
+    pause: function () {
+      var p = download('cache/v03/pause.mp3', '/dl/slow');
+      setTimeout(function () {
+        if (!lastStartId) { log('没有 start 事件，暂停跳过'); return; }
+        call('net.download.pause', { download_id: lastStartId }).then(function (r) {
+          lastPaused = { rel: 'cache/v03/pause.mp3', route: '/dl/slow' };
+          log('暂停 → ' + JSON.stringify(r));
+        });
+      }, 600);
+      return p.catch(function (e) { log('下载结束（暂停预期）：' + errText(e)); });
+    },
+    resume: function () {
+      if (!lastPaused) { log('还没有暂停过的下载'); return Promise.resolve(); }
+      return download(lastPaused.rel, lastPaused.route, { resume: true }).then(function (r) {
+        log('续传完成 size=' + r.size + ' resumed=' + r.resumed);
+      });
+    },
+    status: function () {
+      if (!lastStartId) {
+        return call('net.download.list', {}).then(function (r) { log('list: ' + JSON.stringify(r)); });
+      }
+      return call('net.download.status', { download_id: lastStartId })
+        .then(function (r) { log('status: ' + JSON.stringify(r)); });
+    },
+    list: function () {
+      return call('net.download.list', {}).then(function (r) { log('list: ' + JSON.stringify(r)); });
+    },
+    'norange-pause': function () {
+      var p = download('cache/v03/norange.mp3', '/dl/no-range');
+      setTimeout(function () {
+        if (!lastStartId) { return; }
+        call('net.download.pause', { download_id: lastStartId }).then(function (r) {
+          lastPaused = { rel: 'cache/v03/norange.mp3', route: '/dl/no-range' };
+          log('暂停（no-range）→ ' + JSON.stringify(r));
+        });
+      }, 500);
+      return p.catch(function (e) { log('no-range 暂停结束：' + errText(e)); });
+    },
+    'norange-resume': function () {
+      if (!lastPaused) { log('还没有暂停过的下载'); return Promise.resolve(); }
+      return download(lastPaused.rel, lastPaused.route, { resume: true }).then(function (r) {
+        log('no-range 续传意外成功：' + JSON.stringify(r));
+      }, function (e) { log('no-range 续传按预期失败：' + errText(e)); });
+    },
+    slow: function () {
+      var p = download('cache/v03/slow.mp3', '/dl/slow');
+      setTimeout(function () {
+        if (!lastStartId) { log('还没有 start 事件，取消跳过'); return; }
+        call('net.download.cancel', { download_id: lastStartId }).then(function (r) {
+          log('取消 → ' + JSON.stringify(r));
+        });
+      }, 500);
+      return p.catch(function (e) { log('慢速下载结束：' + errText(e)); });
+    },
+    page: function () {
+      var a = document.createElement('a');
+      a.href = location.origin + '/dl/audio.mp3';
+      a.download = 'page-download.mp3';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      log('已触发页面 a[download]；如果被正确拦截，用户「下载」目录不应出现 page-download.mp3（审计有 page.download.denied）');
+    }
+  };
+
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn) { return; }
+    var act = btn.getAttribute('data-act');
+    var fn = acts[act];
+    if (!fn) { return; }
+    btn.disabled = true;
+    Promise.resolve().then(fn).catch(function (err) { log('失败：' + errText(err)); })
+      .then(function () { btn.disabled = false; });
+  });
+})();
+</script>
+</body>
+</html>

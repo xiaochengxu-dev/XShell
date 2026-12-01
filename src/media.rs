@@ -459,7 +459,16 @@ pub fn mime_for(name: &str) -> &'static str {
         "aac" => "audio/aac",
         "ogg" | "opus" => "audio/ogg",
         "wav" => "audio/wav",
+        // webm 容器音视频同扩展名；按 v0.2 契约保持 audio/webm（<video> 按容器嗅探仍可播）。
         "webm" => "audio/webm",
+        // v0.3：下载回来的图片 / 视频 / PDF 也要能被页面直接引用。
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "pdf" => "application/pdf",
         _ => "application/octet-stream",
     }
 }
@@ -474,6 +483,10 @@ mod tests {
         assert_eq!(mime_for("a.mp3"), "audio/mpeg");
         assert_eq!(mime_for("a.FLAC"), "audio/flac");
         assert_eq!(mime_for("a.m4a"), "audio/mp4");
+        assert_eq!(mime_for("a.png"), "image/png");
+        assert_eq!(mime_for("a.JPG"), "image/jpeg");
+        assert_eq!(mime_for("a.mp4"), "video/mp4");
+        assert_eq!(mime_for("a.pdf"), "application/pdf");
         assert_eq!(mime_for("noext"), "application/octet-stream");
     }
 
@@ -547,6 +560,7 @@ mod tests {
             manifest_snapshot: "{}".into(),
             manifest_hash: "h".into(),
             declared_perms: vec![],
+            declared_hosts: vec![],
             created_at: 1,
         })
         .unwrap();
@@ -630,6 +644,7 @@ mod tests {
             manifest_snapshot: "{}".into(),
             manifest_hash: "h".into(),
             declared_perms: vec![],
+            declared_hosts: vec![],
             created_at: 1,
         })
         .unwrap();

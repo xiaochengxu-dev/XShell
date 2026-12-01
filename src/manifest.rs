@@ -41,6 +41,14 @@ struct XShellExt {
     min_shell_version: Option<String>,
     #[serde(default)]
     permissions: Vec<String>,
+    #[serde(default)]
+    net: Option<RawNet>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawNet {
+    #[serde(default)]
+    hosts: Vec<String>,
 }
 
 /// 拉取并规范化后的 manifest。
@@ -54,6 +62,8 @@ pub struct FetchedManifest {
     pub name: String,
     /// manifest 声明的权限上限（已与内置清单求交）。
     pub declared_perms: Vec<String>,
+    /// manifest `x_shell.net.hosts` 声明的出网白名单（已归一化）。
+    pub net_hosts: Vec<String>,
     /// 声明中出现的、壳并不认识或本版不支持的权限（用于提示）。
     pub unknown_perms: Vec<String>,
     pub icon_url: Option<String>,
@@ -286,6 +296,9 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         }
     }
 
+    // 出网白名单：只允许静态域名（可 `*.` 前缀），IP / 通配在中间 / 端口一律拒。
+    let net_hosts = parse_net_hosts(raw.x_shell.as_ref())?;
+
     let icon_url = pick_icon(&raw, &murl);
     let snapshot = manifest_text.clone();
     let hash = sha256_hex(snapshot.as_bytes());
@@ -297,12 +310,37 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         start_url,
         name,
         declared_perms: declared,
+        net_hosts,
         unknown_perms: unknown,
         icon_url,
         snapshot,
         hash,
         min_shell_version: raw.x_shell.and_then(|x| x.min_shell_version),
     })
+}
+
+/// 解析并校验 `x_shell.net.hosts`（静态白名单）。
+fn parse_net_hosts(x: Option<&XShellExt>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw_host in x
+        .and_then(|x| x.net.as_ref())
+        .map(|n| n.hosts.clone())
+        .unwrap_or_default()
+    {
+        let pat = crate::net::HostPattern::parse(&raw_host)
+            .map_err(|e| format!("manifest net.hosts 非法（{raw_host}）：{e}"))?;
+        let canonical = pat.canonical();
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    if out.len() > crate::net::MAX_STATIC_HOSTS {
+        return Err(format!(
+            "manifest net.hosts 最多 {} 条",
+            crate::net::MAX_STATIC_HOSTS
+        ));
+    }
+    Ok(out)
 }
 
 /// 下载图标字节。
@@ -388,6 +426,38 @@ mod tests {
             find_manifest_link("<html><body>no manifest</body></html>"),
             None
         );
+    }
+
+    #[test]
+    fn net_hosts_are_validated_and_normalized() {
+        let m: RawManifest = serde_json::from_str(
+            r#"{"x_shell":{"permissions":["net.download"],"net":{"hosts":["EXAMPLE.com","*.cdn.example"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_net_hosts(m.x_shell.as_ref()).unwrap(),
+            vec!["example.com".to_string(), "*.cdn.example".to_string()]
+        );
+
+        for bad in [
+            r#"{"x_shell":{"net":{"hosts":["http://x"]}}}"#,
+            r#"{"x_shell":{"net":{"hosts":["1.2.3.4"]}}}"#,
+            r#"{"x_shell":{"net":{"hosts":["localhost"]}}}"#,
+        ] {
+            let m: RawManifest = serde_json::from_str(bad).unwrap();
+            assert!(
+                parse_net_hosts(m.x_shell.as_ref()).is_err(),
+                "应拒绝: {bad}"
+            );
+        }
+
+        let many: String = (0..21)
+            .map(|i| format!("\"h{i}.example\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"x_shell":{{"net":{{"hosts":[{many}]}}}}}}"#);
+        let m: RawManifest = serde_json::from_str(&json).unwrap();
+        assert!(parse_net_hosts(m.x_shell.as_ref()).is_err());
     }
 
     #[test]

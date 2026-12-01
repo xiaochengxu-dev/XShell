@@ -21,13 +21,15 @@ mod layout;
 mod manifest;
 mod media;
 mod model;
+mod net;
 mod overlay;
 mod panel;
 mod paths;
 mod util;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -50,7 +52,10 @@ use crate::capability::CapError;
 use crate::core::Core;
 use crate::hotkey::HotkeyManager;
 use crate::media::MediaCtx;
-use crate::model::{DirRequestSpec, HotkeyBinding, OverlayPref, REQUESTABLE_PERMS, WindowPref};
+use crate::model::{
+    DirRequestSpec, DownloadRecord, HotkeyBinding, OverlayPref, REQUESTABLE_PERMS, WindowPref,
+};
+use crate::net::{DownloadSpec, Expected, NetPolicy, Overwrite};
 use crate::paths::{DataRoot, PANEL_MIN_H, PANEL_MIN_W, PanelPref, ThemePref};
 
 /// 面板隐藏原因：`Focus` 用来识别「点托盘图标时窗口先失焦」的时序。
@@ -135,6 +140,54 @@ enum UserEvent {
     },
     /// 全局快捷键触发（R10）：`id` 是 `RegisterHotKey` 的 id。
     Hotkey(i32),
+    /// `net.fetch` 完成（v0.3）。
+    NetFetched {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        host: String,
+        path: String,
+        result: Box<Result<Value, CapError>>,
+    },
+    /// 下载进度（壳侧合并 200ms 后转发给页面）。
+    DownloadProgress {
+        app_id: String,
+        window_key: String,
+        download_id: String,
+        received: u64,
+        total: u64,
+    },
+    /// 下载完成（成功 / 失败）。
+    DownloadDone {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        download_id: String,
+        result: Box<Result<net::DownloadOutcome, CapError>>,
+    },
+    /// 用户对 `net.hosts.request` 的确认结果。
+    HostApproved {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        host: String,
+        port: u16,
+        scheme: String,
+        approved: bool,
+    },
+    /// 用户对 `net.types.request` 的确认结果。
+    TypeApproved {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        kind: String,
+        approved: bool,
+    },
+    /// 页面自己发起的下载被壳拦截（wry `DownloadStarting`）。
+    PageDownloadDenied {
+        app_id: String,
+        url: String,
+    },
 }
 
 /// 待审批的安装 / 更新。
@@ -190,6 +243,32 @@ struct PendingPick {
     label: String,
 }
 
+/// 一次进行中的下载（v0.3）：只保留取消句柄与占用键。
+struct DownloadHandle {
+    app_id: String,
+    grant_id: String,
+    rel: String,
+    stop: Arc<AtomicU8>,
+}
+
+/// 一次待确认的 `net.hosts.request`（同一 App 同时只允许一个）。
+struct PendingHostReq {
+    app_id: String,
+    window_key: String,
+    call_id: String,
+    host: String,
+    port: u16,
+    scheme: String,
+}
+
+/// 一次待确认的 `net.types.request`。
+struct PendingTypeReq {
+    app_id: String,
+    window_key: String,
+    call_id: String,
+    kind: String,
+}
+
 /// 壳本地页（面板）窗口。
 struct Panel {
     webview: WebView,
@@ -231,6 +310,26 @@ struct Shell {
     hotkeys: HotkeyManager,
     /// 进行中的外部目录选择（R1）。
     pending_pick: Option<PendingPick>,
+    /// 进行中的下载（v0.3）：download_id -> 取消句柄。
+    downloads: HashMap<String, DownloadHandle>,
+    /// 下载进度合并：download_id -> 上次投递时刻。
+    progress_seen: HashMap<String, Instant>,
+    /// 下载已收到的字节数（取消审计 / 进度快照用）。
+    progress_bytes: HashMap<String, u64>,
+    /// 下载总大小（进度快照用）。
+    progress_total: HashMap<String, u64>,
+    /// 最近一次进度计算出的平均速度（B/s）。
+    progress_speed: HashMap<String, u64>,
+    /// 下载开始时刻（算平均速度）。
+    download_started: HashMap<String, Instant>,
+    /// 待确认的私有主机（v0.3）：app_id -> 请求。
+    pending_hosts: HashMap<String, PendingHostReq>,
+    /// 待确认的下载类型（v0.3）：app_id -> 请求。
+    pending_types: HashMap<String, PendingTypeReq>,
+    /// `net.fetch` 限速：app_id -> (窗口起点, 次数)。
+    net_rate: HashMap<String, (Instant, u32)>,
+    /// 用户刚拒绝过的主机：`app|host|port|scheme` -> 时间（5 分钟内不再弹框）。
+    host_denied: HashMap<String, Instant>,
     /// `ev.publish` 的节流时间戳：`"<app_id>|<topic>" -> 上次投递时刻`。
     event_seen: HashMap<String, Instant>,
     pending: Option<PendingInstall>,
@@ -566,6 +665,68 @@ impl Shell {
         let panel_pref = cfg.panel.sanitized();
         // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
         let _ = core.db.prune_expired_media(util::now_ms());
+        // v0.3：上次异常退出残留的下载 → 标记 interrupted + 删 .part；顺手清 30 天前记录。
+        let now = util::now_ms();
+        let _ = core.db.prune_downloads(now - 30 * 24 * 3600 * 1000);
+        for mut d in core.db.list_running_downloads().unwrap_or_default() {
+            // 保留 .part：下次 App 可用 net.download { resume: true } 续传。
+            let mut kept = false;
+            if let Some(tmp) = d.tmp_rel.clone()
+                && let Ok(Some(g)) = core.db.get_dir_grant(&d.grant_id)
+            {
+                let args = json!({ "dir": g.grant_id, "rel": tmp });
+                if let Ok(t) =
+                    capability::resolve(std::slice::from_ref(&g), &core.data_root.root, &args)
+                {
+                    if let Ok(meta) = t.dir.metadata(&tmp) {
+                        d.resume_from = meta.len() as i64;
+                        kept = true;
+                    }
+                }
+            }
+            if !kept {
+                d.tmp_rel = None;
+                d.resume_from = 0;
+            }
+            d.status = "interrupted".into();
+            d.finished_at = Some(now);
+            let _ = core.db.update_download(&d);
+            core.audit.record(
+                "dl.interrupted",
+                Some(&d.app_id),
+                json!({
+                    "download_id": truncate_chars(&d.download_id, 8),
+                    "reason": "restart",
+                    "resumable": kept,
+                }),
+            );
+        }
+        // 超过 7 天的 .part 清理掉（避免永久占盘）；对应记录保留为不可续传。
+        let stale_before = now - 7 * 24 * 3600 * 1000;
+        for mut d in core
+            .db
+            .list_downloads_before(stale_before)
+            .unwrap_or_default()
+        {
+            if let Some(tmp) = d.tmp_rel.clone()
+                && let Ok(Some(g)) = core.db.get_dir_grant(&d.grant_id)
+            {
+                let args = json!({ "dir": g.grant_id, "rel": tmp });
+                if let Ok(t) =
+                    capability::resolve(std::slice::from_ref(&g), &core.data_root.root, &args)
+                {
+                    let _ = t.dir.remove_file(&tmp);
+                }
+            }
+            d.tmp_rel = None;
+            d.resume_from = 0;
+            let _ = core.db.update_download(&d);
+            core.audit.record(
+                "dl.expire",
+                Some(&d.app_id),
+                json!({ "download_id": truncate_chars(&d.download_id, 8) }),
+            );
+        }
         // 按 config.json 的期望同步一次注册表：exe 换过路径、值被清理工具删掉都能自愈。
         let autostart = sync_autostart(cfg.autostart);
         let panel_work = layout::primary_work_area()
@@ -636,6 +797,16 @@ impl Shell {
             sessions: HashMap::new(),
             hotkeys: HotkeyManager::new(),
             pending_pick: None,
+            downloads: HashMap::new(),
+            progress_seen: HashMap::new(),
+            progress_bytes: HashMap::new(),
+            progress_total: HashMap::new(),
+            progress_speed: HashMap::new(),
+            download_started: HashMap::new(),
+            pending_hosts: HashMap::new(),
+            pending_types: HashMap::new(),
+            net_rate: HashMap::new(),
+            host_denied: HashMap::new(),
             event_seen: HashMap::new(),
             pending: None,
             alert: None,
@@ -681,6 +852,55 @@ impl Shell {
                 path,
             } => self.on_dir_picked(&app_id, &call_id, path),
             UserEvent::Hotkey(id) => self.on_hotkey(id),
+            UserEvent::NetFetched {
+                app_id,
+                window_key,
+                call_id,
+                host,
+                path,
+                result,
+            } => self.on_net_fetched(&app_id, &window_key, &call_id, &host, &path, *result),
+            UserEvent::DownloadProgress {
+                app_id,
+                window_key,
+                download_id,
+                received,
+                total,
+            } => self.on_download_progress(&app_id, &window_key, &download_id, received, total),
+            UserEvent::DownloadDone {
+                app_id,
+                window_key,
+                call_id,
+                download_id,
+                result,
+            } => self.on_download_done(&app_id, &window_key, &call_id, &download_id, *result),
+            UserEvent::HostApproved {
+                app_id,
+                window_key,
+                call_id,
+                host,
+                port,
+                scheme,
+                approved,
+            } => self.on_host_approved(
+                &app_id,
+                &window_key,
+                &call_id,
+                &host,
+                port,
+                &scheme,
+                approved,
+            ),
+            UserEvent::TypeApproved {
+                app_id,
+                window_key,
+                call_id,
+                kind,
+                approved,
+            } => self.on_type_approved(&app_id, &window_key, &call_id, &kind, approved),
+            UserEvent::PageDownloadDenied { app_id, url } => {
+                self.on_page_download_denied(&app_id, &url)
+            }
         }
     }
 
@@ -1279,11 +1499,24 @@ impl Shell {
                         "origin": app.origin,
                         "start_url": app.start_url,
                         "declared_perms": app.declared_perms,
+                        "declared_hosts": app.declared_hosts,
                     },
                     "perms": perms,
                     "dirs": dirs,
                     "hotkeys": self.hotkeys_view(&app_id),
                     "windows": self.win_list(&app_id),
+                    "net_hosts": self.core.db.list_net_hosts(&app_id).map_err(ioe)?.iter().map(|h| json!({
+                        "host": h.host,
+                        "port": h.port,
+                        "scheme": h.scheme,
+                        "approved_at": h.approved_at,
+                    })).collect::<Vec<_>>(),
+                    "net_types": self.core.db.list_net_types(&app_id).map_err(ioe)?.iter().map(|t| json!({
+                        "kind": t.kind,
+                        "approved_at": t.approved_at,
+                    })).collect::<Vec<_>>(),
+                    "downloads": self.downloads_view(&app_id),
+                    "cache_bytes": self.cache_usage(&app_id),
                     "running": self.apps.contains_key(&app_id),
                 }))
             }
@@ -1428,6 +1661,7 @@ impl Shell {
                 self.sync_running_perms(&app_id);
                 self.close_app_overlays(&app_id, "perm-revoked");
                 self.hotkeys.unregister_app(&app_id);
+                self.cancel_app_downloads(&app_id);
                 Ok(json!({ "ok": true }))
             }
             "apps.add_dir" => {
@@ -1440,6 +1674,145 @@ impl Shell {
             "apps.remove_dir" => {
                 let grant_id = str_arg(args, "grant_id")?;
                 self.core.remove_dir_grant(&grant_id).map_err(ioe)?;
+                for h in self.downloads.values() {
+                    if h.grant_id == grant_id {
+                        h.stop.store(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "apps.net_revoke" => {
+                let app_id = str_arg(args, "app_id")?;
+                let host = str_arg(args, "host")?;
+                let port = args
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少 port"))?
+                    as u16;
+                let scheme = str_arg(args, "scheme")?;
+                self.core
+                    .db
+                    .remove_net_host(&app_id, &host, port, &scheme)
+                    .map_err(ioe)?;
+                self.core.audit.record(
+                    "net.host.revoke",
+                    Some(&app_id),
+                    json!({ "host": host, "port": port, "scheme": scheme }),
+                );
+                Ok(json!({ "ok": true }))
+            }
+            "apps.net_type_revoke" => {
+                let app_id = str_arg(args, "app_id")?;
+                let kind = str_arg(args, "kind")?;
+                self.core.db.remove_net_type(&app_id, &kind).map_err(ioe)?;
+                self.core
+                    .audit
+                    .record("net.type.revoke", Some(&app_id), json!({ "kind": kind }));
+                Ok(json!({ "ok": true }))
+            }
+            "apps.downloads" => {
+                let app_id = str_arg(args, "app_id")?;
+                Ok(json!({ "downloads": self.downloads_view(&app_id) }))
+            }
+            "apps.cache_usage" => {
+                let app_id = str_arg(args, "app_id")?;
+                Ok(json!({ "bytes": self.cache_usage(&app_id) }))
+            }
+            "apps.cache_clear" => {
+                let app_id = str_arg(args, "app_id")?;
+                let dir = self.app_cache_dir(&app_id);
+                if self.apps.contains_key(&app_id) {
+                    // 运行中：让 App 自己清，避免删掉正在读的文件。
+                    let meta = json!({ "from": "panel", "ts": util::now_ms() });
+                    let js = bridge::event_js("cache.clear", &json!({}), &meta);
+                    if let Some(a) = self.apps.get(&app_id) {
+                        let _ = a.webview.evaluate_script(&js);
+                    }
+                    for o in self.overlays.values().filter(|o| o.app_id == app_id) {
+                        let _ = o.webview.evaluate_script(&js);
+                    }
+                    return Ok(json!({ "ok": true, "deferred": true }));
+                }
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(CapError::new("EIO", format!("清理缓存失败：{e}"))),
+                }
+                self.core
+                    .audit
+                    .record("cache.clear", Some(&app_id), json!({ "by": "panel" }));
+                Ok(json!({ "ok": true, "deferred": false }))
+            }
+            "dl.reveal" => {
+                let app_id = str_arg(args, "app_id")?;
+                let download_id = str_arg(args, "download_id")?;
+                let d = self
+                    .core
+                    .db
+                    .get_download(&download_id)
+                    .map_err(ioe)?
+                    .ok_or_else(|| CapError::new("ENOENT", "下载记录不存在"))?;
+                if d.app_id != app_id {
+                    return Err(CapError::new("EPERM", "下载记录不属于该应用"));
+                }
+                let path = self
+                    .download_path(&d)
+                    .ok_or_else(|| CapError::new("ENOENT", "文件路径不可用"))?;
+                if !path.exists() {
+                    return Err(CapError::new("ENOENT", "文件已被删除"));
+                }
+                std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .spawn()
+                    .map_err(|e| CapError::new("EIO", format!("打开资源管理器失败：{e}")))?;
+                Ok(json!({ "ok": true }))
+            }
+            "dl.delete" => {
+                let app_id = str_arg(args, "app_id")?;
+                let download_id = str_arg(args, "download_id")?;
+                let d = self
+                    .core
+                    .db
+                    .get_download(&download_id)
+                    .map_err(ioe)?
+                    .ok_or_else(|| CapError::new("ENOENT", "下载记录不存在"))?;
+                if d.app_id != app_id {
+                    return Err(CapError::new("EPERM", "下载记录不属于该应用"));
+                }
+                if self.downloads.contains_key(&download_id) {
+                    self.downloads[&download_id]
+                        .stop
+                        .store(1, Ordering::Relaxed);
+                    return Ok(json!({ "ok": true, "cancelled": true }));
+                }
+                if let Some(path) = self.download_path(&d) {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(CapError::new("EIO", format!("删除文件失败：{e}")));
+                        }
+                    }
+                }
+                // 暂停 / 中断的下载：连同 `.part` 一起删掉。
+                if let Some(tmp) = d.tmp_rel.as_deref()
+                    && let Ok(Some(g)) = self.core.db.get_dir_grant(&d.grant_id)
+                {
+                    let args = json!({ "dir": g.grant_id, "rel": tmp });
+                    if let Ok(t) = capability::resolve(
+                        std::slice::from_ref(&g),
+                        &self.core.data_root.root,
+                        &args,
+                    ) {
+                        let _ = t.dir.remove_file(tmp);
+                    }
+                }
+                self.core.db.delete_download(&download_id).map_err(ioe)?;
+                self.core.audit.record(
+                    "dl.delete",
+                    Some(&app_id),
+                    json!({ "download_id": truncate_chars(&download_id, 8), "by": "panel" }),
+                );
                 Ok(json!({ "ok": true }))
             }
             "apps.check_update" => {
@@ -1671,7 +2044,7 @@ impl Shell {
                     self.apply_update(&app_id, p);
                     return;
                 }
-                let payload = manifest_payload(&p.manifest, &[], &[]);
+                let payload = manifest_payload(&p.manifest, &[], &[], &[], &[]);
                 self.pending = Some(PendingInstall {
                     manifest: p.manifest,
                     icon: p.icon,
@@ -1736,8 +2109,23 @@ impl Shell {
             .filter(|d| !p.manifest.declared_perms.contains(*d))
             .cloned()
             .collect();
+        // hosts 也属于权限面：新增/变更必须重新审批，否则一次静默更新就能扩大出网范围。
+        let hosts_added: Vec<String> = p
+            .manifest
+            .net_hosts
+            .iter()
+            .filter(|h| !rec.declared_hosts.contains(*h))
+            .cloned()
+            .collect();
+        let hosts_removed: Vec<String> = rec
+            .declared_hosts
+            .iter()
+            .filter(|h| !p.manifest.net_hosts.contains(*h))
+            .cloned()
+            .collect();
+        let hosts_changed = !hosts_added.is_empty() || !hosts_removed.is_empty();
 
-        if added.is_empty() {
+        if added.is_empty() && !hosts_changed {
             // 只是内容/权限收缩：按上限收敛即可，无需再审批。
             match self.core.update_manifest(app_id, &p.manifest, None) {
                 Ok(()) => {
@@ -1754,9 +2142,9 @@ impl Shell {
             return;
         }
 
-        // 新增了 manifest 未声明过的权限类型 → 必须重新审批（§15-3）。
+        // 新增权限类型或 hosts 变更 → 必须重新审批（§15-3）。
         let granted = self.core.db.list_grants(app_id).unwrap_or_default();
-        let payload = manifest_payload(&p.manifest, &added, &removed);
+        let payload = manifest_payload(&p.manifest, &added, &removed, &hosts_added, &hosts_removed);
         self.pending = Some(PendingInstall {
             manifest: p.manifest,
             icon: p.icon,
@@ -1916,6 +2304,14 @@ impl Shell {
             "hotkey.bind" => self.hotkey_bind(app_id, args).map(Some),
             "hotkey.list" => self.hotkey_list(app_id).map(Some),
             "hotkey.unbind" => self.hotkey_unbind(app_id, args).map(Some),
+            "net.fetch" => self.net_fetch(app_id, window_key, args, call_id),
+            "net.download" => self.net_download(app_id, window_key, args, call_id),
+            "net.download.cancel" => self.net_download_cancel(app_id, args).map(Some),
+            "net.download.pause" => self.net_download_pause(app_id, args).map(Some),
+            "net.download.status" => self.net_download_status(app_id, args).map(Some),
+            "net.download.list" => self.net_download_list(app_id).map(Some),
+            "net.hosts.request" => self.net_host_request(app_id, window_key, args, call_id),
+            "net.types.request" => self.net_type_request(app_id, window_key, args, call_id),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -1923,7 +2319,7 @@ impl Shell {
             Ok(Some(v)) => self.core.audit_bridge(app_id, cap, args, &Ok(v.clone())),
             Ok(None) => {
                 let mut detail = json!({ "cap": cap, "ok": true, "pending": true });
-                for key in ["dir", "rel", "slug", "mode"] {
+                for key in ["dir", "rel", "slug", "mode", "host", "port", "scheme"] {
                     if let Some(val) = args.get(key) {
                         detail[key] = val.clone();
                     }
@@ -2026,7 +2422,8 @@ impl Shell {
                 let anchor = args.get("anchor").and_then(|v| v.as_str());
                 let before = app.window.outer_position().ok().map(|p| (p.x, p.y));
                 let old_inner = app.window.inner_size();
-                app.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
+                app.window
+                    .set_inner_size(LogicalSize::new(w as f64, h as f64));
                 if let Some((ox, oy)) = before {
                     let scale = app.window.scale_factor();
                     let new_w = (w as f64 * scale).round() as i32;
@@ -2179,6 +2576,1173 @@ impl Shell {
         self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
     }
 
+    // ---------- v0.3：网络出口与下载 ----------
+
+    fn net_policy(&self, app_id: &str) -> Result<NetPolicy, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let rec = self
+            .core
+            .db
+            .get_app(app_id)
+            .map_err(eio)?
+            .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
+        let approved = self.core.db.list_net_hosts(app_id).map_err(eio)?;
+        Ok(NetPolicy::new(&rec.origin, &rec.declared_hosts, approved))
+    }
+
+    /// `net.fetch` 限速：每 App 20 次/秒（固定窗口）。
+    fn allow_net_rate(&mut self, app_id: &str) -> bool {
+        let now = Instant::now();
+        let slot = self.net_rate.entry(app_id.to_string()).or_insert((now, 0));
+        if now.duration_since(slot.0) >= Duration::from_secs(1) {
+            *slot = (now, 0);
+        }
+        slot.1 += 1;
+        slot.1 <= 20
+    }
+
+    fn net_fetch(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let url = str_arg(args, "url")?;
+        let method = args
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_ascii_uppercase();
+        if method != "GET" && method != "POST" {
+            return Err(CapError::new("EINVAL", "method 只支持 GET / POST"));
+        }
+        let headers = net::headers_from_value(args.get("headers"), method == "POST")?;
+        let body = args
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if method == "GET" && body.is_some() {
+            return Err(CapError::new("EINVAL", "GET 不接受 body"));
+        }
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(net::DEFAULT_FETCH_TIMEOUT_MS);
+        if !(1000..=net::MAX_FETCH_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(CapError::new(
+                "EINVAL",
+                format!("timeoutMs 须在 1000-{} 之间", net::MAX_FETCH_TIMEOUT_MS),
+            ));
+        }
+        let policy = self.net_policy(app_id)?;
+        let parsed = policy.check(&url, false)?;
+        if !self.allow_net_rate(app_id) {
+            return Err(CapError::new("EBUSY", "net.fetch 超过 20 次/秒"));
+        }
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let path = truncate_chars(parsed.path(), 40);
+        let spec = net::FetchSpec {
+            url,
+            method,
+            headers,
+            body,
+            timeout: Duration::from_millis(timeout_ms),
+        };
+        let proxy = self.proxy.clone();
+        let app = app_id.to_string();
+        let key = window_key.to_string();
+        let call = call_id.to_string();
+        std::thread::spawn(move || {
+            let result = net::fetch_text(&policy, &spec).map(|o| {
+                let headers: serde_json::Map<String, Value> = o
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                json!({
+                    "status": o.status,
+                    "headers": headers,
+                    "body": o.body,
+                    "encoding": "utf8",
+                })
+            });
+            let _ = proxy.send_event(UserEvent::NetFetched {
+                app_id: app,
+                window_key: key,
+                call_id: call,
+                host,
+                path,
+                result: Box::new(result),
+            });
+        });
+        Ok(None)
+    }
+
+    fn net_download(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let url = str_arg(args, "url")?;
+        let dir = str_arg(args, "dir")?;
+        let rel = str_arg(args, "rel")?;
+        net::validate_download_rel(&rel)?;
+        let headers = net::headers_from_value(args.get("headers"), false)?;
+        let overwrite = match args
+            .get("overwrite")
+            .and_then(|v| v.as_str())
+            .unwrap_or("never")
+        {
+            "never" => Overwrite::Never,
+            "replace" => Overwrite::Replace,
+            other => {
+                return Err(CapError::new(
+                    "EINVAL",
+                    format!("overwrite 只能是 never / replace：{other}"),
+                ));
+            }
+        };
+        let max_bytes = match args.get("maxBytes") {
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| CapError::new("EINVAL", "maxBytes 必须是非负整数"))?,
+            ),
+            None => None,
+        };
+        if let Some(m) = max_bytes
+            && m == 0
+        {
+            return Err(CapError::new("EINVAL", "maxBytes 不能为 0"));
+        }
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(net::DEFAULT_DOWNLOAD_TIMEOUT_MS);
+        if !(60_000..=net::MAX_DOWNLOAD_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(CapError::new(
+                "EINVAL",
+                format!("timeoutMs 须在 60000-{} 之间", net::MAX_DOWNLOAD_TIMEOUT_MS),
+            ));
+        }
+        let expected = match args.get("expected") {
+            None => None,
+            Some(v) => {
+                let obj = v
+                    .as_object()
+                    .ok_or_else(|| CapError::new("EINVAL", "expected 必须是对象"))?;
+                let size = match obj.get("size") {
+                    Some(s) => Some(
+                        s.as_u64()
+                            .ok_or_else(|| CapError::new("EINVAL", "expected.size 非法"))?,
+                    ),
+                    None => None,
+                };
+                let sha256 = match obj.get("sha256").and_then(|s| s.as_str()) {
+                    Some(s) => Some(normalize_sha256(s)?),
+                    None => None,
+                };
+                let mime = obj
+                    .get("mime")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+                Some(Expected { size, sha256, mime })
+            }
+        };
+
+        // 目标 grant 现查：必须是本 App 的、rw 的。
+        let grant = self
+            .core
+            .db
+            .get_dir_grant(&dir)
+            .map_err(eio)?
+            .ok_or_else(|| CapError::new("EPERM", "未授权目录"))?;
+        if grant.app_id != app_id {
+            return Err(CapError::new("EPERM", "目录授权不属于该应用"));
+        }
+        if grant.mode != "rw" {
+            return Err(CapError::new("EROFS", "目标目录是只读授权"));
+        }
+        if self
+            .downloads
+            .values()
+            .any(|h| h.app_id == app_id && h.grant_id == dir && h.rel == rel)
+        {
+            return Err(CapError::new("EBUSY", "同一目标已有进行中的下载"));
+        }
+        if self
+            .downloads
+            .values()
+            .filter(|h| h.app_id == app_id)
+            .count()
+            >= 2
+        {
+            return Err(CapError::new("EBUSY", "每个应用最多 2 个并发下载"));
+        }
+        if self.downloads.len() >= 8 {
+            return Err(CapError::new("EBUSY", "全局最多 8 个并发下载"));
+        }
+
+        let resume = args
+            .get("resume")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let threads = args
+            .get("threads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4)
+            .clamp(1, 8) as usize;
+
+        let policy = self.net_policy(app_id)?;
+        let parsed = policy.check(&url, false)?;
+        let url_host = parsed.host_str().unwrap_or("").to_string();
+        let url_path = truncate_chars(parsed.path(), 120);
+
+        // 续传候选：同一 App、同一 grant、同一目标，且 .part 还在。
+        let download_id = util::new_token();
+        let mut resume_from = 0u64;
+        let mut expected_total = None;
+        let mut tmp_rel = String::new();
+        if resume {
+            if let Some(old) = self
+                .core
+                .db
+                .find_resumable_download(app_id, &dir, &rel)
+                .map_err(eio)?
+            {
+                if old.url_host == url_host && old.url_path == url_path {
+                    if let Some(old_tmp) = old.tmp_rel.as_deref() {
+                        let args = json!({ "dir": dir, "rel": old_tmp });
+                        if let Ok(t) = capability::resolve(
+                            std::slice::from_ref(&grant),
+                            &self.core.data_root.root,
+                            &args,
+                        ) {
+                            if let Ok(meta) = t.dir.metadata(old_tmp)
+                                && meta.is_file()
+                                && meta.len() > 0
+                            {
+                                resume_from = meta.len();
+                                expected_total = old.total_size.map(|v| v as u64);
+                                tmp_rel = old_tmp.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tmp_rel.is_empty() {
+            tmp_rel = format!("{rel}.part-{}", &download_id[..16.min(download_id.len())]);
+        }
+        let now = util::now_ms();
+
+        let row = DownloadRecord {
+            download_id: download_id.clone(),
+            app_id: app_id.to_string(),
+            grant_id: dir.clone(),
+            rel_path: rel.clone(),
+            tmp_rel: Some(tmp_rel.clone()),
+            url_host: url_host.clone(),
+            url_path: url_path.clone(),
+            status: "running".into(),
+            kind: None,
+            mime: None,
+            size: None,
+            sha256: None,
+            error: None,
+            resume_from: resume_from as i64,
+            total_size: expected_total.map(|v| v as i64),
+            etag: None,
+            last_modified: None,
+            created_at: now,
+            finished_at: None,
+        };
+        self.core.db.insert_download(&row).map_err(eio)?;
+        self.core.audit.record(
+            "dl.start",
+            Some(app_id),
+            json!({
+                "download_id": truncate_chars(&download_id, 8),
+                "host": url_host,
+                "path": url_path,
+                "grant_id": dir,
+                "rel": truncate_chars(&rel, 120),
+                "declared_size": max_bytes,
+                "resume_from": resume_from,
+                "threads": if resume_from > 0 { 1 } else { threads },
+            }),
+        );
+
+        let stop = Arc::new(AtomicU8::new(0));
+        self.download_started
+            .insert(download_id.clone(), Instant::now());
+        self.downloads.insert(
+            download_id.clone(),
+            DownloadHandle {
+                app_id: app_id.to_string(),
+                grant_id: dir.clone(),
+                rel: rel.clone(),
+                stop: stop.clone(),
+            },
+        );
+        let approved_types = self
+            .core
+            .db
+            .list_net_types(app_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.kind)
+            .collect::<Vec<_>>();
+        let spec = DownloadSpec {
+            grant,
+            data_root: self.core.data_root.root.clone(),
+            rel,
+            url,
+            headers,
+            expected,
+            overwrite,
+            max_bytes,
+            timeout: Duration::from_millis(timeout_ms),
+            resume_from,
+            expected_total,
+            threads: if resume_from > 0 { 1 } else { threads },
+            approved_types,
+            tmp_rel,
+        };
+        let proxy = self.proxy.clone();
+        let app = app_id.to_string();
+        let key = window_key.to_string();
+        let call = call_id.to_string();
+        let dlid = download_id.clone();
+        std::thread::spawn(move || {
+            let mut on_progress = {
+                let proxy = proxy.clone();
+                let app = app.clone();
+                let key = key.clone();
+                let dlid = dlid.clone();
+                move |received: u64, total: u64| {
+                    let _ = proxy.send_event(UserEvent::DownloadProgress {
+                        app_id: app.clone(),
+                        window_key: key.clone(),
+                        download_id: dlid.clone(),
+                        received,
+                        total,
+                    });
+                }
+            };
+            let result = net::run_download(&spec, &policy, &stop, &mut on_progress);
+            let _ = proxy.send_event(UserEvent::DownloadDone {
+                app_id: app,
+                window_key: key,
+                call_id: call,
+                download_id: dlid,
+                result: Box::new(result),
+            });
+        });
+
+        // 告诉页面 download_id（promise 要等下载结束才回包）。
+        self.emit_download_event(
+            app_id,
+            window_key,
+            &download_id,
+            "start",
+            resume_from,
+            expected_total.unwrap_or(0),
+            None,
+        );
+        Ok(None)
+    }
+
+    fn net_download_cancel(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let id = str_arg(args, "download_id")?;
+        if let Some(h) = self.downloads.get(&id) {
+            if h.app_id != app_id {
+                return Ok(json!({ "ok": true, "cancelled": false }));
+            }
+            h.stop.store(1, Ordering::Relaxed);
+            return Ok(json!({ "ok": true, "cancelled": true }));
+        }
+        Ok(json!({ "ok": true, "cancelled": false }))
+    }
+
+    /// 暂停下载：保留 `.part`，App 之后可用 `net.download { resume: true }` 续传。
+    fn net_download_pause(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let id = str_arg(args, "download_id")?;
+        if let Some(h) = self.downloads.get(&id) {
+            if h.app_id != app_id {
+                return Ok(json!({ "ok": true, "paused": false }));
+            }
+            h.stop.store(2, Ordering::Relaxed);
+            return Ok(json!({ "ok": true, "paused": true }));
+        }
+        Ok(json!({ "ok": true, "paused": false }))
+    }
+
+    /// 单条下载的进度快照（供 App 轮询 / 恢复界面）。
+    fn net_download_status(&self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let id = str_arg(args, "download_id")?;
+        let row = self
+            .core
+            .db
+            .get_download(&id)
+            .map_err(eio)?
+            .ok_or_else(|| CapError::new("ENOENT", "下载不存在"))?;
+        if row.app_id != app_id {
+            return Err(CapError::new("EPERM", "下载不属于该应用"));
+        }
+        let running = self.downloads.contains_key(&id);
+        let state = if running {
+            "running".to_string()
+        } else {
+            row.status.clone()
+        };
+        let received = if running {
+            self.progress_bytes.get(&id).copied().unwrap_or(0)
+        } else {
+            row.size.unwrap_or_else(|| row.resume_from.max(0)).max(0) as u64
+        };
+        let total = self
+            .progress_total
+            .get(&id)
+            .copied()
+            .or(row.total_size.map(|v| v as u64))
+            .unwrap_or(0);
+        let speed_bps = self.progress_speed.get(&id).copied().unwrap_or(0);
+        Ok(json!({
+            "download_id": id,
+            "state": state,
+            "received": received,
+            "total": total,
+            "speed_bps": speed_bps,
+            "resumable": matches!(state.as_str(), "paused" | "interrupted") && row.tmp_rel.is_some(),
+            "rel": row.rel_path,
+            "host": row.url_host,
+            "kind": row.kind,
+            "mime": row.mime,
+            "error": row.error,
+            "resume_from": row.resume_from,
+            "created_at": row.created_at,
+        }))
+    }
+
+    /// 当前 App 的下载列表（运行中 + 可续传的暂停/中断记录）。
+    fn net_download_list(&self, app_id: &str) -> Result<Value, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let mut out: Vec<Value> = Vec::new();
+        let mut active: HashSet<String> = HashSet::new();
+        for (id, h) in &self.downloads {
+            if h.app_id != app_id {
+                continue;
+            }
+            active.insert(id.clone());
+            let total = self.progress_total.get(id).copied().unwrap_or(0);
+            out.push(json!({
+                "download_id": id,
+                "state": "running",
+                "rel": h.rel,
+                "received": self.progress_bytes.get(id).copied().unwrap_or(0),
+                "total": total,
+                "speed_bps": self.progress_speed.get(id).copied().unwrap_or(0),
+                "resumable": false,
+            }));
+        }
+        for d in self.core.db.list_downloads(app_id, 20).map_err(eio)? {
+            if active.contains(&d.download_id) {
+                continue;
+            }
+            if !matches!(d.status.as_str(), "paused" | "interrupted") {
+                continue;
+            }
+            out.push(json!({
+                "download_id": d.download_id,
+                "state": d.status,
+                "rel": d.rel_path,
+                "received": d.resume_from.max(0) as u64,
+                "total": d.total_size.unwrap_or(0).max(0) as u64,
+                "speed_bps": 0,
+                "resumable": d.tmp_rel.is_some(),
+            }));
+        }
+        Ok(json!({ "downloads": out }))
+    }
+
+    /// 申请下载一个额外类型：`archive` / `other` / `*`（`*` = 任意非可执行文件）。
+    fn net_type_request(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        if !self
+            .core
+            .db
+            .has_grant(app_id, "net.download")
+            .map_err(eio)?
+        {
+            return Err(CapError::new("EPERM", "需要先获得 net.download 权限"));
+        }
+        let kind = str_arg(args, "type")?.to_ascii_lowercase();
+        if !matches!(kind.as_str(), "archive" | "other" | "*") {
+            return Err(CapError::new(
+                "EINVAL",
+                "type 只能是 archive / other / *（音频/视频/图片/PDF/文本默认可用）",
+            ));
+        }
+        let kinds = self.core.db.list_net_types(app_id).map_err(eio)?;
+        if kinds.iter().any(|t| t.kind == kind || t.kind == "*") {
+            return Ok(Some(
+                json!({ "approved": true, "kind": kind, "reused": true }),
+            ));
+        }
+        if self.pending_types.contains_key(app_id) {
+            return Err(CapError::new("EBUSY", "已有待确认的类型申请"));
+        }
+        let app_name = self
+            .core
+            .db
+            .get_app(app_id)
+            .map_err(eio)?
+            .map(|a| a.name)
+            .unwrap_or_else(|| app_id.to_string());
+        let proxy = self.proxy.clone();
+        let app = app_id.to_string();
+        let key = window_key.to_string();
+        let call = call_id.to_string();
+        let th_kind = kind.clone();
+        std::thread::spawn(move || {
+            let what = match th_kind.as_str() {
+                "*" => "任意非可执行文件（压缩包、文档、其它二进制）".to_string(),
+                "archive" => "压缩包（zip / rar / 7z / tar / gz…）".to_string(),
+                _ => "其它非可执行文件（未知二进制 / 文档 / 数据库等）".to_string(),
+            };
+            let desc = format!(
+                "应用「{app_name}」申请下载：\n\n    {what}\n\n\
+                 可执行文件、脚本、HTML/SVG 等活动内容始终被拒绝，即使批准了该类型。\n\
+                 批准后可在 XShell 面板中随时撤销。"
+            );
+            let approved = matches!(
+                rfd::MessageDialog::new()
+                    .set_title("XShell 下载类型确认")
+                    .set_description(desc)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .show(),
+                rfd::MessageDialogResult::Yes
+            );
+            let _ = proxy.send_event(UserEvent::TypeApproved {
+                app_id: app,
+                window_key: key,
+                call_id: call,
+                kind: th_kind,
+                approved,
+            });
+        });
+        self.pending_types.insert(
+            app_id.to_string(),
+            PendingTypeReq {
+                app_id: app_id.to_string(),
+                window_key: window_key.to_string(),
+                call_id: call_id.to_string(),
+                kind,
+            },
+        );
+        Ok(None)
+    }
+
+    fn on_type_approved(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        kind: &str,
+        approved: bool,
+    ) {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let Some(p) = self.pending_types.remove(app_id) else {
+            return;
+        };
+        if p.call_id != call_id
+            || p.window_key != window_key
+            || p.app_id != app_id
+            || p.kind != kind
+        {
+            self.pending_types.insert(app_id.to_string(), p);
+            return;
+        }
+        let result: Result<Value, CapError> = if approved {
+            match self.core.db.upsert_net_type(app_id, kind) {
+                Ok(()) => {
+                    self.core.audit.record(
+                        "net.type.approve",
+                        Some(app_id),
+                        json!({ "kind": kind }),
+                    );
+                    Ok(json!({ "approved": true, "kind": kind }))
+                }
+                Err(e) => Err(eio(e)),
+            }
+        } else {
+            self.core
+                .audit
+                .record("net.type.deny", Some(app_id), json!({ "kind": kind }));
+            Ok(json!({ "approved": false, "kind": kind }))
+        };
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    fn net_host_request(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let granted = self.core.db.list_grants(app_id).map_err(eio)?;
+        if !granted
+            .iter()
+            .any(|p| p == "net.fetch" || p == "net.download")
+        {
+            return Err(CapError::new(
+                "EPERM",
+                "需要先获得 net.fetch 或 net.download 权限",
+            ));
+        }
+        let raw_host = str_arg(args, "host")?;
+        let host = net::normalize_net_host(&raw_host).map_err(|e| CapError::new("EINVAL", e))?;
+        let scheme = args
+            .get("scheme")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https")
+            .to_ascii_lowercase();
+        if scheme != "https" && scheme != "http" {
+            return Err(CapError::new("EINVAL", "scheme 只能是 https / http"));
+        }
+        let port = match args.get("port").and_then(|v| v.as_u64()) {
+            Some(p) if (1..=65535).contains(&p) => p as u16,
+            Some(_) => return Err(CapError::new("EINVAL", "port 非法")),
+            None => {
+                if scheme == "https" {
+                    443
+                } else {
+                    80
+                }
+            }
+        };
+        let count = self.core.db.count_net_hosts(app_id).map_err(eio)?;
+        // 已批准 → 直接返回，不弹框。
+        let exists = self
+            .core
+            .db
+            .list_net_hosts(app_id)
+            .map_err(eio)?
+            .iter()
+            .any(|h| h.host == host && h.port == port && h.scheme == scheme);
+        if exists {
+            return Ok(Some(json!({
+                "approved": true,
+                "host": host,
+                "port": port,
+                "scheme": scheme,
+                "reused": true,
+            })));
+        }
+        // 用户刚拒绝过同一主机：5 分钟内不再弹框（避免骚扰）。
+        if let Some(at) = self
+            .host_denied
+            .get(&host_key(app_id, &host, port, &scheme))
+            && at.elapsed() < Duration::from_secs(300)
+        {
+            return Err(CapError::new("EPERM", "该主机刚被拒绝，请 5 分钟后再试")
+                .with_data(json!({ "reason": "denied", "host": host })));
+        }
+        if count >= net::MAX_APPROVED_HOSTS {
+            return Err(CapError::new(
+                "ETOOLARGE",
+                format!("每个应用最多批准 {} 个主机", net::MAX_APPROVED_HOSTS),
+            ));
+        }
+        if self.pending_hosts.contains_key(app_id) {
+            return Err(CapError::new("EBUSY", "已有待确认的主机请求"));
+        }
+        let app_name = self
+            .core
+            .db
+            .get_app(app_id)
+            .map_err(eio)?
+            .map(|a| a.name)
+            .unwrap_or_else(|| app_id.to_string());
+        let proxy = self.proxy.clone();
+        let app = app_id.to_string();
+        let key = window_key.to_string();
+        let call = call_id.to_string();
+        let th_host = host.clone();
+        let th_scheme = scheme.clone();
+        std::thread::spawn(move || {
+            let mut desc = format!(
+                "应用「{app_name}」请求访问网络主机：\n\n    {th_scheme}://{th_host}:{port}\n\n"
+            );
+            if th_scheme == "http" {
+                desc.push_str("⚠ 该连接为明文传输（http），内容可能被链路上的第三方看到。\n\n");
+            }
+            if th_host.parse::<std::net::IpAddr>().is_ok() {
+                desc.push_str("⚠ 这是一个 IP 直连地址（不是域名）。\n\n");
+            }
+            desc.push_str("仅当你信任该地址时才允许。批准后可在 XShell 面板中随时撤销。");
+            let approved = matches!(
+                rfd::MessageDialog::new()
+                    .set_title("XShell 网络访问确认")
+                    .set_description(desc)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .show(),
+                rfd::MessageDialogResult::Yes
+            );
+            let _ = proxy.send_event(UserEvent::HostApproved {
+                app_id: app,
+                window_key: key,
+                call_id: call,
+                host: th_host,
+                port,
+                scheme: th_scheme,
+                approved,
+            });
+        });
+        self.pending_hosts.insert(
+            app_id.to_string(),
+            PendingHostReq {
+                app_id: app_id.to_string(),
+                window_key: window_key.to_string(),
+                call_id: call_id.to_string(),
+                host,
+                port,
+                scheme,
+            },
+        );
+        Ok(None)
+    }
+
+    fn on_net_fetched(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        host: &str,
+        path: &str,
+        result: Result<Value, CapError>,
+    ) {
+        let detail = match &result {
+            Ok(v) => json!({
+                "host": host,
+                "path": path,
+                "status": v.get("status"),
+                "bytes": v.get("body").and_then(|b| b.as_str()).map(|s| s.len()).unwrap_or(0),
+            }),
+            Err(e) => json!({ "host": host, "path": path, "code": e.code }),
+        };
+        self.core.audit.record("net.fetch", Some(app_id), detail);
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_download_event(
+        &self,
+        app_id: &str,
+        window_key: &str,
+        download_id: &str,
+        phase: &str,
+        received: u64,
+        total: u64,
+        error: Option<&CapError>,
+    ) {
+        let mut data = json!({
+            "id": download_id,
+            "phase": phase,
+            "received": received,
+            "total": total,
+            "speed_bps": self.progress_speed.get(download_id).copied().unwrap_or(0),
+        });
+        if let Some(e) = error {
+            data["error"] = json!({ "code": e.code, "message": e.msg, "data": e.data });
+        }
+        let meta = json!({ "from": window_key, "ts": util::now_ms() });
+        let js = bridge::event_js("download", &data, &meta);
+        if let Some(wv) = self.window_webview(app_id, window_key) {
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    fn on_download_progress(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        download_id: &str,
+        received: u64,
+        total: u64,
+    ) {
+        self.progress_bytes
+            .insert(download_id.to_string(), received);
+        let prev_total = self.progress_total.insert(download_id.to_string(), total);
+        if let Some(start) = self.download_started.get(download_id) {
+            let ms = start.elapsed().as_millis().max(1) as u64;
+            self.progress_speed
+                .insert(download_id.to_string(), received.saturating_mul(1000) / ms);
+        }
+        // 总大小第一次拿到时回填到记录（续传校验 + 面板展示）。
+        if total > 0 && prev_total != Some(total) {
+            if let Ok(Some(mut r)) = self.core.db.get_download(download_id) {
+                if r.total_size != Some(total as i64) {
+                    r.total_size = Some(total as i64);
+                    let _ = self.core.db.update_download(&r);
+                }
+            }
+        }
+        let now = Instant::now();
+        if let Some(last) = self.progress_seen.get(download_id) {
+            if now.duration_since(*last) < Duration::from_millis(200) {
+                return;
+            }
+        }
+        self.progress_seen.insert(download_id.to_string(), now);
+        self.emit_download_event(
+            app_id,
+            window_key,
+            download_id,
+            "progress",
+            received,
+            total,
+            None,
+        );
+    }
+
+    fn on_download_done(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        download_id: &str,
+        result: Result<net::DownloadOutcome, CapError>,
+    ) {
+        self.downloads.remove(download_id);
+        self.progress_seen.remove(download_id);
+        self.progress_speed.remove(download_id);
+        self.progress_total.remove(download_id);
+        self.download_started.remove(download_id);
+        let received = self.progress_bytes.remove(download_id).unwrap_or(0);
+        let row = self.core.db.get_download(download_id).ok().flatten();
+        let grant_id = row.as_ref().map(|r| r.grant_id.clone());
+        let (host, path, rel) = row
+            .as_ref()
+            .map(|r| (r.url_host.clone(), r.url_path.clone(), r.rel_path.clone()))
+            .unwrap_or_default();
+        let now = util::now_ms();
+
+        match &result {
+            Ok(out) => {
+                if let Some(mut r) = row {
+                    r.rel_path = out.rel.clone();
+                    r.tmp_rel = None;
+                    r.status = "done".into();
+                    r.kind = Some(out.kind.to_string());
+                    r.mime = Some(out.mime.to_string());
+                    r.size = Some(out.size as i64);
+                    r.sha256 = Some(out.sha256.clone());
+                    r.total_size = Some(out.total_size as i64);
+                    r.etag = out.etag.clone();
+                    r.last_modified = out.last_modified.clone();
+                    r.finished_at = Some(now);
+                    let _ = self.core.db.update_download(&r);
+                }
+                self.core.audit.record(
+                    "dl.done",
+                    Some(app_id),
+                    json!({
+                        "download_id": truncate_chars(download_id, 8),
+                        "host": host,
+                        "path": path,
+                        "rel": truncate_chars(&out.rel, 120),
+                        "size": out.size,
+                        "kind": out.kind,
+                        "mime": out.mime,
+                        "sha256": truncate_chars(&out.sha256, 16),
+                        "mime_mismatch": out.mime_mismatch,
+                        "resumed": out.resumed,
+                        "threads": out.threads,
+                        "elapsed_ms": out.elapsed_ms,
+                    }),
+                );
+                let payload = json!({
+                    "download_id": download_id,
+                    "dir": grant_id,
+                    "rel": out.rel,
+                    "size": out.size,
+                    "total_size": out.total_size,
+                    "mime": out.mime,
+                    "kind": out.kind,
+                    "sha256": out.sha256,
+                    "etag": out.etag,
+                    "last_modified": out.last_modified,
+                    "resumed": out.resumed,
+                    "threads": out.threads,
+                    "elapsed_ms": out.elapsed_ms,
+                });
+                self.resolve_window(app_id, window_key, call_id, &Ok(payload));
+                self.emit_download_event(
+                    app_id,
+                    window_key,
+                    download_id,
+                    "done",
+                    received,
+                    out.total_size,
+                    None,
+                );
+            }
+            Err(err) => {
+                let paused = err
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("paused"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let resume_from = err
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("resume_from"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(received);
+                let cancelled = err.code == "ECANCELED" && !paused;
+                if let Some(mut r) = row {
+                    r.status = if paused {
+                        "paused".to_string()
+                    } else if cancelled {
+                        "cancelled".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
+                    r.error = Some(format!("{}: {}", err.code, err.msg));
+                    r.finished_at = Some(now);
+                    if paused {
+                        // 保留 .part，记录续传起点；App 之后用 resume:true 继续。
+                        r.resume_from = resume_from as i64;
+                    } else {
+                        r.tmp_rel = None;
+                    }
+                    let _ = self.core.db.update_download(&r);
+                }
+                if paused {
+                    self.core.audit.record(
+                        "dl.pause",
+                        Some(app_id),
+                        json!({
+                            "download_id": truncate_chars(download_id, 8),
+                            "resume_from": resume_from,
+                        }),
+                    );
+                } else if cancelled {
+                    self.core.audit.record(
+                        "dl.cancel",
+                        Some(app_id),
+                        json!({
+                            "download_id": truncate_chars(download_id, 8),
+                            "reason": "app",
+                            "bytes": received,
+                        }),
+                    );
+                } else {
+                    self.core.audit.record(
+                        "dl.deny",
+                        Some(app_id),
+                        json!({
+                            "download_id": truncate_chars(download_id, 8),
+                            "host": host,
+                            "path": path,
+                            "rel": truncate_chars(&rel, 120),
+                            "code": err.code,
+                            "reason": err.data.as_ref().and_then(|d| d.get("reason")).cloned(),
+                        }),
+                    );
+                }
+                self.emit_download_event(
+                    app_id,
+                    window_key,
+                    download_id,
+                    if paused {
+                        "pause"
+                    } else if cancelled {
+                        "cancel"
+                    } else {
+                        "error"
+                    },
+                    resume_from,
+                    0,
+                    Some(err),
+                );
+                self.resolve_window(app_id, window_key, call_id, &Err(err.clone()));
+            }
+        }
+        self.push_panel("window.xshellPanel && window.xshellPanel.onDownloads && window.xshellPanel.onDownloads();");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_host_approved(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        host: &str,
+        port: u16,
+        scheme: &str,
+        approved: bool,
+    ) {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let Some(p) = self.pending_hosts.remove(app_id) else {
+            return;
+        };
+        if p.call_id != call_id
+            || p.window_key != window_key
+            || p.app_id != app_id
+            || p.host != host
+            || p.port != port
+            || p.scheme != scheme
+        {
+            self.pending_hosts.insert(app_id.to_string(), p);
+            return;
+        }
+        let result: Result<Value, CapError> = if approved {
+            let h = crate::model::NetHost {
+                app_id: app_id.to_string(),
+                host: host.to_string(),
+                port,
+                scheme: scheme.to_string(),
+                approved_at: util::now_ms(),
+            };
+            match self.core.db.upsert_net_host(&h) {
+                Ok(()) => {
+                    self.core.audit.record(
+                        "net.host.approve",
+                        Some(app_id),
+                        json!({ "host": host, "port": port, "scheme": scheme }),
+                    );
+                    Ok(json!({ "approved": true, "host": host, "port": port, "scheme": scheme }))
+                }
+                Err(e) => Err(eio(e)),
+            }
+        } else {
+            self.core.audit.record(
+                "net.host.deny",
+                Some(app_id),
+                json!({ "host": host, "port": port, "scheme": scheme }),
+            );
+            self.host_denied
+                .insert(host_key(app_id, host, port, scheme), Instant::now());
+            Ok(json!({ "approved": false }))
+        };
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    fn on_page_download_denied(&mut self, app_id: &str, url: &str) {
+        let (host, path) = match url::Url::parse(url) {
+            Ok(u) => (
+                u.host_str().unwrap_or(u.scheme()).to_string(),
+                truncate_chars(u.path(), 40),
+            ),
+            Err(_) => (String::new(), truncate_chars(url, 40)),
+        };
+        self.core.audit.record(
+            "page.download.denied",
+            Some(app_id),
+            json!({ "host": host, "path": path }),
+        );
+    }
+
+    fn cancel_app_downloads(&mut self, app_id: &str) {
+        for h in self.downloads.values() {
+            if h.app_id == app_id {
+                h.stop.store(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn downloads_view(&self, app_id: &str) -> Value {
+        let mut out = Vec::new();
+        for d in self.core.db.list_downloads(app_id, 50).unwrap_or_default() {
+            out.push(json!({
+                "download_id": d.download_id,
+                "rel_path": d.rel_path,
+                "host": d.url_host,
+                "path": d.url_path,
+                "status": d.status,
+                "kind": d.kind,
+                "mime": d.mime,
+                "size": d.size,
+                "total": d.total_size,
+                "received": self
+                    .progress_bytes
+                    .get(&d.download_id)
+                    .copied()
+                    .or(d.size.map(|v| v as u64))
+                    .unwrap_or(d.resume_from.max(0) as u64),
+                "resume_from": d.resume_from,
+                "resumable": matches!(d.status.as_str(), "paused" | "interrupted")
+                    && d.tmp_rel.is_some(),
+                "sha8": d.sha256.as_deref().map(|s| truncate_chars(s, 8)),
+                "created_at": d.created_at,
+                "error": d.error,
+            }));
+        }
+        Value::Array(out)
+    }
+
+    fn download_path(&self, d: &DownloadRecord) -> Option<PathBuf> {
+        let grant = self.core.db.get_dir_grant(&d.grant_id).ok()??;
+        if grant.is_external() {
+            grant
+                .host_root
+                .as_ref()
+                .map(|p| PathBuf::from(p).join(&d.rel_path))
+        } else {
+            Some(
+                self.core
+                    .data_root
+                    .root
+                    .join(&grant.rel_path)
+                    .join(&d.rel_path),
+            )
+        }
+    }
+
+    fn app_cache_dir(&self, app_id: &str) -> PathBuf {
+        self.core.data_root.app_data_dir(app_id).join("cache")
+    }
+
+    fn cache_usage(&self, app_id: &str) -> u64 {
+        fn walk(dir: &std::path::Path, depth: usize) -> u64 {
+            if depth > 12 {
+                return 0;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            let mut total = 0;
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => total += walk(&p, depth + 1),
+                    Ok(t) if t.is_file() => total += e.metadata().map(|m| m.len()).unwrap_or(0),
+                    _ => {}
+                }
+            }
+            total
+        }
+        walk(&self.app_cache_dir(app_id), 0)
+    }
+
     // ---------- R5：事件通道 ----------
 
     fn ev_publish(
@@ -2316,6 +3880,8 @@ impl Shell {
         let nav_proxy = self.proxy.clone();
         let nav_app = app_id.to_string();
         let nav_origin = rec.origin.clone();
+        let dl_proxy = self.proxy.clone();
+        let dl_app = app_id.to_string();
 
         let Some(a) = self.apps.get_mut(app_id) else {
             return Err(CapError::new("ENOENT", "主窗口未打开"));
@@ -2346,6 +3912,13 @@ impl Shell {
                     });
                     false
                 }
+            },
+            move |url, _path| {
+                let _ = dl_proxy.send_event(UserEvent::PageDownloadDenied {
+                    app_id: dl_app.clone(),
+                    url,
+                });
+                false
             },
         )
         .map_err(|e| CapError::new("EIO", e))?;
@@ -2864,6 +4437,9 @@ impl Shell {
         match perm {
             "win.overlay" => self.close_app_overlays(app_id, "perm-revoked"),
             "hotkey.global" => self.hotkeys.unregister_app(app_id),
+            "net.fetch" | "net.download" => self.cancel_app_downloads(app_id),
+            // 目录授权被撤 → 写向该目录的下载一并取消（保守：取消该 App 全部下载）。
+            "fs.dir.request" | "fs.dir.external" => self.cancel_app_downloads(app_id),
             _ => {}
         }
     }
@@ -2879,6 +4455,25 @@ impl Shell {
         if let Ok(g) = self.core.granted(app_id) {
             if let Ok(mut p) = w.perms.write() {
                 *p = g;
+            }
+        }
+        // 权限/目录变化后，目标 grant 已失效的下载立刻取消（实时生效）。
+        let mut stale = Vec::new();
+        for (id, h) in &self.downloads {
+            if h.app_id != app_id {
+                continue;
+            }
+            let alive = matches!(
+                self.core.db.get_dir_grant(&h.grant_id),
+                Ok(Some(g)) if g.app_id == app_id
+            );
+            if !alive {
+                stale.push(id.clone());
+            }
+        }
+        for id in stale {
+            if let Some(h) = self.downloads.get(&id) {
+                h.stop.store(1, Ordering::Relaxed);
             }
         }
     }
@@ -2995,6 +4590,18 @@ impl Shell {
                 }
             })
             .with_permission_handler(move |kind| permission_decision(kind, &perms_for_handler))
+            .with_download_started_handler({
+                let dl_proxy = self.proxy.clone();
+                let dl_app = app_id.to_string();
+                move |url, _path| {
+                    let _ = dl_proxy.send_event(UserEvent::PageDownloadDenied {
+                        app_id: dl_app.clone(),
+                        url,
+                    });
+                    // 页面自发下载一律拒绝：只留 net.download 这一条可审计的路。
+                    false
+                }
+            })
             .with_ipc_handler(move |req| {
                 let _ = ipc_proxy.send_event(UserEvent::AppIpc {
                     app_id: ipc_app.clone(),
@@ -3047,6 +4654,11 @@ impl Shell {
             // R4/R10/R3：主窗口关闭 = 该 App 的浮层、热键、媒体句柄一起收掉。
             self.close_app_overlays(app_id, "main-closed");
             self.hotkeys.unregister_app(app_id);
+            self.cancel_app_downloads(app_id);
+            self.net_rate.remove(app_id);
+            self.pending_hosts.remove(app_id);
+            let prefix = format!("{app_id}|");
+            self.host_denied.retain(|k, _| !k.starts_with(&prefix));
             let _ = self.core.db.delete_media_for_app(app_id);
             let mut pref = self
                 .core
@@ -3174,6 +4786,14 @@ fn is_shell_cap(cap: &str) -> bool {
             | "hotkey.bind"
             | "hotkey.list"
             | "hotkey.unbind"
+            | "net.fetch"
+            | "net.download"
+            | "net.download.cancel"
+            | "net.download.pause"
+            | "net.download.status"
+            | "net.download.list"
+            | "net.hosts.request"
+            | "net.types.request"
     )
 }
 
@@ -3312,7 +4932,13 @@ fn fetch_pending(url: &str) -> Result<PendingInstall, String> {
 }
 
 /// 组装面板「安装审批」所需的 manifest 视图。
-fn manifest_payload(m: &manifest::FetchedManifest, added: &[String], removed: &[String]) -> String {
+fn manifest_payload(
+    m: &manifest::FetchedManifest,
+    added: &[String],
+    removed: &[String],
+    added_hosts: &[String],
+    removed_hosts: &[String],
+) -> String {
     let descs: serde_json::Map<String, Value> = REQUESTABLE_PERMS
         .iter()
         .map(|(p, d)| ((*p).to_string(), Value::String((*d).to_string())))
@@ -3324,17 +4950,48 @@ fn manifest_payload(m: &manifest::FetchedManifest, added: &[String], removed: &[
         "manifest_url": m.manifest_url,
         "min_shell_version": m.min_shell_version,
         "declared_perms": m.declared_perms,
+        "net_hosts": m.net_hosts,
         "unknown_perms": m.unknown_perms,
         "icon": m.icon_url,
         "descs": descs,
         "added_perms": added,
         "removed_perms": removed,
+        "added_hosts": added_hosts,
+        "removed_hosts": removed_hosts,
     });
     serde_json::to_string(&v).unwrap_or_else(|_| "null".into())
 }
 
 fn js_lit(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// 主机拒绝记忆的键（与 App、端口、scheme 绑定）。
+fn host_key(app_id: &str, host: &str, port: u16, scheme: &str) -> String {
+    format!("{app_id}|{host}|{port}|{scheme}")
+}
+
+/// 按字符截断（不切坏 UTF-8），用于审计字段。
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// 校验 `expected.sha256`：允许 `sha256:` 前缀，必须 64 位十六进制。
+fn normalize_sha256(s: &str) -> Result<String, CapError> {
+    let t = s.trim();
+    let t = t.strip_prefix("sha256:").unwrap_or(t).trim();
+    if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(t.to_ascii_lowercase())
+    } else {
+        Err(CapError::new(
+            "EINVAL",
+            "expected.sha256 必须是 64 位十六进制",
+        ))
+    }
 }
 
 fn theme_to_web(theme: ThemePref) -> WebTheme {
@@ -3389,6 +5046,24 @@ fn scale_factor_at(elwt: &EventLoopWindowTarget<UserEvent>, x: i32, y: i32) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_caps_route_to_the_shell_not_the_generic_capability_layer() {
+        for cap in [
+            "net.fetch",
+            "net.download",
+            "net.download.cancel",
+            "net.download.pause",
+            "net.download.status",
+            "net.download.list",
+            "net.hosts.request",
+            "net.types.request",
+        ] {
+            assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
+        }
+        assert!(!is_shell_cap("fs.read"));
+        assert!(!is_shell_cap("sys.info"));
+    }
 
     #[test]
     fn navigation_guard_keeps_registered_origin_only() {

@@ -281,6 +281,11 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
             <circle cx="12.8" cy="8" r="1.25" fill="currentColor"/>
           </svg>
         </button>
+        <button class="iconbtn" id="btnHide" title="收起面板（Esc）" aria-label="收起面板">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3 8h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
       </div>
     </div>
     <div class="hdrow subhead hidden" id="subHead">
@@ -731,6 +736,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       html += '</div>';
     }
     var needsDirs = m.declared_perms && m.declared_perms.indexOf('fs.dir.request') >= 0;
+    if (m.net_hosts && m.net_hosts.length) {
+      html += '<div class="section">出网白名单（manifest 声明）</div>' +
+              '<div class="card"><div class="pdesc">' + esc(m.net_hosts.join('、')) + '</div></div>';
+    }
     if (needsDirs) {
       html += '<div class="section">申请共享目录（可选，目录由壳在 Data Root 下创建）</div>' +
               '<div class="card"><div class="row" style="display:flex;gap:8px">' +
@@ -849,7 +858,17 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     if (m.removed_perms && m.removed_perms.length) {
       html += '<div class="kv"><span class="k">移除权限</span><span class="v">' + esc(m.removed_perms.join('、')) + '</span></div>';
     }
+    if (m.added_hosts && m.added_hosts.length) {
+      html += '<div class="kv"><span class="k">新增出网主机</span><span class="v">' + esc(m.added_hosts.join('、')) + '</span></div>';
+    }
+    if (m.removed_hosts && m.removed_hosts.length) {
+      html += '<div class="kv"><span class="k">移除出网主机</span><span class="v">' + esc(m.removed_hosts.join('、')) + '</span></div>';
+    }
     html += '</div>';
+    if (m.net_hosts && m.net_hosts.length) {
+      html += '<div class="section">出网白名单（manifest 声明）</div>' +
+              '<div class="card"><div class="pdesc">' + esc(m.net_hosts.join('、')) + '</div></div>';
+    }
     html += '<div class="section">批准权限（仅可批准 manifest 已声明的）</div>';
     if (!m.declared_perms || !m.declared_perms.length) {
       html += '<div class="card muted" style="font-size:12px">该应用未声明任何期望权限。</div>';
@@ -921,12 +940,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       html += '<div class="section">目录授权（Data Root 内 + 用户选择的外部目录）</div><div class="card" id="dirsBox"></div>';
       html += '<div class="section">浮层窗口（桌面歌词等）</div><div class="card" id="winBox"></div>';
       html += '<div class="section">全局快捷键（关闭应用即失效）</div><div class="card" id="hotkeyBox"></div>';
+      html += '<div class="section">网络主机与下载类型</div><div class="card" id="netBox"></div>';
+      html += '<div class="section">下载（最近 50 条）</div><div class="card" id="dlBox"></div>';
+      html += '<div class="section">缓存</div><div class="card" id="cacheBox"></div>';
       html += '<div class="btnrow"><button class="danger" id="revokeAll">一键全部撤销</button></div>';
       $('main').innerHTML = html;
 
       renderDirs(r.dirs);
       renderOverlays(r.windows);
       renderHotkeys(r.hotkeys);
+      renderNetHosts(r);
+      renderDownloads(r);
+      renderCache(r);
       var sws = $('main').querySelectorAll('.switch[data-perm]');
       for (var k = 0; k < sws.length; k++) {
         (function (el) {
@@ -938,7 +963,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
             host('apps.set_perm', { app_id: appId, perm: perm, granted: on }).then(function () {
               el.classList.toggle('on', on);
               if (perm === 'fs.dir.request' || perm === 'fs.dir.external' ||
-                  perm === 'win.overlay' || perm === 'hotkey.global') {
+                  perm === 'win.overlay' || perm === 'hotkey.global' ||
+                  perm === 'net.fetch' || perm === 'net.download') {
                 reloadPerms(appId);
               }
             }).catch(function (e) { toastErr(e); });
@@ -961,6 +987,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       if (box) { renderDirs(r.dirs); }
       renderOverlays(r.windows);
       renderHotkeys(r.hotkeys);
+      renderNetHosts(r);
+      renderDownloads(r);
+      renderCache(r);
       var sws = $('main').querySelectorAll('.switch[data-perm]');
       for (var i = 0; i < sws.length; i++) {
         var el = sws[i];
@@ -1026,6 +1055,149 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           .catch(function (e) { toastErr(e); });
       };
     }
+  }
+
+  // ---------- 网络主机 / 下载 / 缓存（v0.3） ----------
+
+  function fmtBytes(n) {
+    if (n == null) { return '—'; }
+    if (n >= 1073741824) { return (n / 1073741824).toFixed(1) + ' GB'; }
+    if (n >= 1048576) { return (n / 1048576).toFixed(1) + ' MB'; }
+    if (n >= 1024) { return Math.round(n / 1024) + ' KB'; }
+    return n + ' B';
+  }
+  function renderNetHosts(r) {
+    var box = document.getElementById('netBox');
+    if (!box) { return; }
+    var appId = r.app.app_id;
+    var declared = r.app.declared_hosts || [];
+    var approved = r.net_hosts || [];
+    var html = '<div class="pdesc">manifest 声明（只读）：' +
+               (declared.length ? esc(declared.join('、')) : '无') + '</div>';
+    if (!approved.length) {
+      html += '<div class="pdesc" style="margin-top:6px">还没有运行时批准的主机。' +
+              '应用访问私有地址时会请求你确认；你也可以在应用设置里重新发起。</div>';
+    }
+    for (var i = 0; i < approved.length; i++) {
+      var h = approved[i];
+      html += '<div class="perm"><div class="grow"><div class="pname">' +
+              esc(h.scheme + '://' + h.host + ':' + h.port) +
+              ' <span class="badge">已批准</span></div></div>' +
+              '<button class="ghost" data-net="' + esc(h.host) + '" data-port="' + h.port +
+              '" data-scheme="' + esc(h.scheme) + '">撤销</button></div>';
+    }
+    var types = r.net_types || [];
+    html += '<div class="pdesc" style="margin-top:10px">下载类型：音频 / 视频 / 图片 / PDF / 文本默认允许；' +
+            '压缩包与其它文件需要应用申请、你确认后才可下载。</div>';
+    if (!types.length) {
+      html += '<div class="pdesc" style="margin-top:6px">还没有额外类型批准。</div>';
+    }
+    for (var t = 0; t < types.length; t++) {
+      var k = types[t].kind;
+      var label = k === '*' ? '任意非可执行文件'
+                : (k === 'archive' ? '压缩包（zip/rar/7z/tar/gz…）' : '其它非可执行文件');
+      html += '<div class="perm"><div class="grow"><div class="pname">' + esc(label) +
+              ' <span class="badge">已批准</span></div></div>' +
+              '<button class="ghost" data-type="' + esc(k) + '">撤销</button></div>';
+    }
+    box.innerHTML = html;
+    var btns = box.querySelectorAll('button[data-net]');
+    for (var k = 0; k < btns.length; k++) {
+      (function (el) {
+        el.onclick = function () {
+          host('apps.net_revoke', {
+            app_id: appId,
+            host: el.getAttribute('data-net'),
+            port: parseInt(el.getAttribute('data-port'), 10),
+            scheme: el.getAttribute('data-scheme')
+          }).then(function () { reloadPerms(appId); }).catch(function (e) { toastErr(e); });
+        };
+      })(btns[k]);
+    }
+    var tbtns = box.querySelectorAll('button[data-type]');
+    for (var q = 0; q < tbtns.length; q++) {
+      (function (el) {
+        el.onclick = function () {
+          host('apps.net_type_revoke', { app_id: appId, kind: el.getAttribute('data-type') })
+            .then(function () { reloadPerms(appId); }).catch(function (e) { toastErr(e); });
+        };
+      })(tbtns[q]);
+    }
+  }
+  function downloadName(rel) {
+    var parts = String(rel || '').split('/');
+    return parts[parts.length - 1] || rel || '';
+  }
+  function renderDownloads(r) {
+    var box = document.getElementById('dlBox');
+    if (!box) { return; }
+    var appId = r.app.app_id;
+    var list = r.downloads || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="pdesc">还没有下载记录。</div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i];
+      var badge = d.status === 'done' ? '<span class="badge ok">完成</span>'
+                : d.status === 'running' ? '<span class="badge">下载中</span>'
+                : d.status === 'paused' ? '<span class="badge">已暂停（可续传）</span>'
+                : d.status === 'cancelled' ? '<span class="badge">已取消</span>'
+                : d.status === 'interrupted' ? '<span class="badge">已中断（可续传）</span>'
+                : '<span class="badge">失败</span>';
+      var progress = (d.status === 'running' || d.status === 'paused')
+        ? fmtBytes(d.received) + ' / ' + fmtBytes(d.total) : fmtBytes(d.size);
+      var meta = [d.host, progress, d.kind, d.resumable ? '可续传' : '',
+                  d.sha8 ? ('#' + d.sha8) : '']
+        .filter(function (x) { return !!x; }).join(' · ');
+      html += '<div class="perm"><div class="grow"><div class="pname">' +
+              esc(downloadName(d.rel_path)) + ' ' + badge + '</div>' +
+              '<div class="pdesc">' + esc(meta) + (d.error ? (' · ' + esc(d.error)) : '') +
+              '</div></div>' +
+              (d.status === 'done'
+                ? '<button class="ghost" data-reveal="' + esc(d.download_id) + '">定位</button>'
+                : '') +
+              '<button class="ghost" data-dl="' + esc(d.download_id) + '">删除</button></div>';
+    }
+    box.innerHTML = html;
+    var reveals = box.querySelectorAll('button[data-reveal]');
+    for (var a = 0; a < reveals.length; a++) {
+      (function (el) {
+        el.onclick = function () {
+          host('dl.reveal', { app_id: appId, download_id: el.getAttribute('data-reveal') })
+            .catch(function (e) { toastErr(e); });
+        };
+      })(reveals[a]);
+    }
+    var dels = box.querySelectorAll('button[data-dl]');
+    for (var b = 0; b < dels.length; b++) {
+      (function (el) {
+        el.onclick = function () {
+          if (!window.confirm('删除这条下载记录及其文件？')) { return; }
+          host('dl.delete', { app_id: appId, download_id: el.getAttribute('data-dl') })
+            .then(function () { reloadPerms(appId); })
+            .catch(function (e) { toastErr(e); });
+        };
+      })(dels[b]);
+    }
+  }
+  function renderCache(r) {
+    var box = document.getElementById('cacheBox');
+    if (!box) { return; }
+    var appId = r.app.app_id;
+    var bytes = r.cache_bytes || 0;
+    box.innerHTML = '<div class="perm"><div class="grow"><div class="pname">缓存占用</div>' +
+      '<div class="pdesc">' + esc(fmtBytes(bytes)) +
+      '（只统计 apps/&lt;app_id&gt;/data/cache）</div></div>' +
+      '<button class="ghost" id="clearCache">清理</button></div>';
+    $('clearCache').onclick = function () {
+      host('apps.cache_clear', { app_id: appId }).then(function (res) {
+        if (res && res.deferred) { toastInfo('应用正在运行，已请求它自己清理缓存。'); }
+        else { toastInfo('缓存已清理。'); }
+        reloadPerms(appId);
+      }).catch(function (e) { toastErr(e); });
+    };
   }
 
   // ---------- 浮层窗口（R4） ----------
@@ -1294,6 +1466,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var r = e.currentTarget.getBoundingClientRect();
     showShellMenu(r.right - 200, r.bottom + 4);
   };
+  // 收起面板（= 相当于最小化）：面板是无边框托盘面板，没有系统标题栏按钮，
+  // 这里补一个显式入口，行为与 Esc / 失焦收起完全一致，只是更好找。
+  $('btnHide').onclick = function () { host('panel.hide', {}).catch(softFail); };
   $('hdBack').onclick = function () {
     if (state.view === 'list') { return; }
     if (state.view !== 'about') { host('install.cancel', {}).catch(softFail); }
@@ -1343,6 +1518,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     onUpdateNone: function () { renderList(); refresh(); toastInfo('已是最新 manifest，无权限变化。'); },
     onUpdateError: function (msg) { toastErr({ message: msg }); },
     onUpdated: function () { renderList(); refresh(); toastInfo('应用信息已更新。'); },
+    onDownloads: function () {
+      if (state.view !== 'perms' || !state.current) { return; }
+      host('apps.downloads', { app_id: state.current.app.app_id }).then(function (d) {
+        state.current.downloads = d.downloads || [];
+        renderDownloads(state.current);
+      }).catch(softFail);
+    },
     onTheme: function (theme) { state.theme = theme || 'auto'; applyColorScheme(); },
     onAlert: function (msg) { showAlert(msg); }
   };

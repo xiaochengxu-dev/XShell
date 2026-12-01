@@ -165,6 +165,7 @@ impl Core {
             manifest_snapshot: m.snapshot.clone(),
             manifest_hash: m.hash.clone(),
             declared_perms: m.declared_perms.clone(),
+            declared_hosts: m.net_hosts.clone(),
             created_at: now_ms(),
         };
         self.db.insert_app(&rec)?;
@@ -202,6 +203,7 @@ impl Core {
                 "name": rec.name,
                 "origin": rec.origin,
                 "declared_perms": rec.declared_perms,
+                "declared_hosts": rec.declared_hosts,
                 "granted_perms": approved,
                 "dirs": dirs.iter().map(|d| d.slug.clone()).collect::<Vec<_>>(),
             }),
@@ -295,6 +297,7 @@ impl Core {
         rec.manifest_snapshot = m.snapshot.clone();
         rec.manifest_hash = m.hash.clone();
         rec.declared_perms = m.declared_perms.clone();
+        rec.declared_hosts = m.net_hosts.clone();
         self.db.update_app(&rec)?;
 
         self.audit.record(
@@ -302,6 +305,7 @@ impl Core {
             Some(app_id),
             json!({
                 "declared_perms": rec.declared_perms,
+                "declared_hosts": rec.declared_hosts,
                 "re_approved": approved.is_some(),
             }),
         );
@@ -380,6 +384,14 @@ impl Core {
             if g.source != "own" {
                 self.db.remove_dir_grant(&g.grant_id)?;
             }
+        }
+        // 运行时批准的网络主机与下载类型也一并收回。
+        for h in self.db.list_net_hosts(app_id)? {
+            self.db
+                .remove_net_host(app_id, &h.host, h.port, &h.scheme)?;
+        }
+        for t in self.db.list_net_types(app_id)? {
+            self.db.remove_net_type(app_id, &t.kind)?;
         }
         self.db.delete_media_for_app(app_id)?;
         self.audit
@@ -519,7 +531,7 @@ impl Core {
             let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
             let grants = self.db.list_dir_grants(app_id).map_err(eio)?;
             let granted = self.db.list_grants(app_id).map_err(eio)?;
-            capability::execute(
+            let mut value = capability::execute(
                 app_id,
                 origin,
                 &self.data_root.root,
@@ -527,7 +539,26 @@ impl Core {
                 &granted,
                 cap,
                 args,
-            )
+            )?;
+            // v0.3：运行时批准的私有主机只对 App 可见（host/port/scheme，不含任何凭据）。
+            if cap == "sys.info" {
+                let hosts = self.db.list_net_hosts(app_id).map_err(eio)?;
+                if let Some(map) = value.as_object_mut() {
+                    map.insert(
+                        "net_hosts".into(),
+                        json!(hosts
+                            .iter()
+                            .map(|h| json!({ "host": h.host, "port": h.port, "scheme": h.scheme }))
+                            .collect::<Vec<_>>()),
+                    );
+                    let types = self.db.list_net_types(app_id).map_err(eio)?;
+                    map.insert(
+                        "net_types".into(),
+                        json!(types.iter().map(|t| t.kind.clone()).collect::<Vec<_>>()),
+                    );
+                }
+            }
+            Ok(value)
         };
 
         self.audit_bridge(app_id, cap, args, &result);
@@ -743,6 +774,7 @@ mod tests {
             start_url: format!("{origin}/"),
             name: "测试应用".into(),
             declared_perms: declared.iter().map(|s| s.to_string()).collect(),
+            net_hosts: vec![],
             unknown_perms: vec![],
             icon_url: None,
             snapshot: SNAPSHOT.to_string(),
@@ -1098,6 +1130,29 @@ mod tests {
         assert_eq!(dirs[0].source, "own");
         let rec = env.core.db.get_app("app-1").unwrap().unwrap();
         assert!(rec.declared_perms.is_empty());
+    }
+
+    #[test]
+    fn install_and_update_persist_declared_hosts() {
+        let env = Env::new();
+        let mut m = manifest("https://example.com", &["net.download"]);
+        m.net_hosts = vec!["*.cdn.example".into()];
+        env.core
+            .install(&m, "app-1", &strings(&["net.download"]), &[], None)
+            .unwrap();
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        assert_eq!(rec.declared_hosts, vec!["*.cdn.example"]);
+
+        let mut next = manifest("https://example.com", &["net.download"]);
+        next.net_hosts = vec!["*.cdn.example".into(), "other.example".into()];
+        env.core
+            .update_manifest("app-1", &next, Some(&strings(&["net.download"])))
+            .unwrap();
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        assert_eq!(
+            rec.declared_hosts,
+            vec!["*.cdn.example".to_string(), "other.example".to_string()]
+        );
     }
 
     #[test]

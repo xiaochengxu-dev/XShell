@@ -18,7 +18,7 @@ pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 桥协议版本（与发布版本**解耦**，见 `docs/xshell-v0.2-实施规划.md` ADR-2）。
 ///
 /// 能力探测只看 `sys.info.caps`；`caps[].since` 用这里的语义。
-pub const BRIDGE_VERSION: &str = "0.2";
+pub const BRIDGE_VERSION: &str = "0.3";
 
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
@@ -45,7 +45,14 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     ("clipboard", "读写剪贴板"),
     ("window.frameless", "无边框窗口"),
     ("window.topmost", "窗口置顶"),
-    ("net.proxy", "经壳代理发起网络请求（v0 占位）"),
+    (
+        "net.fetch",
+        "经壳发起文本/JSON 网络请求（仅清单声明的域名，可被壳审计）",
+    ),
+    (
+        "net.download",
+        "从网络下载音乐/视频/图片/PDF 到授权目录（来源、类型、大小与完整性均受检查）",
+    ),
 ];
 
 /// 一个能力描述：名称、引入的桥版本、所需权限（`None` 表示会话内即可用）。
@@ -172,6 +179,49 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.2",
         perm: Some("hotkey.global"),
     },
+    // ---- bridge 0.3 ----
+    CapDescriptor {
+        name: "net.fetch",
+        since: "0.3",
+        perm: Some("net.fetch"),
+    },
+    CapDescriptor {
+        name: "net.download",
+        since: "0.3",
+        perm: Some("net.download"),
+    },
+    CapDescriptor {
+        name: "net.download.cancel",
+        since: "0.3",
+        perm: Some("net.download"),
+    },
+    CapDescriptor {
+        name: "net.download.pause",
+        since: "0.3",
+        perm: Some("net.download"),
+    },
+    CapDescriptor {
+        name: "net.download.status",
+        since: "0.3",
+        perm: Some("net.download"),
+    },
+    CapDescriptor {
+        name: "net.download.list",
+        since: "0.3",
+        perm: Some("net.download"),
+    },
+    // 任一 net.* 权限即可；具体检查在 main::net_host_request（CAPS 只能描述单一权限）。
+    CapDescriptor {
+        name: "net.hosts.request",
+        since: "0.3",
+        perm: None,
+    },
+    // 下载类型申请：需要 net.download；具体检查在 main::net_type_request。
+    CapDescriptor {
+        name: "net.types.request",
+        since: "0.3",
+        perm: None,
+    },
 ];
 
 /// 能力 → 所需权限（None = 会话内即可）。
@@ -199,6 +249,8 @@ pub struct AppRecord {
     pub manifest_hash: String,
     /// manifest 声明的权限上限。
     pub declared_perms: Vec<String>,
+    /// manifest `x_shell.net.hosts` 声明的出网白名单（静态）。
+    pub declared_hosts: Vec<String>,
     pub created_at: i64,
 }
 
@@ -365,6 +417,61 @@ impl HotkeyBinding {
             enabled: true,
         }
     }
+}
+
+/// 用户运行时批准的主机（`net.hosts.request`，R-N1）。
+///
+/// 与 manifest 的静态 hosts 分表存放：私有实例地址不能进公开清单，
+/// 只能由用户在看到确认框后逐条批准。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetHost {
+    pub app_id: String,
+    /// 小写、IDN 归一后的主机名；IP 字面量允许（IPv6 不带方括号）。
+    pub host: String,
+    pub port: u16,
+    /// `"https"` | `"http"`。
+    pub scheme: String,
+    pub approved_at: i64,
+}
+
+/// 一次下载的记录（面板历史 + 重启清理 + 卸载级联）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub download_id: String,
+    pub app_id: String,
+    pub grant_id: String,
+    /// 最终相对路径。
+    pub rel_path: String,
+    /// `.part` 临时文件的相对路径（重启清理用）。
+    pub tmp_rel: Option<String>,
+    pub url_host: String,
+    /// 截断 120 字符、不含 query。
+    pub url_path: String,
+    /// `running` | `done` | `failed` | `cancelled` | `interrupted`
+    pub status: String,
+    pub kind: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<i64>,
+    pub sha256: Option<String>,
+    pub error: Option<String>,
+    /// 续传起点（本次从第几个字节开始写）。
+    pub resume_from: i64,
+    /// 服务端声明的总大小（首次进度/完成时回填，续传校验用）。
+    pub total_size: Option<i64>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// 用户运行时批准的下载类型（`net.types.request`）。
+///
+/// `kind` 取值：`archive` / `other` / `*`（`*` = 任意非可执行文件）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetType {
+    pub app_id: String,
+    pub kind: String,
+    pub approved_at: i64,
 }
 
 /// 安装 / 更新审批时用户指定的共享目录申请（§6.5-3）。

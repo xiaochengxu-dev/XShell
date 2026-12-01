@@ -249,3 +249,87 @@ cargo build --locked --release
 
 > 迁移已用真实 v0 库副本演练过（`XSHELL_LEGACY_DB=<副本路径> cargo test migrates_real_legacy_db_snapshot`）；
 > 现场仍需确认一遍：**先退出旧版 `xshell.exe`**（单实例锁 + 库文件占用），再启动新版。
+
+## 12. v0.3：网络与下载（`net.fetch` / `net.download`）
+
+### 12.1 准备
+
+```powershell
+python test-pwa/serve-dl.py 8788     # 静态 test-pwa + /dl/* 反例路由
+cargo run                            # 壳
+```
+
+面板「安装应用」输入 `http://127.0.0.1:8788/`，批准 `net.fetch` / `net.download`（其它权限随意），
+安装后打开应用 → 点顶部「v0.3 探针：打开 v03.html」。
+
+> 用 8788 自己的服务安装，是为了让页面与 `/dl/*` 同源：`net.fetch` / `net.download` 无需再批准主机。
+> 另开 `pwsh test-pwa/serve.ps1` 可测「运行时主机批准」（v03 里请求 `127.0.0.1:8787`）。
+
+### 12.2 正向
+
+| 步骤 | 预期 |
+|---|---|
+| v03 点 `sys.info` | `bridge_version=0.3`；`caps` 含 `net.fetch` / `net.download` / `net.download.cancel` / `net.download.pause` / `net.download.status` / `net.download.list` / `net.hosts.request` / `net.types.request` |
+| 点 `net.fetch GET JSON` | 返回 200 + `{"ok":true,...}` |
+| 点 `net.fetch POST 回显` | 返回收到的 body（证明 POST/headers 可用） |
+| 下载「音频 2MB」 | 进度事件连续；完成回包含 `kind=audio`、`mime=audio/mpeg`、`size≈2MB`、`sha256`；`media.open` 后 `<audio>` 可播放 |
+| 下载「302 重定向」 | 成功（逐跳校验后落到同源 `/dl/audio.mp3`） |
+| 下载「无扩展名」 | 回包 `rel` 变成 `.../noext.mp3`，`media.open` 可播 |
+| 下载「PDF」/「PNG」 | 成功；`media.open` 回 `application/pdf` / `image/png` |
+| 面板 App 详情 → 下载区 | 出现上述记录（名称 / 大小 / host / 状态 / sha256 前 8）；「定位」打开资源管理器；「删除」删文件 + 记录 |
+| 面板 → 网络主机 | 有 manifest 声明列表；运行时批准的主机可撤销，撤销后下一次请求 `EPERM` |
+
+### 12.3 反例（全绿才算过）
+
+| 步骤 | 预期 |
+|---|---|
+| 下载「HTML 伪装 mp3」 | `EBADTYPE`（reason=masked_html），磁盘无残留 |
+| 下载「短包」 | `EIO`（reason=short），无目标文件、无 `.part` |
+| 下载「声明 6GB」 | `ETOOLARGE`，不写盘 |
+| 下载「压缩包」 | `EBADTYPE`（archive） |
+| 下载「重定向到站外」 | `EPERM`（redirect），不落盘 |
+| 下载「慢速」并 500ms 后取消 | `net.download.cancel` 返回 `cancelled:true`；promise 以 `ECANCELED` 拒绝；`.part` 删除 |
+| 点 `a[download] 页面下载` | 用户「下载」目录**不**出现 `page-download.mp3`；审计有 `page.download.denied` |
+| 未批准主机时在页面里 `net.fetch("http://192.168.1.9:8080/")` | `EPERM`（host），不发起请求 |
+| 撤销 `net.download` 权限后下载 | `EPERM`；在途下载被取消 |
+| 关主窗口时正在下载 | 下载取消；`.part` 删除；审计 `dl.cancel` |
+| 下载中强杀壳进程后重启 | `downloads` 里旧 `running` 变 `interrupted`，磁盘无 `.part` |
+| 审计 JSONL | `dl.start` / `dl.done` / `dl.deny` / `page.download.denied`；**无** query / Authorization / 文件内容；`bridge.call` 里无 `url` |
+
+### 12.4 工程门禁
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets          # 0 warning
+cargo test --all-targets            # 含 net 策略 / 魔数 / 真实回环下载 / 续传 / 多连接 / 迁移
+cargo build --locked --release
+./tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVersion 0.3.0
+```
+
+| 步骤 | 预期 |
+|---|---|
+| 用 v0.2 的 `shell.db` 启动 | 迁移到 user_version=3，生成 `shell.db.bak-v1`；App/权限/目录/浮层/快捷键不变 |
+| 用 v0.3 早期（v2）的库启动 | 生成 `shell.db.bak-v2`，`downloads` 自动补续传列，旧下载记录保留 |
+| `apps` 表 | 多出 `declared_hosts` 列（旧行默认 `[]`） |
+| `net_types` 表 | 存在；`sys.info.net_types` 初始为空 |
+### 12.5 大文件 / 续传 / 类型申请 / 进度（v0.3 扩展）
+
+先重新运行 `test-pwa/serve-dl.py`（新路由：`/dl/big`、`/dl/no-range`、`/dl/bin`、`/dl/svg` 与 Range 支持）。
+
+| 步骤 | 预期 |
+|---|---|
+| v03 点「下载压缩包 ZIP」且未申请类型 | `EPERM`（`data.reason="type"`），无 `.part`、无目标 |
+| 点「申请压缩包类型」→ 确认框 → 再下载 ZIP | 成功；面板「网络主机与下载类型」出现「压缩包（已批准）」，可撤销 |
+| 点「申请任意非可执行类型」→ 再下载 `.bin` | 成功（`kind=other`） |
+| 下载 `.exe` / `.js` / `.svg`（v03 的「危险扩展名」按钮） | `EBADTYPE`，即使已批准 `*` |
+| 下载「大文件 80MB（4 连接）」 | 进度条连续；完成后 sha256 正确；抓包可见多条 `Range` 请求 |
+| 下载「可暂停音频」→ 500ms 后点暂停 | `net.download.pause` 返回 `paused:true`；`.part` 保留；下载区显示「已暂停（可续传）」 |
+| 点「续传上次暂停」 | 从 `.part` 末尾继续（进度不从 0 开始）；完成后 sha256 与整包一致 |
+| 点「进度快照」 | `net.download.status` 返回 `state/received/total/speed_bps/resumable`；`net.download.list` 只列本 App |
+| 暂停后把服务端文件改大/改小再续传 | `EBADHASH`（`data.restart=true`），`resume:false` 重下成功 |
+| 服务器忽略 Range（用 `/dl/no-range`）续传 | `EIO`（`data.restart=true`），不产生半截目标文件 |
+| 下载中强杀壳 → 重启 | 下载区显示「已中断（可续传）」；`resume:true` 能继续（`.part` 未删） |
+| 等 7 天（或手动改 `created_at`） | 启动时清理过期 `.part`，审计 `dl.expire` |
+
+> 多连接只在 `total ≥ 64MB` 且服务端返回 `206` 时启用；小于阈值或服务端不支持 Range 会
+> 自动回退单连接，属于预期行为。

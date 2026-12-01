@@ -2,7 +2,9 @@
 //!
 //! v0.2 起引入 `PRAGMA user_version` 迁移：
 //! - v0（历史库）：`dir_grants` 无 `root_kind` / `host_root`；
-//! - v1（本版）：`dir_grants` 加两列，新增 `media_handles` / `overlay_prefs` / `hotkey_bindings`。
+//! - v1：`dir_grants` 加两列，新增 `media_handles` / `overlay_prefs` / `hotkey_bindings`；
+//! - v2（v0.3）：`apps` 加 `declared_hosts`，新增 `net_hosts` / `downloads`；
+//! - v3（v0.3 续）：`downloads` 加续传字段，新增 `net_types`。
 //!
 //! 迁移前会把库文件复制成 `shell.db.bak-v<old>`（beta 期保险），迁移在单个事务里完成；
 //! 失败回滚并保留原文件。
@@ -12,10 +14,13 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::model::{AppRecord, DirGrant, HotkeyBinding, MediaHandle, OverlayPref, WindowPref};
+use crate::model::{
+    AppRecord, DirGrant, DownloadRecord, HotkeyBinding, MediaHandle, NetHost, NetType, OverlayPref,
+    WindowPref,
+};
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub struct Db {
     conn: Connection,
@@ -82,6 +87,7 @@ impl Db {
                 manifest_snapshot TEXT NOT NULL,
                 manifest_hash     TEXT NOT NULL,
                 declared_perms    TEXT NOT NULL,
+                declared_hosts    TEXT NOT NULL DEFAULT '[]',
                 created_at        INTEGER NOT NULL
             );
 
@@ -160,6 +166,51 @@ impl Db {
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_hotkey_app_acc
                 ON hotkey_bindings(app_id, accelerator);
+
+            -- v2 新增：用户运行时批准的网络主机（v0.3 net.hosts.request）
+            CREATE TABLE IF NOT EXISTS net_hosts (
+                app_id      TEXT NOT NULL,
+                host        TEXT NOT NULL,
+                port        INTEGER NOT NULL,
+                scheme      TEXT NOT NULL,
+                approved_at INTEGER NOT NULL,
+                PRIMARY KEY (app_id, host, port, scheme),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+
+            -- v2 新增：下载记录（面板历史 / 重启清理 / 卸载级联）
+            CREATE TABLE IF NOT EXISTS downloads (
+                download_id TEXT PRIMARY KEY,
+                app_id      TEXT NOT NULL,
+                grant_id    TEXT NOT NULL,
+                rel_path    TEXT NOT NULL,
+                tmp_rel     TEXT,
+                url_host    TEXT NOT NULL,
+                url_path    TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                kind        TEXT,
+                mime        TEXT,
+                size        INTEGER,
+                sha256      TEXT,
+                error       TEXT,
+                resume_from INTEGER NOT NULL DEFAULT 0,
+                total_size  INTEGER,
+                etag        TEXT,
+                last_modified TEXT,
+                created_at  INTEGER NOT NULL,
+                finished_at INTEGER,
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_downloads_app ON downloads(app_id, created_at DESC);
+
+            -- v3 新增：用户运行时批准的下载类型
+            CREATE TABLE IF NOT EXISTS net_types (
+                app_id      TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                approved_at INTEGER NOT NULL,
+                PRIMARY KEY (app_id, kind),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
             "#,
         )?;
 
@@ -180,6 +231,36 @@ impl Db {
                 }
             }
         }
+
+        // v2：apps.declared_hosts（v0/v1 旧库都要补）。
+        if from < 2 && !has_column(&self.conn, "apps", "declared_hosts")? {
+            self.conn.execute_batch(
+                "ALTER TABLE apps ADD COLUMN declared_hosts TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
+
+        // v3：downloads 的续传字段（v2 旧库补列；新库建表时已带）。
+        if from < 3 {
+            for (col, ddl) in [
+                (
+                    "resume_from",
+                    "ALTER TABLE downloads ADD COLUMN resume_from INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "total_size",
+                    "ALTER TABLE downloads ADD COLUMN total_size INTEGER",
+                ),
+                ("etag", "ALTER TABLE downloads ADD COLUMN etag TEXT"),
+                (
+                    "last_modified",
+                    "ALTER TABLE downloads ADD COLUMN last_modified TEXT",
+                ),
+            ] {
+                if !has_column(&self.conn, "downloads", col)? {
+                    self.conn.execute_batch(ddl)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -187,9 +268,10 @@ impl Db {
 
     pub fn insert_app(&self, a: &AppRecord) -> Result<()> {
         let declared = serde_json::to_string(&a.declared_perms)?;
+        let hosts = serde_json::to_string(&a.declared_hosts)?;
         self.conn.execute(
-            "INSERT INTO apps (app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO apps (app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 a.app_id,
                 a.origin,
@@ -199,6 +281,7 @@ impl Db {
                 a.manifest_snapshot,
                 a.manifest_hash,
                 declared,
+                hosts,
                 a.created_at,
             ],
         )?;
@@ -221,7 +304,7 @@ impl Db {
         let row = self
             .conn
             .query_row(
-                "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, created_at
+                "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at
                  FROM apps WHERE app_id = ?1",
                 params![app_id],
                 row_to_app,
@@ -233,9 +316,11 @@ impl Db {
     /// 更新一条既有记录的 manifest 相关内容（§15-3 更新检测后回写）。
     pub fn update_app(&self, a: &AppRecord) -> Result<()> {
         let declared = serde_json::to_string(&a.declared_perms)?;
+        let hosts = serde_json::to_string(&a.declared_hosts)?;
         self.conn.execute(
             "UPDATE apps SET origin = ?2, start_url = ?3, name = ?4, icon_path = ?5,
-                    manifest_snapshot = ?6, manifest_hash = ?7, declared_perms = ?8
+                    manifest_snapshot = ?6, manifest_hash = ?7, declared_perms = ?8,
+                    declared_hosts = ?9
              WHERE app_id = ?1",
             params![
                 a.app_id,
@@ -246,6 +331,7 @@ impl Db {
                 a.manifest_snapshot,
                 a.manifest_hash,
                 declared,
+                hosts,
             ],
         )?;
         Ok(())
@@ -253,7 +339,7 @@ impl Db {
 
     pub fn list_apps(&self) -> Result<Vec<AppRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, created_at
+            "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at
              FROM apps ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], row_to_app)?;
@@ -646,6 +732,239 @@ impl Db {
         )?;
         Ok(n)
     }
+
+    // ---------- 运行时批准的网络主机（v0.3） ----------
+
+    pub fn upsert_net_host(&self, h: &NetHost) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO net_hosts (app_id, host, port, scheme, approved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(app_id, host, port, scheme) DO UPDATE SET approved_at = excluded.approved_at",
+            params![h.app_id, h.host, h.port, h.scheme, h.approved_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_net_hosts(&self, app_id: &str) -> Result<Vec<NetHost>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, host, port, scheme, approved_at
+             FROM net_hosts WHERE app_id = ?1 ORDER BY approved_at",
+        )?;
+        let rows = stmt.query_map(params![app_id], row_to_net_host)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_net_host(&self, app_id: &str, host: &str, port: u16, scheme: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM net_hosts WHERE app_id = ?1 AND host = ?2 AND port = ?3 AND scheme = ?4",
+            params![app_id, host, port, scheme],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_net_hosts(&self, app_id: &str) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM net_hosts WHERE app_id = ?1",
+            params![app_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    // ---------- 运行时批准的下载类型（v0.3） ----------
+
+    pub fn upsert_net_type(&self, app_id: &str, kind: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO net_types (app_id, kind, approved_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(app_id, kind) DO UPDATE SET approved_at = excluded.approved_at",
+            params![app_id, kind, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_net_types(&self, app_id: &str) -> Result<Vec<NetType>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, kind, approved_at FROM net_types WHERE app_id = ?1 ORDER BY approved_at",
+        )?;
+        let rows = stmt.query_map(params![app_id], row_to_net_type)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_net_type(&self, app_id: &str, kind: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM net_types WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind],
+        )?;
+        Ok(())
+    }
+
+    // ---------- 下载记录（v0.3） ----------
+
+    pub fn insert_download(&self, d: &DownloadRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO downloads (download_id, app_id, grant_id, rel_path, tmp_rel, url_host,
+                    url_path, status, kind, mime, size, sha256, error, resume_from, total_size,
+                    etag, last_modified, created_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                d.download_id,
+                d.app_id,
+                d.grant_id,
+                d.rel_path,
+                d.tmp_rel,
+                d.url_host,
+                d.url_path,
+                d.status,
+                d.kind,
+                d.mime,
+                d.size,
+                d.sha256,
+                d.error,
+                d.resume_from,
+                d.total_size,
+                d.etag,
+                d.last_modified,
+                d.created_at,
+                d.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download(&self, d: &DownloadRecord) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET rel_path = ?2, tmp_rel = ?3, status = ?4, kind = ?5,
+                    mime = ?6, size = ?7, sha256 = ?8, error = ?9, resume_from = ?10,
+                    total_size = ?11, etag = ?12, last_modified = ?13, finished_at = ?14
+             WHERE download_id = ?1",
+            params![
+                d.download_id,
+                d.rel_path,
+                d.tmp_rel,
+                d.status,
+                d.kind,
+                d.mime,
+                d.size,
+                d.sha256,
+                d.error,
+                d.resume_from,
+                d.total_size,
+                d.etag,
+                d.last_modified,
+                d.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_download(&self, download_id: &str) -> Result<Option<DownloadRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT download_id, app_id, grant_id, rel_path, tmp_rel, url_host, url_path,
+                        status, kind, mime, size, sha256, error, resume_from, total_size, etag,
+                        last_modified, created_at, finished_at
+                 FROM downloads WHERE download_id = ?1",
+                params![download_id],
+                row_to_download,
+            )
+            .optional()?)
+    }
+
+    pub fn list_downloads(&self, app_id: &str, limit: i64) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT download_id, app_id, grant_id, rel_path, tmp_rel, url_host, url_path,
+                    status, kind, mime, size, sha256, error, resume_from, total_size, etag,
+                    last_modified, created_at, finished_at
+             FROM downloads WHERE app_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![app_id, limit], row_to_download)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 最近一条可续传的记录（paused / interrupted / failed）且 `.part` 仍在。
+    pub fn find_resumable_download(
+        &self,
+        app_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<DownloadRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT download_id, app_id, grant_id, rel_path, tmp_rel, url_host, url_path,
+                        status, kind, mime, size, sha256, error, resume_from, total_size, etag,
+                        last_modified, created_at, finished_at
+                 FROM downloads
+                 WHERE app_id = ?1 AND grant_id = ?2 AND rel_path = ?3
+                   AND status IN ('paused','interrupted','failed') AND tmp_rel IS NOT NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![app_id, grant_id, rel_path],
+                row_to_download,
+            )
+            .optional()?)
+    }
+
+    /// 上次壳异常退出时残留的 `running` 记录（启动清理用）。
+    pub fn list_running_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT download_id, app_id, grant_id, rel_path, tmp_rel, url_host, url_path,
+                    status, kind, mime, size, sha256, error, resume_from, total_size, etag,
+                    last_modified, created_at, finished_at
+             FROM downloads WHERE status = 'running'",
+        )?;
+        let rows = stmt.query_map([], row_to_download)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_download(&self, download_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM downloads WHERE download_id = ?1",
+            params![download_id],
+        )?;
+        Ok(())
+    }
+
+    /// 指定时间之前、且仍带 `.part` 的记录（启动清理过期临时文件用）。
+    pub fn list_downloads_before(&self, before_ms: i64) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT download_id, app_id, grant_id, rel_path, tmp_rel, url_host, url_path,
+                    status, kind, mime, size, sha256, error, resume_from, total_size, etag,
+                    last_modified, created_at, finished_at
+             FROM downloads WHERE created_at < ?1 AND tmp_rel IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![before_ms], row_to_download)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 删除早于 `before_ms` 的已结束记录（保留 running）。
+    pub fn prune_downloads(&self, before_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM downloads WHERE status != 'running' AND created_at < ?1",
+            params![before_ms],
+        )?;
+        Ok(())
+    }
 }
 
 // ---------- 行映射 ----------
@@ -660,7 +979,50 @@ fn row_to_app(r: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
         manifest_snapshot: r.get(5)?,
         manifest_hash: r.get(6)?,
         declared_perms: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-        created_at: r.get(8)?,
+        declared_hosts: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
+        created_at: r.get(9)?,
+    })
+}
+
+fn row_to_net_host(r: &rusqlite::Row<'_>) -> rusqlite::Result<NetHost> {
+    Ok(NetHost {
+        app_id: r.get(0)?,
+        host: r.get(1)?,
+        port: r.get(2)?,
+        scheme: r.get(3)?,
+        approved_at: r.get(4)?,
+    })
+}
+
+fn row_to_net_type(r: &rusqlite::Row<'_>) -> rusqlite::Result<NetType> {
+    Ok(NetType {
+        app_id: r.get(0)?,
+        kind: r.get(1)?,
+        approved_at: r.get(2)?,
+    })
+}
+
+fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    Ok(DownloadRecord {
+        download_id: r.get(0)?,
+        app_id: r.get(1)?,
+        grant_id: r.get(2)?,
+        rel_path: r.get(3)?,
+        tmp_rel: r.get(4)?,
+        url_host: r.get(5)?,
+        url_path: r.get(6)?,
+        status: r.get(7)?,
+        kind: r.get(8)?,
+        mime: r.get(9)?,
+        size: r.get(10)?,
+        sha256: r.get(11)?,
+        error: r.get(12)?,
+        resume_from: r.get(13)?,
+        total_size: r.get(14)?,
+        etag: r.get(15)?,
+        last_modified: r.get(16)?,
+        created_at: r.get(17)?,
+        finished_at: r.get(18)?,
     })
 }
 
@@ -775,6 +1137,7 @@ mod tests {
             manifest_snapshot: "{}".into(),
             manifest_hash: "h".into(),
             declared_perms: vec!["fs.dir.external".into()],
+            declared_hosts: vec![],
             created_at: 1,
         }
     }
@@ -850,6 +1213,17 @@ mod tests {
         assert_eq!(db.version(), SCHEMA_VERSION);
         assert!(has_column(&db.conn, "dir_grants", "root_kind").unwrap());
         assert!(has_column(&db.conn, "dir_grants", "host_root").unwrap());
+        assert!(has_column(&db.conn, "apps", "declared_hosts").unwrap());
+        let n: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('net_hosts','downloads','net_types')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 3);
+        assert!(has_column(&db.conn, "downloads", "resume_from").unwrap());
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -864,6 +1238,7 @@ mod tests {
 
         let app = db.get_app("a1").unwrap().expect("app 应保留");
         assert_eq!(app.name, "Old");
+        assert!(app.declared_hosts.is_empty());
 
         let grants = db.list_dir_grants("a1").unwrap();
         assert_eq!(grants.len(), 1);
@@ -962,6 +1337,49 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v2_download_columns() {
+        let path = temp_db("v2");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE apps (
+                app_id TEXT PRIMARY KEY, origin TEXT NOT NULL, start_url TEXT NOT NULL,
+                name TEXT NOT NULL, icon_path TEXT, manifest_snapshot TEXT NOT NULL,
+                manifest_hash TEXT NOT NULL, declared_perms TEXT NOT NULL,
+                declared_hosts TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL
+            );
+            CREATE TABLE downloads (
+                download_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, grant_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL, tmp_rel TEXT, url_host TEXT NOT NULL,
+                url_path TEXT NOT NULL, status TEXT NOT NULL, kind TEXT, mime TEXT,
+                size INTEGER, sha256 TEXT, error TEXT, created_at INTEGER NOT NULL,
+                finished_at INTEGER
+            );
+            INSERT INTO apps VALUES ('a1','https://example.com','https://example.com/','Old',
+                NULL,'{}','h','[]','[]',1);
+            INSERT INTO downloads VALUES ('d1','a1','g','a.mp3',NULL,'h','/a','done',NULL,NULL,
+                1,NULL,NULL,1,2);
+            PRAGMA user_version = 2;
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.version(), SCHEMA_VERSION);
+        assert!(has_column(&db.conn, "downloads", "resume_from").unwrap());
+        assert!(has_column(&db.conn, "downloads", "total_size").unwrap());
+        let d = db.get_download("d1").unwrap().expect("旧下载记录应保留");
+        assert_eq!(d.status, "done");
+        assert_eq!(d.resume_from, 0);
+        assert!(db.list_net_types("a1").unwrap().is_empty());
+        drop(db);
+        assert!(path.with_extension("db.bak-v2").exists());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.bak-v2"));
+    }
+
+    #[test]
     fn media_eviction_picks_oldest() {
         let path = temp_db("evict");
         let db = Db::open(&path).unwrap();
@@ -982,6 +1400,93 @@ mod tests {
         assert_eq!(db.oldest_media("a5").unwrap().as_deref(), Some("m1"));
         db.prune_expired_media(100).unwrap();
         assert_eq!(db.count_media("a5").unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn net_hosts_roundtrip_and_download_lifecycle() {
+        let path = temp_db("net");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a6")).unwrap();
+
+        let h = NetHost {
+            app_id: "a6".into(),
+            host: "192.168.1.9".into(),
+            port: 8080,
+            scheme: "http".into(),
+            approved_at: 1,
+        };
+        db.upsert_net_host(&h).unwrap();
+        db.upsert_net_host(&h).unwrap(); // 幂等
+        assert_eq!(db.count_net_hosts("a6").unwrap(), 1);
+        assert_eq!(db.list_net_hosts("a6").unwrap()[0].host, "192.168.1.9");
+        db.remove_net_host("a6", "192.168.1.9", 8080, "http")
+            .unwrap();
+        assert_eq!(db.count_net_hosts("a6").unwrap(), 0);
+
+        db.upsert_net_type("a6", "archive").unwrap();
+        db.upsert_net_type("a6", "archive").unwrap();
+        assert_eq!(db.list_net_types("a6").unwrap().len(), 1);
+        assert_eq!(db.list_net_types("a6").unwrap()[0].kind, "archive");
+        db.remove_net_type("a6", "archive").unwrap();
+        assert!(db.list_net_types("a6").unwrap().is_empty());
+
+        let d = DownloadRecord {
+            download_id: "dl1".into(),
+            app_id: "a6".into(),
+            grant_id: "g".into(),
+            rel_path: "cache/a.mp3".into(),
+            tmp_rel: Some("cache/a.mp3.part-dl1".into()),
+            url_host: "cdn.example".into(),
+            url_path: "/a".into(),
+            status: "running".into(),
+            kind: None,
+            mime: None,
+            size: None,
+            sha256: None,
+            error: None,
+            resume_from: 0,
+            total_size: None,
+            etag: None,
+            last_modified: None,
+            created_at: 1,
+            finished_at: None,
+        };
+        db.insert_download(&d).unwrap();
+        assert_eq!(db.get_download("dl1").unwrap().unwrap().status, "running");
+        assert_eq!(db.list_running_downloads().unwrap().len(), 1);
+
+        let mut done = d.clone();
+        done.status = "done".into();
+        done.tmp_rel = None;
+        done.size = Some(123);
+        done.sha256 = Some("ab".into());
+        done.finished_at = Some(2);
+        db.update_download(&done).unwrap();
+        assert_eq!(db.get_download("dl1").unwrap().unwrap().status, "done");
+        assert!(db.list_running_downloads().unwrap().is_empty());
+        assert_eq!(db.list_downloads("a6", 10).unwrap().len(), 1);
+
+        db.prune_downloads(10).unwrap();
+        assert_eq!(db.list_downloads("a6", 10).unwrap().len(), 0);
+
+        db.delete_app("a6").unwrap();
+        db.insert_app(&sample_app("a7")).unwrap();
+        db.upsert_net_host(&NetHost {
+            app_id: "a7".into(),
+            ..h.clone()
+        })
+        .unwrap();
+        db.insert_download(&DownloadRecord {
+            app_id: "a7".into(),
+            ..d.clone()
+        })
+        .unwrap();
+        db.delete_app("a7").unwrap();
+        assert_eq!(db.count_net_hosts("a7").unwrap(), 0);
+        assert!(db.get_download("dl1").unwrap().is_none());
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

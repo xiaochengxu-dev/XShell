@@ -76,6 +76,7 @@ pub fn build<T: 'static>(
     opts: &OverlayOpts,
     on_ipc: impl Fn(String, String) + Send + 'static,
     on_nav: impl Fn(String) -> bool + Send + 'static,
+    on_download: impl FnMut(String, &mut std::path::PathBuf) -> bool + 'static,
 ) -> Result<(Window, WebView), String> {
     let mut wb = WindowBuilder::new()
         .with_title("XShell Overlay")
@@ -100,6 +101,7 @@ pub fn build<T: 'static>(
         .with_clipboard(true)
         .with_browser_accelerator_keys(false)
         .with_navigation_handler(on_nav)
+        .with_download_started_handler(on_download)
         .with_ipc_handler(move |req| on_ipc(req.body().clone(), req.uri().to_string()));
     // 透明浮层（桌面歌词）：WebView2 默认会铺一层不透明白底，必须在 controller 上把背景设成
     // alpha=0，否则窗是透明的、内容却是块白板（「没有半透明」就是这么来的）。
