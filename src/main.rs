@@ -1624,19 +1624,30 @@ impl Shell {
                 let app_id = str_arg(args, "app_id")?;
                 let id = str_arg(args, "id")?;
                 let stopped = self.svc.stop(&app_id, &id);
-                self.core.audit.record("svc.stop", Some(&app_id), json!({
-                    "id": id, "by": "panel", "stopped": stopped,
-                }));
+                self.core.audit.record(
+                    "svc.stop",
+                    Some(&app_id),
+                    json!({
+                        "id": id, "by": "panel", "stopped": stopped,
+                    }),
+                );
                 Ok(json!({ "stopped": stopped }))
             }
             "svc.panel_forget" => {
                 let app_id = str_arg(args, "app_id")?;
                 let id = str_arg(args, "id")?;
                 let stopped = self.svc.stop(&app_id, &id);
-                self.core.db.delete_svc_approval(&app_id, &id).map_err(ioe)?;
-                self.core.audit.record("svc.forget", Some(&app_id), json!({
-                    "id": id, "by": "panel", "stopped": stopped,
-                }));
+                self.core
+                    .db
+                    .delete_svc_approval(&app_id, &id)
+                    .map_err(ioe)?;
+                self.core.audit.record(
+                    "svc.forget",
+                    Some(&app_id),
+                    json!({
+                        "id": id, "by": "panel", "stopped": stopped,
+                    }),
+                );
                 Ok(json!({ "forgotten": true, "stopped": stopped }))
             }
             "apps.check_dir" => {
@@ -2223,11 +2234,9 @@ impl Shell {
                 continue;
             }
             let _ = self.core.db.set_meta(&key, &now.to_string());
-            self.core.audit.record(
-                "update.check",
-                Some(&app.app_id),
-                json!({ "by": "tick" }),
-            );
+            self.core
+                .audit
+                .record("update.check", Some(&app.app_id), json!({ "by": "tick" }));
             self.spawn_update_fetch(&app.app_id);
         }
     }
@@ -2266,7 +2275,8 @@ impl Shell {
     }
 
     /// 比对拉取到的 manifest 与既有快照，决定「静默更新」还是「重新审批」（§15-3）。
-    fn apply_update(&mut self, app_id: &str, p: PendingInstall) {        let Some(rec) = self.core.db.get_app(app_id).ok().flatten() else {
+    fn apply_update(&mut self, app_id: &str, p: PendingInstall) {
+        let Some(rec) = self.core.db.get_app(app_id).ok().flatten() else {
             return;
         };
 
