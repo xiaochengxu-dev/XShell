@@ -798,7 +798,12 @@ impl Db {
             .optional()?)
     }
 
-    pub fn upsert_svc_approval(&self, app_id: &str, service_id: &str, spec_hash: &str) -> Result<()> {
+    pub fn upsert_svc_approval(
+        &self,
+        app_id: &str,
+        service_id: &str,
+        spec_hash: &str,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO svc_approvals (app_id, service_id, spec_hash, approved_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -1003,6 +1008,15 @@ impl Db {
     pub fn prune_downloads(&self, before_ms: i64) -> Result<()> {
         self.conn.execute(
             "DELETE FROM downloads WHERE status != 'running' AND created_at < ?1",
+            params![before_ms],
+        )?;
+        Ok(())
+    }
+
+    /// 完成的下载记录只留 24 小时：文件已落在授权目录里，长期保留只会让面板变成日志。
+    pub fn prune_done_downloads(&self, before_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM downloads WHERE status = 'done' AND created_at < ?1",
             params![before_ms],
         )?;
         Ok(())
@@ -1468,7 +1482,8 @@ mod tests {
     }
 
     #[test]
-    fn net_hosts_roundtrip_and_download_lifecycle() {        let path = temp_db("net");
+    fn net_hosts_roundtrip_and_download_lifecycle() {
+        let path = temp_db("net");
         let db = Db::open(&path).unwrap();
         db.insert_app(&sample_app("a6")).unwrap();
 

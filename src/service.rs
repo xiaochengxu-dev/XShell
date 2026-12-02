@@ -22,9 +22,9 @@ use std::os::windows::process::CommandExt;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 
 /// 页面侧逻辑主机（逻辑名由壳统一提供，应用不感知端口）。
@@ -132,11 +132,7 @@ impl Supervisor {
 
     pub fn stop_app(&self, app: &str) {
         let keys: Vec<(String, String)> = match self.inner.lock() {
-            Ok(m) => m
-                .keys()
-                .filter(|(a, _)| a == app)
-                .cloned()
-                .collect(),
+            Ok(m) => m.keys().filter(|(a, _)| a == app).cloned().collect(),
             Err(_) => return,
         };
         for (a, id) in keys {
@@ -211,7 +207,6 @@ impl Supervisor {
         );
         Ok(port)
     }
-
 }
 
 fn pick_port() -> Result<u16, String> {

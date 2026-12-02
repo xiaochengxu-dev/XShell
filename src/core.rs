@@ -16,7 +16,7 @@ use crate::db::Db;
 use crate::manifest::FetchedManifest;
 use crate::model::{
     AppRecord, AppView, BASELINE_PERMS, DirGrant, DirGrantView, DirRequestSpec, PermView,
-    REQUESTABLE_PERMS, WindowPref, perm_for_cap,
+    REQUESTABLE_PERMS, WindowPref, family_of, perm_for_cap,
 };
 use crate::paths::DataRoot;
 use crate::util::{b64, now_ms, sha256_hex, validate_slug};
@@ -76,6 +76,7 @@ impl Core {
             perms.push(PermView {
                 perm: (*p).to_string(),
                 desc: (*desc).to_string(),
+                family: family_of(p).to_string(),
                 baseline: true,
                 declared: true,
                 granted: granted.iter().any(|g| g == p),
@@ -85,6 +86,7 @@ impl Core {
             perms.push(PermView {
                 perm: (*p).to_string(),
                 desc: (*desc).to_string(),
+                family: family_of(p).to_string(),
                 baseline: false,
                 declared: app.declared_perms.iter().any(|d| d == p),
                 granted: granted.iter().any(|g| g == p),

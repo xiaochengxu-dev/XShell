@@ -254,6 +254,73 @@ pub const CAPS: &[CapDescriptor] = &[
     },
 ];
 
+/// 一个权限族：面板「权限详情」按域分组展示用的标签。
+///
+/// **只影响展示，不参与授权语义**：授权仍是 `perm_grants` 里的逐条记录，
+/// 族不是新的授权单位；开关仍然逐项操作，族只负责分组与「已生效 n/m」计数。
+#[derive(Debug, Clone, Copy)]
+pub struct PermFamily {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+/// 族的展示顺序 = 这里的顺序；面板据此渲染分组，不依赖 `CAPS` 或权限表的书写顺序。
+pub const PERM_FAMILIES: &[PermFamily] = &[
+    PermFamily {
+        id: "file",
+        label: "文件与目录",
+    },
+    PermFamily {
+        id: "window",
+        label: "窗口与浮层",
+    },
+    PermFamily {
+        id: "net",
+        label: "网络",
+    },
+    PermFamily {
+        id: "input",
+        label: "快捷键",
+    },
+    PermFamily {
+        id: "system",
+        label: "系统（通知 / 剪贴板）",
+    },
+    PermFamily {
+        id: "svc",
+        label: "本机扩展",
+    },
+];
+
+/// 未登记族的兜底分组：新增权限忘了登记时仍然出现在面板上，不会静默消失。
+pub const FAMILY_OTHER: &str = "other";
+
+/// 权限 → 族。**显式 match**，不按 `.` 前缀猜：`window.*` 与 `win.*` 是同一域、
+/// `notify`/`clipboard` 没有前缀，前缀推断会随命名漂移而悄悄错组。
+pub fn family_of(perm: &str) -> &'static str {
+    match perm {
+        // 基线 fs.own 与两个申请型目录权限同属「文件」。
+        "fs.own" | "fs.dir.request" | "fs.dir.external" => "file",
+        // window.render / window.frameless / window.topmost（文档 §6.2 命名）
+        // 与 win.overlay（能力名前缀）同域，必须同组。
+        "window.render" | "win.overlay" | "window.frameless" | "window.topmost" => "window",
+        "net.fetch" | "net.download" => "net",
+        "hotkey.global" => "input",
+        "kv" | "notify" | "clipboard" => "system",
+        "svc.local" => "svc",
+        _ => FAMILY_OTHER,
+    }
+}
+
+/// 族 id → 展示名；未知族一律给「其他」。
+pub fn family_label(id: &str) -> &'static str {
+    PERM_FAMILIES
+        .iter()
+        .find(|f| f.id == id)
+        .map(|f| f.label)
+        .unwrap_or("其他")
+}
+
 /// 能力 → 所需权限（None = 会话内即可）。
 pub fn perm_for_cap(cap: &str) -> Option<&'static str> {
     CAPS.iter().find(|c| c.name == cap).and_then(|c| c.perm)
@@ -531,6 +598,8 @@ pub struct AppView {
 pub struct PermView {
     pub perm: String,
     pub desc: String,
+    /// 所属权限族 id（`family_of` 派生，只用于面板分组）。
+    pub family: String,
     pub baseline: bool,
     pub declared: bool,
     pub granted: bool,
@@ -573,5 +642,56 @@ impl DirGrantView {
             display_path,
             stale,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// 任何已知权限都必须能归族，否则面板上会出现一个没名字的「其他」组。
+    #[test]
+    fn every_known_perm_has_a_declared_family() {
+        let ids: HashSet<&str> = PERM_FAMILIES.iter().map(|f| f.id).collect();
+        for p in BASELINE_PERMS {
+            let fam = family_of(p);
+            assert_ne!(fam, FAMILY_OTHER, "基线权限缺族: {p}");
+            assert!(ids.contains(fam), "族未登记: {p} -> {fam}");
+        }
+        for (p, _) in REQUESTABLE_PERMS {
+            let fam = family_of(p);
+            assert_ne!(fam, FAMILY_OTHER, "期望权限缺族: {p}");
+            assert!(ids.contains(fam), "族未登记: {p} -> {fam}");
+        }
+    }
+
+    #[test]
+    fn family_table_ids_are_unique_and_labelled() {
+        let mut seen = HashSet::new();
+        for f in PERM_FAMILIES {
+            assert!(seen.insert(f.id), "族 id 重复: {}", f.id);
+            assert!(!f.label.is_empty(), "族缺展示名: {}", f.id);
+            assert_eq!(
+                family_label(f.id),
+                f.label,
+                "family_label 与表不一致: {}",
+                f.id
+            );
+        }
+    }
+
+    /// 同一域的两套前缀（`win.*` 与 `window.*`）必须落在同一组。
+    #[test]
+    fn win_and_window_prefixes_share_a_family() {
+        assert_eq!(family_of("win.overlay"), family_of("window.frameless"));
+        assert_eq!(family_of("win.overlay"), family_of("window.topmost"));
+    }
+
+    #[test]
+    fn family_label_falls_back_to_other() {
+        assert_eq!(family_of("future.cap"), FAMILY_OTHER);
+        assert_eq!(family_label(FAMILY_OTHER), "其他");
     }
 }

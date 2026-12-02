@@ -54,7 +54,8 @@ use crate::core::Core;
 use crate::hotkey::HotkeyManager;
 use crate::media::MediaCtx;
 use crate::model::{
-    DirRequestSpec, DownloadRecord, HotkeyBinding, OverlayPref, REQUESTABLE_PERMS, WindowPref,
+    DirRequestSpec, DownloadRecord, FAMILY_OTHER, HotkeyBinding, OverlayPref, PERM_FAMILIES,
+    REQUESTABLE_PERMS, WindowPref, family_label,
 };
 use crate::net::{DownloadSpec, Expected, NetPolicy, Overwrite};
 use crate::paths::{DataRoot, PANEL_MIN_H, PANEL_MIN_W, PanelPref, ThemePref};
@@ -697,6 +698,8 @@ impl Shell {
         // v0.3：上次异常退出残留的下载 → 标记 interrupted + 删 .part；顺手清 30 天前记录。
         let now = util::now_ms();
         let _ = core.db.prune_downloads(now - 30 * 24 * 3600 * 1000);
+        // v0.4：已完成的记录只留 24h（文件在授权目录里，应用自己索引）。
+        let _ = core.db.prune_done_downloads(now - 24 * 3600 * 1000);
         for mut d in core.db.list_running_downloads().unwrap_or_default() {
             // 保留 .part：下次 App 可用 net.download { resume: true } 续传。
             let mut kept = false;
@@ -1534,6 +1537,18 @@ impl Shell {
                 let (perms, _dirs) = self.core.perm_views(&app_id).map_err(ioe)?;
                 // 目录视图带绝对路径 / stale 标记，**只**能出现在壳本地页。
                 let dirs = self.core.dir_views(&app_id).map_err(ioe)?;
+                // 权限族表：面板据此按域分组（顺序即展示顺序，单一真源在 model）。
+                let mut families: Vec<Value> = PERM_FAMILIES
+                    .iter()
+                    .map(|f| json!({ "id": f.id, "label": f.label }))
+                    .collect();
+                // 有权限忘了登记族时，把「其他」也发给面板，保证它不会从页面上消失。
+                if perms.iter().any(|p| p.family == FAMILY_OTHER) {
+                    families.push(json!({
+                        "id": FAMILY_OTHER,
+                        "label": family_label(FAMILY_OTHER),
+                    }));
+                }
                 Ok(json!({
                     "app": {
                         "app_id": app.app_id,
@@ -1544,6 +1559,7 @@ impl Shell {
                         "declared_hosts": app.declared_hosts,
                     },
                     "perms": perms,
+                    "perm_families": families,
                     "dirs": dirs,
                     "hotkeys": self.hotkeys_view(&app_id),
                     "windows": self.win_list(&app_id),
@@ -2133,11 +2149,6 @@ impl Shell {
             return;
         }
 
-        if p.manifest.hash == rec.manifest_hash {
-            self.push_panel("window.xshellPanel && window.xshellPanel.onUpdateNone();");
-            return;
-        }
-
         let added: Vec<String> = p
             .manifest
             .declared_perms
@@ -2166,6 +2177,13 @@ impl Shell {
             .cloned()
             .collect();
         let hosts_changed = !hosts_added.is_empty() || !hosts_removed.is_empty();
+
+        // hash 相同但声明集合变多：通常是旧壳不认识新能力而把它过滤掉了（例如 v0.4 的 svc.local）。
+        // 这时不能回「已是最新」，否则新权限永远没机会被批准。
+        if p.manifest.hash == rec.manifest_hash && added.is_empty() && !hosts_changed {
+            self.push_panel("window.xshellPanel && window.xshellPanel.onUpdateNone();");
+            return;
+        }
 
         if added.is_empty() && !hosts_changed {
             // 只是内容/权限收缩：按上限收敛即可，无需再审批。
@@ -2665,11 +2683,7 @@ impl Shell {
                         .set_buttons(rfd::MessageButtons::YesNo)
                         .show()
                         == rfd::MessageDialogResult::Yes;
-                    if ok {
-                        Some(exe)
-                    } else {
-                        None
-                    }
+                    if ok { Some(exe) } else { None }
                 }
                 None => None,
             };
@@ -2816,9 +2830,11 @@ impl Shell {
     fn svc_stop(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
         let id = svc_id(args)?;
         let stopped = self.svc.stop(app_id, &id);
-        self.core
-            .audit
-            .record("svc.stop", Some(app_id), json!({ "id": id, "stopped": stopped }));
+        self.core.audit.record(
+            "svc.stop",
+            Some(app_id),
+            json!({ "id": id, "stopped": stopped }),
+        );
         Ok(json!({ "running": false, "stopped": stopped }))
     }
 
@@ -2853,7 +2869,10 @@ impl Shell {
         let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
         let hosts = self.core.db.list_net_hosts(app_id).map_err(eio)?;
         for h in hosts.iter().filter(|h| h.host == "127.0.0.1") {
-            let _ = self.core.db.remove_net_host(app_id, &h.host, h.port, &h.scheme);
+            let _ = self
+                .core
+                .db
+                .remove_net_host(app_id, &h.host, h.port, &h.scheme);
         }
         self.core
             .db
@@ -5221,7 +5240,11 @@ fn svc_id(args: &Value) -> Result<String, CapError> {
     let id = str_arg(args, "id")?;
     let ok = !id.is_empty()
         && id.len() <= 32
-        && id.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+        && id
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false)
         && id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');

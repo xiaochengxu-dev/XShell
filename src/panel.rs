@@ -322,7 +322,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   var state = {
     view: 'list', apps: [], current: null, manifest: null, q: '',
     reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '',
-    autostart: false, about: null
+    autostart: false, about: null, dlShowDone: false, showUndecl: {}
   };
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -877,7 +877,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       for (var i = 0; i < m.declared_perms.length; i++) {
         var p = m.declared_perms[i];
         var on = (currentGrants || []).indexOf(p) >= 0;
-        html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p) + '</div>' +
+        // 更新页只做一件事：把「这次新增的」标出来，其余保持平铺（这里通常只有 2–6 项）。
+        var isNew = (m.added_perms || []).indexOf(p) >= 0 ? ' <span class="badge ok">新增</span>' : '';
+        html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p) + isNew + '</div>' +
                 '<div class="pdesc">' + esc(m.descs[p] || '') + '</div></div>' +
                 '<div class="switch' + (on ? ' on' : '') + '" tabindex="0" role="switch" aria-checked="' +
                 (on ? 'true' : 'false') + '" data-perm="' + esc(p) + '"></div></div>';
@@ -914,6 +916,28 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
 
   // ---------- 权限详情 ----------
+  // 一行权限：基线锁定 / 已声明可切 / 未声明灰色（点不动）。
+  function permRow(p) {
+    var sw = p.baseline ? 'switch lock on'
+             : (p.declared ? ('switch' + (p.granted ? ' on' : '')) : 'switch lock');
+    var tag = p.baseline ? '<span class="badge ok">基线</span>'
+            : (p.declared ? '<span class="badge">已声明</span>' : '<span class="badge">未声明</span>');
+    return '<div class="perm"><div class="grow"><div class="pname">' + esc(p.perm) + ' ' + tag + '</div>' +
+           '<div class="pdesc">' + esc(p.desc) + '</div></div>' +
+           '<div class="' + sw + '" tabindex="0" role="switch" data-perm="' + esc(p.perm) + '" data-declared="' +
+           (p.declared ? 1 : 0) + '" data-baseline="' + (p.baseline ? 1 : 0) + '"></div></div>';
+  }
+  // 族顺序以壳给的 perm_families 为准；壳没给的族按出现顺序追加到末尾（旧壳/兜底前向兼容）。
+  function orderFamilies(fams, ids) {
+    var out = [], seen = {};
+    for (var i = 0; i < fams.length; i++) {
+      if (ids.indexOf(fams[i].id) >= 0) { out.push(fams[i]); seen[fams[i].id] = 1; }
+    }
+    for (var k = 0; k < ids.length; k++) {
+      if (!seen[ids[k]]) { out.push({ id: ids[k], label: '其他' }); }
+    }
+    return out;
+  }
   function renderPerms(appId) {
     host('apps.perms', { app_id: appId }).then(function (r) {
       setView('perms');
@@ -924,24 +948,56 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       html += '<div class="kv"><span class="k">启动地址</span><span class="v">' + esc(r.app.start_url) + '</span></div>';
       html += '<div class="kv"><span class="k">状态</span><span class="v">' + (r.running ? '运行中' : '未运行') + '</span></div>';
       html += '</div>';
-      html += '<div class="section">权限（declared 为上限，granted 为生效）</div><div class="card">';
+      // 权限按族分组展示：分组只影响展示，授权仍是 perm_grants 里的逐条记录。
+      var fams = r.perm_families || [];
+      var byFam = {}, ids = [];
       for (var i = 0; i < r.perms.length; i++) {
         var p = r.perms[i];
-        var sw = p.baseline ? 'switch lock on'
-                 : (p.declared ? ('switch' + (p.granted ? ' on' : '')) : 'switch lock');
-        var tag = p.baseline ? '<span class="badge ok">基线</span>'
-                : (p.declared ? '<span class="badge">已声明</span>' : '<span class="badge">未声明</span>');
-        html += '<div class="perm"><div class="grow"><div class="pname">' + esc(p.perm) + ' ' + tag + '</div>' +
-                '<div class="pdesc">' + esc(p.desc) + '</div></div>' +
-                '<div class="' + sw + '" tabindex="0" role="switch" data-perm="' + esc(p.perm) + '" data-declared="' +
-                (p.declared ? 1 : 0) + '" data-baseline="' + (p.baseline ? 1 : 0) + '"></div></div>';
+        var fid = p.family || 'other';
+        if (!byFam[fid]) { byFam[fid] = []; ids.push(fid); }
+        byFam[fid].push(p);
       }
-      html += '</div>';
+      var ordered = orderFamilies(fams, ids);
+      var undeclared = 0;
+      for (var g = 0; g < ordered.length; g++) {
+        var fam = ordered[g];
+        var list = byFam[fam.id];
+        var active = 0, shown = '', hidden = '', nHidden = 0;
+        for (var k = 0; k < list.length; k++) {
+          var q = list[k];
+          var canOpen = q.baseline || q.declared;
+          if (q.granted) { active++; }
+          // 未声明项默认折叠：灰开关点不动、只会把页面撑长；但计数必须露出来（不能显得没这项）。
+          // 展开状态按 (应用, 族) 记，切到另一个应用不会连带展开。
+          var unfoldKey = appId + ':' + fam.id;
+          if (!canOpen && fam.id !== 'svc' && !state.showUndecl[unfoldKey]) { hidden += permRow(q); nHidden++; }
+          else { shown += permRow(q); }
+        }
+        // 分母 = 本组全部权限（含未声明的），所以「已生效 2/4」= 这组 4 项里 2 项生效。
+        html += '<div class="section">' + esc(fam.label) +
+                ' <span class="badge">已生效 ' + active + '/' + list.length + '</span></div><div class="card">';
+        if (fam.id === 'svc') {
+          html += '<div class="pdesc" style="margin-bottom:6px">这一族会在你机器上运行应用自带的程序：' +
+                  '壳只负责启动与转发，可执行文件由你在系统文件框里选定，壳记住确认过的启动参数。</div>';
+        }
+        html += shown;
+        if (nHidden) {
+          undeclared += nHidden;
+          html += '<div class="perm"><div class="grow"><div class="pdesc">还有 ' + nHidden +
+                  ' 项未在 manifest 声明（不能开启）</div></div>' +
+                  '<button class="ghost" data-undecl="' + esc(fam.id) + '">显示</button></div>';
+        }
+        html += '</div>';
+      }
+      if (undeclared) {
+        html += '<div class="banner info">有 ' + undeclared + ' 项权限还没在应用的 manifest 里声明（灰色、不能开）。' +
+                '先让应用更新：<button id="btnManifestUpdate" style="margin-left:8px">检查 manifest 更新</button></div>';
+      }
       html += '<div class="section">目录授权（Data Root 内 + 用户选择的外部目录）</div><div class="card" id="dirsBox"></div>';
       html += '<div class="section">浮层窗口（桌面歌词等）</div><div class="card" id="winBox"></div>';
       html += '<div class="section">全局快捷键（关闭应用即失效）</div><div class="card" id="hotkeyBox"></div>';
       html += '<div class="section">网络主机与下载类型</div><div class="card" id="netBox"></div>';
-      html += '<div class="section">下载（最近 50 条）</div><div class="card" id="dlBox"></div>';
+      html += '<div class="section">下载（进行中 / 失败；已完成可展开）</div><div class="card" id="dlBox"></div>';
       html += '<div class="section">缓存</div><div class="card" id="cacheBox"></div>';
       html += '<div class="btnrow"><button class="danger" id="revokeAll">一键全部撤销</button></div>';
       $('main').innerHTML = html;
@@ -952,6 +1008,23 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       renderNetHosts(r);
       renderDownloads(r);
       renderCache(r);
+      var mu = $('btnManifestUpdate');
+      if (mu) {
+        mu.onclick = function () {
+          host('apps.check_update', { app_id: appId }).then(function () {
+            toastInfo('正在检查 manifest 更新…');
+          }).catch(function (e) { toastErr(e); });
+        };
+      }
+      var un = $('main').querySelectorAll('button[data-undecl]');
+      for (var u = 0; u < un.length; u++) {
+        (function (el) {
+          el.onclick = function () {
+            state.showUndecl[appId + ':' + el.getAttribute('data-undecl')] = true;
+            renderPerms(appId);
+          };
+        })(un[u]);
+      }
       var sws = $('main').querySelectorAll('.switch[data-perm]');
       for (var k = 0; k < sws.length; k++) {
         (function (el) {
@@ -1132,8 +1205,11 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var box = document.getElementById('dlBox');
     if (!box) { return; }
     var appId = r.app.app_id;
-    var list = r.downloads || [];
-    if (!list.length) {
+    var all = r.downloads || [];
+    var doneCount = 0;
+    for (var c = 0; c < all.length; c++) { if (all[c].status === 'done') { doneCount++; } }
+    var list = state.dlShowDone ? all : all.filter(function (d) { return d.status !== 'done'; });
+    if (!list.length && !doneCount) {
       box.innerHTML = '<div class="pdesc">还没有下载记录。</div>';
       return;
     }
@@ -1160,6 +1236,11 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
                 : '') +
               '<button class="ghost" data-dl="' + esc(d.download_id) + '">删除</button></div>';
     }
+    if (doneCount) {
+      html += '<div class="perm"><div class="grow"><div class="pdesc">已完成 ' + doneCount +
+              ' 条（记录只保留 24 小时；文件按目录授权管理，可在应用里查看）</div></div>' +
+              '<button class="ghost" id="dlToggleDone">' + (state.dlShowDone ? '收起' : '展开') + '</button></div>';
+    }
     box.innerHTML = html;
     var reveals = box.querySelectorAll('button[data-reveal]');
     for (var a = 0; a < reveals.length; a++) {
@@ -1180,6 +1261,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
             .catch(function (e) { toastErr(e); });
         };
       })(dels[b]);
+    }
+    var tg = document.getElementById('dlToggleDone');
+    if (tg) {
+      tg.onclick = function () {
+        state.dlShowDone = !state.dlShowDone;
+        renderDownloads(r);
+      };
     }
   }
   function renderCache(r) {
