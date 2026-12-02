@@ -47,10 +47,21 @@
 - 已完成下载记录只留 24h（`db::prune_done_downloads`）；
 - manifest 更新判定：hash 相同但声明集合变多也要重新审批（`main.rs`）。
 
+## 提交与迁移
+
+- 本批改为三次提交：
+  - `99568fc feat: v0.4 收口——权限按域分组 + 下载记录 24h 清理 + manifest 更新判定修正`
+  - `23ac77a chore: 仓库迁到 xiaochengxu-dev 组织`
+  - `5d51333 ci: 发布链硬化（0.4.0 / 许可清单 / 钉 SHA / 发布后复核）`
+- 仓库实际位置迁到 **`D:\xiaochengxu-dev\xshell`**（原来是 `D:\work\xiaozhai-dev`，
+  `D:\xiaochengxu-dev\xshell` 只是指向它的 junction）。无法直接 `Move-Item`：DSH 会话自身
+  以旧目录为工作目录，目录被占用；改为 robocopy 全量复制（排除 `target/`）到新路径，
+  两端 HEAD / 工作区一致，随后在新路径重建 release 产物。
+- 自启注册表项已从旧路径改为 `D:\xiaochengxu-dev\xshell\target\release\xshell.exe`。
+
 ## 未完成 / 需人工确认
 
-- **未提交、未推送**：工作区改动按逻辑应拆成三批（权限分组 UI / 组织更名 / 发布链硬化），
-  提交前需按 `gits/` 惯例补记录并跑全量门禁。
-- `target/release/xshell.exe` 仍被正在运行的实例（PID 40020）锁住，release 产物尚未刷新；
-  产物验证用的是 debug 构建。
+- **旧目录尚未删除**：`D:\work\xiaozhai-dev` 仍是本 DSH 会话的工作目录，会话结束前删不掉；
+  关掉 DSH 后执行 `cmd /c rmdir /s /q D:\work\xiaozhai-dev` 即可（新路径已验证可用）。
+- 旧路径上的 `target/`（约 5.4 GB）随旧目录一起待删；新路径已重建 release 产物。
 - 首次打 tag（`v0.4.0`）前建议先 `workflow_dispatch` 在 main 上走一遍「构建 + 全部门禁」。
