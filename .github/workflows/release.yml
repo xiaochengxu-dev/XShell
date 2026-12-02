@@ -117,7 +117,7 @@ jobs:
       # 手动 dispatch：只在分支上留产物，方便先验证「构建 + 门禁」这一段。
       - name: 上传产物（手动 dispatch 用，不发版）
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0（node24）
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0（node24）
         with:
           name: xshell-exe-${{ github.sha }}
           path: |

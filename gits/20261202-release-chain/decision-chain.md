@@ -56,7 +56,7 @@
 - **代价**：钉 SHA 后不会自动拿到上游安全修复，依赖 dependabot 的 PR 被及时处理。
 - **回退**：去掉 `@<sha>` 后的注释与 SHA 改回 `@v4` 即可；或让 dependabot PR 自动合并。
 - **2026-12-02 追加**：CI 报 Node 20 弃用告警（`checkout` / `upload-artifact` 被强制跑在 node24 上），
-  把这两个单独提到 **v5.0.0（node24）**，仍钉 SHA；其余保持 v2/v4 不动——升大版本只按需做，
+  把这两个单独提到 `checkout v5.0.0` + `upload-artifact v6.0.0`（都是 node24），仍钉 SHA；其余保持 v2/v4 不动——升大版本只按需做，
   不跟着上游最新走。
 
 ## ADR-6 权限分组只做展示层
