@@ -470,6 +470,10 @@ pub struct FetchSpec {
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     pub timeout: Duration,
+    /// false = 不跟随重定向，把 3xx 与 `location` 原样回给调用方。
+    /// 用于「跳转即答案」的接口（音源直链）：壳只做一次请求，**不会**去连跳转目标，
+    /// 因此目标是不是 https、在不在白名单，都不影响这次调用。
+    pub follow: bool,
 }
 
 pub struct FetchOutcome {
@@ -484,6 +488,7 @@ const FETCH_RESPONSE_HEADERS: &[&str] = &[
     "etag",
     "last-modified",
     "cache-control",
+    "location",
 ];
 
 /// 文本 / JSON 出网：≤4MB、UTF-8、二进制拒。
@@ -502,7 +507,17 @@ pub fn fetch_text(policy: &NetPolicy, spec: &FetchSpec) -> Result<FetchOutcome, 
     let agent = build_agent(spec.timeout);
 
     let (final_url, res) = if spec.method == "GET" {
-        get_following(&agent, policy, &url, &spec.headers)?
+        if spec.follow {
+            get_following(&agent, policy, &url, &spec.headers)?
+        } else {
+            // 只发一次、不跟随：调用方要的是 302 的 Location，而不是跳过去的内容。
+            let mut rb = agent.get(url.as_str());
+            for (k, v) in &spec.headers {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+            let res = rb.call().map_err(map_ureq_error)?;
+            (url.clone(), res)
+        }
     } else {
         let body = spec.body.as_deref().unwrap_or("");
         if body.len() > MAX_POST_BODY {
@@ -527,6 +542,20 @@ pub fn fetch_text(policy: &NetPolicy, spec: &FetchSpec) -> Result<FetchOutcome, 
     let _ = &final_url;
 
     let status = res.status().as_u16();
+    // 不跟随时把 3xx 原样回给调用方（body 为空，content-type 往往缺失）
+    if !spec.follow && (300..400).contains(&status) {
+        let mut headers = Vec::new();
+        for name in FETCH_RESPONSE_HEADERS {
+            if let Some(v) = header_str(&res, name) {
+                headers.push(((*name).to_string(), v.to_string()));
+            }
+        }
+        return Ok(FetchOutcome {
+            status,
+            headers,
+            body: String::new(),
+        });
+    }
     if status == 204 {
         return Ok(FetchOutcome {
             status,
@@ -2620,5 +2649,60 @@ mod tests {
         assert_eq!(spec.rel, "media/a.exe");
         assert!(validate_download_rel(&spec.rel).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// follow:false 必须把 3xx 与 location 原样回给调用方，且不去连跳转目标。
+    #[test]
+    fn fetch_without_follow_returns_302_and_location() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let th_hits = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                th_hits.fetch_add(1, Ordering::Relaxed);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://m801.music.126.net/x.mp3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let policy = NetPolicy::new(
+            "https://app.example",
+            &[],
+            vec![approved("127.0.0.1", addr.port(), "http")],
+        );
+        let mk = |follow: bool| FetchSpec {
+            url: format!("http://{addr}/song.mp3"),
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+            timeout: Duration::from_secs(5),
+            follow,
+        };
+
+        // ① 不跟随：302 + location 原样回，body 为空，且只打了一次上游
+        let out = fetch_text(&policy, &mk(false)).expect("302 应正常返回，而不是 EBADTYPE / EPERM");
+        assert_eq!(out.status, 302);
+        let loc = out
+            .headers
+            .iter()
+            .find(|(k, _)| k == "location")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(loc, Some("https://m801.music.126.net/x.mp3"));
+        assert!(out.body.is_empty(), "302 不应带回 body");
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "不跟随就不该打第二次");
+
+        // ② 跟随：跳转目标不在白名单 → EPERM（反证我们确实没有去连它）
+        let err = match fetch_text(&policy, &mk(true)) {
+            Ok(_) => panic!("跳到未批准域应被拒"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "EPERM");
     }
 }

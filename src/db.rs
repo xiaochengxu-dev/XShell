@@ -20,7 +20,7 @@ use crate::model::{
 };
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub struct Db {
     conn: Connection,
@@ -209,6 +209,16 @@ impl Db {
                 kind        TEXT NOT NULL,
                 approved_at INTEGER NOT NULL,
                 PRIMARY KEY (app_id, kind),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+
+            -- v4 新增：应用自带扩展的启动参数确认（壳只存 hash，不存路径/参数）
+            CREATE TABLE IF NOT EXISTS svc_approvals (
+                app_id      TEXT NOT NULL,
+                service_id  TEXT NOT NULL,
+                spec_hash   TEXT NOT NULL,
+                approved_at INTEGER NOT NULL,
+                PRIMARY KEY (app_id, service_id),
                 FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
             );
             "#,
@@ -775,6 +785,38 @@ impl Db {
         Ok(n)
     }
 
+    // ---------- 应用自带扩展的启动确认（v0.4） ----------
+
+    pub fn get_svc_approval(&self, app_id: &str, service_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT spec_hash FROM svc_approvals WHERE app_id = ?1 AND service_id = ?2",
+                params![app_id, service_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn upsert_svc_approval(&self, app_id: &str, service_id: &str, spec_hash: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO svc_approvals (app_id, service_id, spec_hash, approved_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(app_id, service_id) DO UPDATE SET spec_hash = excluded.spec_hash,
+                 approved_at = excluded.approved_at",
+            params![app_id, service_id, spec_hash, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_svc_approval(&self, app_id: &str, service_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM svc_approvals WHERE app_id = ?1 AND service_id = ?2",
+            params![app_id, service_id],
+        )?;
+        Ok(())
+    }
+
     // ---------- 运行时批准的下载类型（v0.3） ----------
 
     pub fn upsert_net_type(&self, app_id: &str, kind: &str) -> Result<()> {
@@ -1217,12 +1259,12 @@ mod tests {
         let n: i64 = db
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('net_hosts','downloads','net_types')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('net_hosts','downloads','net_types','svc_approvals')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, 4);
         assert!(has_column(&db.conn, "downloads", "resume_from").unwrap());
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -1405,8 +1447,28 @@ mod tests {
     }
 
     #[test]
-    fn net_hosts_roundtrip_and_download_lifecycle() {
-        let path = temp_db("net");
+    fn svc_approvals_roundtrip_and_update() {
+        let path = temp_db("svc");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a9")).unwrap();
+        assert_eq!(db.get_svc_approval("a9", "engine").unwrap(), None);
+        db.upsert_svc_approval("a9", "engine", "h1").unwrap();
+        assert_eq!(
+            db.get_svc_approval("a9", "engine").unwrap().as_deref(),
+            Some("h1")
+        );
+        // 更新 exe/参数 = 覆盖 hash（用户重新确认后）
+        db.upsert_svc_approval("a9", "engine", "h2").unwrap();
+        assert_eq!(
+            db.get_svc_approval("a9", "engine").unwrap().as_deref(),
+            Some("h2")
+        );
+        db.delete_svc_approval("a9", "engine").unwrap();
+        assert_eq!(db.get_svc_approval("a9", "engine").unwrap(), None);
+    }
+
+    #[test]
+    fn net_hosts_roundtrip_and_download_lifecycle() {        let path = temp_db("net");
         let db = Db::open(&path).unwrap();
         db.insert_app(&sample_app("a6")).unwrap();
 

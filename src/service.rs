@@ -1,0 +1,415 @@
+//! 应用自带扩展（本地服务）：壳只做「开关 + 转发」。
+//!
+//! 契约（见 `docs/本地引擎托管与端口治理方案.md`）：
+//! - 扩展的安装 / 删除 / 配置 / 更新由**应用自己**负责（XPlayer 的插件系统）；
+//! - 壳只提供：用户确认后启动进程、停止、状态查询，以及把 `svc.localhost/<id>/...`
+//!   转发到该进程的 loopback 端口；
+//! - 壳不持久化 exe 路径与参数（只存确认过的 spec hash，见 `db::upsert_svc_approval`），
+//!   每次启动由应用带回 spec，hash 对不上就要求重新确认。
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+
+/// 页面侧逻辑主机（逻辑名由壳统一提供，应用不感知端口）。
+pub const HOST: &str = "svc.localhost";
+
+/// 启动后等待健康检查的总时长。
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
+const HEALTH_STEP: Duration = Duration::from_millis(250);
+
+/// 一次启动需要的全部信息；由应用每次 `svc.start` 带回。
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub id: String,
+    pub exe: String,
+    pub args: Vec<String>,
+    pub health: String,
+}
+
+impl Spec {
+    /// 只用于判断「用户确认过的启动参数有没有变」，不是安全哈希。
+    pub fn hash(&self) -> String {
+        let mut h = 0x811c9dc5u32;
+        let mut feed = |s: &str| {
+            for b in s.as_bytes() {
+                h ^= *b as u32;
+                h = h.wrapping_mul(0x01000193);
+            }
+        };
+        feed(&self.exe);
+        feed("\u{1f}");
+        for a in &self.args {
+            feed(a);
+            feed("\u{1e}");
+        }
+        feed(&self.health);
+        format!("{h:08x}")
+    }
+}
+
+struct Running {
+    port: u16,
+    child: Child,
+    /// Job 句柄（壳退出时 OS 负责杀子进程）。
+    #[cfg(windows)]
+    job: isize,
+}
+
+impl Drop for Running {
+    /// 只要从表里移除（stop / 崩溃回收 / 壳退出）就统一清理：杀进程 + 关 Job。
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(windows)]
+        if self.job != 0 {
+            unsafe {
+                CloseHandle(self.job as HANDLE);
+            }
+            self.job = 0;
+        }
+    }
+}
+
+/// 运行中的扩展：按 (app_id, service_id) 隔离。
+pub struct Supervisor {
+    inner: Mutex<HashMap<(String, String), Running>>,
+}
+
+impl Default for Supervisor {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Supervisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 运行中返回端口；进程已退出则顺手回收（崩溃/被外部杀掉后不再假装 running）。
+    pub fn status(&self, app: &str, id: &str) -> Option<u16> {
+        let Ok(mut map) = self.inner.lock() else {
+            return None;
+        };
+        let key = (app.to_string(), id.to_string());
+        let dead = match map.get_mut(&key) {
+            Some(r) => matches!(r.child.try_wait(), Ok(Some(_))),
+            None => return None,
+        };
+        if dead {
+            map.remove(&key);
+            None
+        } else {
+            map.get(&key).map(|r| r.port)
+        }
+    }
+
+    pub fn stop(&self, app: &str, id: &str) -> bool {
+        let Ok(mut map) = self.inner.lock() else {
+            return false;
+        };
+        map.remove(&(app.to_string(), id.to_string())).is_some()
+    }
+
+    pub fn stop_app(&self, app: &str) {
+        let keys: Vec<(String, String)> = match self.inner.lock() {
+            Ok(m) => m
+                .keys()
+                .filter(|(a, _)| a == app)
+                .cloned()
+                .collect(),
+            Err(_) => return,
+        };
+        for (a, id) in keys {
+            self.stop(&a, &id);
+        }
+    }
+
+    /// 启动并等健康检查；**会阻塞到健康或超时**，调用方必须放到工作线程。
+    /// 端口由壳动态分配；绑定冲突（子进程很快退出）会自动换端口重试，最多 3 次。
+    pub fn start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
+        self.stop(app, &spec.id);
+        let mut last = String::new();
+        for _ in 0..3 {
+            match self.try_start(app, spec) {
+                Ok(port) => return Ok(port),
+                Err(e) => last = e,
+            }
+        }
+        Err(if last.is_empty() {
+            "扩展启动失败".to_string()
+        } else {
+            last
+        })
+    }
+
+    fn try_start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
+        let port = pick_port()?;
+        let mut cmd = Command::new(&spec.exe);
+        cmd.args(substitute(&spec.args, port))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动扩展失败（{}）：{e}", spec.exe))?;
+        #[cfg(windows)]
+        let job = match create_job(&child) {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        if !wait_healthy(port, &spec.health, HEALTH_TIMEOUT, &mut child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            #[cfg(windows)]
+            unsafe {
+                CloseHandle(job as HANDLE);
+            }
+            return Err(format!(
+                "扩展启动后 {} 秒内健康检查未通过（{}）",
+                HEALTH_TIMEOUT.as_secs(),
+                spec.health
+            ));
+        }
+        let Ok(mut map) = self.inner.lock() else {
+            let _ = child.kill();
+            return Err("内部状态锁失败".into());
+        };
+        map.insert(
+            (app.to_string(), spec.id.clone()),
+            Running {
+                port,
+                child,
+                #[cfg(windows)]
+                job,
+            },
+        );
+        Ok(port)
+    }
+
+}
+
+fn pick_port() -> Result<u16, String> {
+    let l = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("分配端口失败：{e}"))?;
+    let port = l.local_addr().map_err(|e| e.to_string())?.port();
+    drop(l);
+    Ok(port)
+}
+
+fn substitute(args: &[String], port: u16) -> Vec<String> {
+    args.iter()
+        .map(|a| a.replace("{port}", &port.to_string()))
+        .collect()
+}
+
+fn wait_healthy(port: u16, path: &str, timeout: Duration, child: &mut Child) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // 子进程提前退出（最常见：端口被抢、exe 参数错），立即失败换端口重试。
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        if probe(port, path) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(HEALTH_STEP);
+    }
+}
+
+fn probe(port: u16, path: &str) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        }
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match s.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn create_job(child: &Child) -> Result<isize, String> {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err("创建 Job 对象失败".into());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return Err("设置 Job 失败".into());
+        }
+        let handle = child.as_raw_handle() as HANDLE;
+        if AssignProcessToJobObject(job, handle) == 0 {
+            CloseHandle(job);
+            return Err("把扩展加入 Job 失败".into());
+        }
+        Ok(job as isize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_changes_with_args() {
+        let a = Spec {
+            id: "x".into(),
+            exe: "C:/a.exe".into(),
+            args: vec!["web".into(), "-p".into(), "{port}".into()],
+            health: "/h".into(),
+        };
+        let mut b = a.clone();
+        b.args[0] = "serve".into();
+        assert_ne!(a.hash(), b.hash());
+        assert_eq!(a.hash(), a.clone().hash());
+    }
+
+    #[test]
+    fn substitute_replaces_port() {
+        let args = vec!["web".to_string(), "-p".to_string(), "{port}".to_string()];
+        assert_eq!(substitute(&args, 37777), vec!["web", "-p", "37777"]);
+    }
+
+    #[test]
+    fn pick_port_is_bindable() {
+        let p = pick_port().unwrap();
+        assert!(p > 0);
+        assert!(TcpListener::bind(("127.0.0.1", p)).is_ok());
+    }
+
+    #[test]
+    fn probe_accepts_200() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let th = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        assert!(probe(port, "/api/ai/index"));
+        th.join().unwrap();
+    }
+
+    /// 多插件/多服务隔离：同一个 App 可以跑多个服务，不同 App 可以用同一个 service id。
+    /// 用 PowerShell 起一个最小 HTTP 服务当 stub（raw TcpListener，不需要管理员）。
+    #[cfg(windows)]
+    #[test]
+    fn runs_multiple_services_and_isolates_stop() {
+        let script = std::env::temp_dir().join("xshell-svc-stub.ps1");
+        std::fs::write(
+            &script,
+            r#"
+param([int]$Port)
+$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+$l.Start()
+while ($true) {
+  $c = $l.AcceptTcpClient()
+  $s = $c.GetStream()
+  $b = New-Object byte[] 1024
+  [void]$s.Read($b, 0, 1024)
+  $r = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+  $s.Write($r, 0, $r.Length)
+  $s.Close()
+  $c.Close()
+}
+"#,
+        )
+        .unwrap();
+        let spec = service_spec(&script, "s1");
+        let sup = Supervisor::new();
+
+        let p1 = sup.start("app-a", &spec).unwrap();
+        let mut spec2 = spec.clone();
+        spec2.id = "s2".into();
+        let p2 = sup.start("app-a", &spec2).unwrap();
+        let mut spec3 = spec.clone();
+        spec3.id = "s1".into();
+        let p3 = sup.start("app-b", &spec3).unwrap();
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_eq!(sup.status("app-a", "s1"), Some(p1));
+        assert_eq!(sup.status("app-a", "s2"), Some(p2));
+        assert_eq!(sup.status("app-b", "s1"), Some(p3));
+
+        // 停一个不影响其它两个
+        assert!(sup.stop("app-a", "s1"));
+        assert_eq!(sup.status("app-a", "s1"), None);
+        assert_eq!(sup.status("app-a", "s2"), Some(p2));
+        assert_eq!(sup.status("app-b", "s1"), Some(p3));
+        assert!(sup.stop("app-a", "s2"));
+        assert!(sup.stop("app-b", "s1"));
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[cfg(windows)]
+    fn service_spec(script: &std::path::Path, id: &str) -> Spec {
+        Spec {
+            id: id.to_string(),
+            exe: "powershell.exe".to_string(),
+            args: vec![
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                script.to_string_lossy().to_string(),
+                "{port}".into(),
+            ],
+            health: "/health".into(),
+        }
+    }
+}

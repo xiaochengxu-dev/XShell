@@ -25,6 +25,7 @@ mod net;
 mod overlay;
 mod panel;
 mod paths;
+mod service;
 mod util;
 
 use std::collections::{HashMap, HashSet};
@@ -138,6 +139,20 @@ enum UserEvent {
         /// `None` = 用户取消。
         path: Option<String>,
     },
+    /// 用户选完扩展 exe 并确认了启动参数（v0.4 `svc.install` 的异步回包）。
+    SvcPicked {
+        app_id: String,
+        call_id: String,
+        /// `None` = 取消；`Some` 才表示已确认。
+        exe: Option<String>,
+    },
+    /// 扩展启动完成（v0.4 `svc.start` 的异步回包）。
+    SvcStarted {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        result: Box<Result<Value, CapError>>,
+    },
     /// 全局快捷键触发（R10）：`id` 是 `RegisterHotKey` 的 id。
     Hotkey(i32),
     /// `net.fetch` 完成（v0.3）。
@@ -243,6 +258,16 @@ struct PendingPick {
     label: String,
 }
 
+/// 一次进行中的 `svc.install`（选 exe + 确认命令行；同一 App 同时只允许一个）。
+struct PendingSvc {
+    app_id: String,
+    window_key: String,
+    call_id: String,
+    id: String,
+    args: Vec<String>,
+    health: String,
+}
+
 /// 一次进行中的下载（v0.3）：只保留取消句柄与占用键。
 struct DownloadHandle {
     app_id: String,
@@ -310,6 +335,10 @@ struct Shell {
     hotkeys: HotkeyManager,
     /// 进行中的外部目录选择（R1）。
     pending_pick: Option<PendingPick>,
+    /// 进行中的扩展安装确认（v0.4）。
+    pending_svc: Option<PendingSvc>,
+    /// 应用自带扩展的进程监管（v0.4：只做开关 + 转发）。
+    svc: Arc<service::Supervisor>,
     /// 进行中的下载（v0.3）：download_id -> 取消句柄。
     downloads: HashMap<String, DownloadHandle>,
     /// 下载进度合并：download_id -> 上次投递时刻。
@@ -797,6 +826,8 @@ impl Shell {
             sessions: HashMap::new(),
             hotkeys: HotkeyManager::new(),
             pending_pick: None,
+            pending_svc: None,
+            svc: Arc::new(service::Supervisor::new()),
             downloads: HashMap::new(),
             progress_seen: HashMap::new(),
             progress_bytes: HashMap::new(),
@@ -851,6 +882,17 @@ impl Shell {
                 call_id,
                 path,
             } => self.on_dir_picked(&app_id, &call_id, path),
+            UserEvent::SvcPicked {
+                app_id,
+                call_id,
+                exe,
+            } => self.on_svc_picked(&app_id, &call_id, exe),
+            UserEvent::SvcStarted {
+                app_id,
+                window_key,
+                call_id,
+                result,
+            } => self.on_svc_started(&app_id, &window_key, &call_id, *result),
             UserEvent::Hotkey(id) => self.on_hotkey(id),
             UserEvent::NetFetched {
                 app_id,
@@ -2312,6 +2354,11 @@ impl Shell {
             "net.download.list" => self.net_download_list(app_id).map(Some),
             "net.hosts.request" => self.net_host_request(app_id, window_key, args, call_id),
             "net.types.request" => self.net_type_request(app_id, window_key, args, call_id),
+            "svc.install" => self.svc_install(app_id, window_key, args, call_id),
+            "svc.start" => self.svc_start(app_id, window_key, args, call_id),
+            "svc.stop" => self.svc_stop(app_id, args).map(Some),
+            "svc.status" => self.svc_status(app_id, args).map(Some),
+            "svc.forget" => self.svc_forget(app_id, args).map(Some),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -2576,6 +2623,251 @@ impl Shell {
         self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
     }
 
+    // ---------- v0.4：应用自带扩展（壳只做开关 + 转发） ----------
+
+    /// `svc.install`：选 exe → 展示最终命令行 → 确认后记住 spec hash。
+    /// 安装/删除/配置/更新都由应用自己的插件系统负责，壳只记「用户确认过这套启动参数」。
+    fn svc_install(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let id = svc_id(args)?;
+        let cmd_args = svc_args(args)?;
+        let health = svc_health(args)?;
+        if let Some(p) = &self.pending_svc {
+            if p.app_id == app_id {
+                return Err(CapError::new("EBUSY", "已有进行中的扩展安装确认"));
+            }
+        }
+        let th_app = app_id.to_string();
+        let th_call = call_id.to_string();
+        let proxy = self.proxy.clone();
+        let args_for_thread = cmd_args.clone();
+        std::thread::spawn(move || {
+            let exe = rfd::FileDialog::new()
+                .set_title("选择扩展程序（exe）")
+                .add_filter("可执行文件", &["exe"])
+                .pick_file()
+                .map(|p| p.to_string_lossy().to_string());
+            let picked = match exe {
+                Some(exe) => {
+                    let line = format!(
+                        "将运行：\n{}\n\n参数：{}\n\n只在你亲自选择并确认后才会启动；壳会记住这套参数。",
+                        exe,
+                        args_for_thread.join(" ")
+                    );
+                    let ok = rfd::MessageDialog::new()
+                        .set_title("确认扩展启动参数")
+                        .set_description(line)
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show()
+                        == rfd::MessageDialogResult::Yes;
+                    if ok {
+                        Some(exe)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let _ = proxy.send_event(UserEvent::SvcPicked {
+                app_id: th_app,
+                call_id: th_call,
+                exe: picked,
+            });
+        });
+        self.pending_svc = Some(PendingSvc {
+            app_id: app_id.to_string(),
+            window_key: window_key.to_string(),
+            call_id: call_id.to_string(),
+            id,
+            args: cmd_args,
+            health,
+        });
+        Ok(None)
+    }
+
+    fn on_svc_picked(&mut self, app_id: &str, call_id: &str, exe: Option<String>) {
+        let Some(p) = self.pending_svc.take() else {
+            return;
+        };
+        if p.app_id != app_id || p.call_id != call_id {
+            self.pending_svc = Some(p);
+            return;
+        }
+        let alive = self
+            .sessions
+            .values()
+            .any(|s| s.app_id == app_id && s.window_key == p.window_key);
+        let result: Result<Value, CapError> = match exe {
+            None => Ok(json!({ "cancelled": true })),
+            Some(_) if !alive => Ok(json!({ "cancelled": true })),
+            Some(exe) => {
+                let spec = service::Spec {
+                    id: p.id.clone(),
+                    exe: exe.clone(),
+                    args: p.args.clone(),
+                    health: p.health.clone(),
+                };
+                match self
+                    .core
+                    .db
+                    .upsert_svc_approval(app_id, &p.id, &spec.hash())
+                {
+                    Ok(()) => {
+                        // 更新场景：旧实例先停，下一次 start 会用新 exe。
+                        self.svc.stop(app_id, &p.id);
+                        self.core.audit.record(
+                            "svc.install",
+                            Some(app_id),
+                            json!({ "id": p.id, "exe": exe }),
+                        );
+                        Ok(json!({ "cancelled": false, "id": p.id, "exe": exe, "installed": true }))
+                    }
+                    Err(e) => Err(CapError::new("EIO", e.to_string())),
+                }
+            }
+        };
+        self.resolve_window(app_id, &p.window_key, call_id, &result);
+    }
+
+    /// `svc.start`：校验 spec hash → 后台启动并等健康检查 → 返回逻辑地址。
+    fn svc_start(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let id = svc_id(args)?;
+        let exe = str_arg(args, "exe")?;
+        let cmd_args = svc_args(args)?;
+        let health = svc_health(args)?;
+        if !std::path::Path::new(&exe).is_file() {
+            return Err(CapError::new("ENOENT", "扩展 exe 不存在，请重新安装"));
+        }
+        let spec = service::Spec {
+            id: id.clone(),
+            exe,
+            args: cmd_args,
+            health,
+        };
+        let approved = self
+            .core
+            .db
+            .get_svc_approval(app_id, &id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        if approved.as_deref() != Some(spec.hash().as_str()) {
+            return Err(CapError::new(
+                "EPERM",
+                "扩展启动参数未确认或已变化，请重新安装确认",
+            ));
+        }
+        let svc = self.svc.clone();
+        let proxy = self.proxy.clone();
+        let app = app_id.to_string();
+        let key = window_key.to_string();
+        let call = call_id.to_string();
+        let id_for_result = id.clone();
+        std::thread::spawn(move || {
+            let result = svc
+                .start(&app, &spec)
+                .map(|_| {
+                    json!({
+                        "running": true,
+                        "baseUrl": format!("https://{}/{}", service::HOST, id_for_result),
+                    })
+                })
+                .map_err(|e| CapError::new("EIO", e));
+            let _ = proxy.send_event(UserEvent::SvcStarted {
+                app_id: app,
+                window_key: key,
+                call_id: call,
+                result: Box::new(result),
+            });
+        });
+        Ok(None)
+    }
+
+    fn on_svc_started(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        result: Result<Value, CapError>,
+    ) {
+        match &result {
+            Ok(_) => self
+                .core
+                .audit
+                .record("svc.start", Some(app_id), json!({ "ok": true })),
+            Err(e) => self.core.audit.record(
+                "svc.start",
+                Some(app_id),
+                json!({ "ok": false, "code": e.code, "message": e.msg }),
+            ),
+        }
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    fn svc_stop(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let id = svc_id(args)?;
+        let stopped = self.svc.stop(app_id, &id);
+        self.core
+            .audit
+            .record("svc.stop", Some(app_id), json!({ "id": id, "stopped": stopped }));
+        Ok(json!({ "running": false, "stopped": stopped }))
+    }
+
+    fn svc_status(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let id = svc_id(args)?;
+        let installed = self
+            .core
+            .db
+            .get_svc_approval(app_id, &id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+            .is_some();
+        let running = self.svc.status(app_id, &id);
+        // 端口是壳的内部实现细节：不返回给页面（页面只用 `svc.localhost/<id>`）。
+        Ok(json!({ "installed": installed, "running": running.is_some() }))
+    }
+
+    fn svc_forget(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let id = svc_id(args)?;
+        self.svc.stop(app_id, &id);
+        self.core
+            .db
+            .delete_svc_approval(app_id, &id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        self.core
+            .audit
+            .record("svc.forget", Some(app_id), json!({ "id": id }));
+        Ok(json!({ "forgotten": true }))
+    }
+
+    /// 把 `svc.localhost` 的转发目标登记成就绪的 loopback 主机（不弹框，审计里记逻辑名）。
+    fn allow_loopback(&mut self, app_id: &str, port: u16) -> Result<(), CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let hosts = self.core.db.list_net_hosts(app_id).map_err(eio)?;
+        for h in hosts.iter().filter(|h| h.host == "127.0.0.1") {
+            let _ = self.core.db.remove_net_host(app_id, &h.host, h.port, &h.scheme);
+        }
+        self.core
+            .db
+            .upsert_net_host(&model::NetHost {
+                app_id: app_id.to_string(),
+                host: "127.0.0.1".into(),
+                port,
+                scheme: "http".into(),
+                approved_at: util::now_ms(),
+            })
+            .map_err(eio)?;
+        Ok(())
+    }
+
     // ---------- v0.3：网络出口与下载 ----------
 
     fn net_policy(&self, app_id: &str) -> Result<NetPolicy, CapError> {
@@ -2608,7 +2900,22 @@ impl Shell {
         args: &Value,
         call_id: &str,
     ) -> Result<Option<Value>, CapError> {
-        let url = str_arg(args, "url")?;
+        let mut url = str_arg(args, "url")?;
+        // v0.4：应用自带扩展的逻辑地址 `https://svc.localhost/<id>/...` → 该扩展的 loopback 端口。
+        // 页面与插件只认逻辑名；端口由壳分配，换端口不影响应用配置。
+        let mut svc_audit: Option<(String, String)> = None;
+        if let Some((id, tail)) = parse_svc_url(&url) {
+            // svc.status 的权限映射到 svc.local（CAPS 里同一权限组）。
+            self.core.check_perm(app_id, "svc.status")?;
+            let port = self
+                .svc
+                .status(app_id, &id)
+                .ok_or_else(|| CapError::new("ENOENT", "扩展未启动：请先调用 svc.start"))?;
+            self.allow_loopback(app_id, port)?;
+            let audit_path = format!("/{id}{}", tail.split('?').next().unwrap_or(""));
+            url = format!("http://127.0.0.1:{port}{tail}");
+            svc_audit = Some((service::HOST.to_string(), audit_path));
+        }
         let method = args
             .get("method")
             .and_then(|v| v.as_str())
@@ -2640,14 +2947,23 @@ impl Shell {
         if !self.allow_net_rate(app_id) {
             return Err(CapError::new("EBUSY", "net.fetch 超过 20 次/秒"));
         }
-        let host = parsed.host_str().unwrap_or("").to_string();
-        let path = truncate_chars(parsed.path(), 40);
+        // follow:false = 不跟随重定向，把 302 与 location 原样回给 App。
+        // 用途：音源直链这类「跳转即答案」的接口，App 需要自己决定跳过去还是改写协议。
+        let follow = args.get("follow").and_then(|v| v.as_bool()).unwrap_or(true);
+        let (host, path) = match svc_audit {
+            Some((h, p)) => (h, truncate_chars(&p, 40)),
+            None => (
+                parsed.host_str().unwrap_or("").to_string(),
+                truncate_chars(parsed.path(), 40),
+            ),
+        };
         let spec = net::FetchSpec {
             url,
             method,
             headers,
             body,
             timeout: Duration::from_millis(timeout_ms),
+            follow,
         };
         let proxy = self.proxy.clone();
         let app = app_id.to_string();
@@ -4655,6 +4971,8 @@ impl Shell {
             self.close_app_overlays(app_id, "main-closed");
             self.hotkeys.unregister_app(app_id);
             self.cancel_app_downloads(app_id);
+            // v0.4：应用关了，它自带的扩展也一起收掉（壳不留下孤儿进程）。
+            self.svc.stop_app(app_id);
             self.net_rate.remove(app_id);
             self.pending_hosts.remove(app_id);
             let prefix = format!("{app_id}|");
@@ -4794,6 +5112,11 @@ fn is_shell_cap(cap: &str) -> bool {
             | "net.download.list"
             | "net.hosts.request"
             | "net.types.request"
+            | "svc.install"
+            | "svc.start"
+            | "svc.stop"
+            | "svc.status"
+            | "svc.forget"
     )
 }
 
@@ -4872,6 +5195,79 @@ fn str_arg(args: &Value, key: &str) -> Result<String, CapError> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| CapError::new("EINVAL", format!("缺少参数: {key}")))
+}
+
+// ---------- v0.4：应用自带扩展的参数校验 ----------
+
+/// 解析 `https://svc.localhost/<id>/<rest>?<query>`。
+/// 返回 `(id, "/<rest>?<query>")`；不是该主机或缺少 id 时返回 `None`。
+fn parse_svc_url(raw: &str) -> Option<(String, String)> {
+    let u = url::Url::parse(raw).ok()?;
+    if u.host_str() != Some(service::HOST) {
+        return None;
+    }
+    let id = u.path_segments()?.next()?.to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let full = u.path().trim_start_matches('/');
+    let tail = full.strip_prefix(id.as_str()).unwrap_or("");
+    let q = u.query().map(|q| format!("?{q}")).unwrap_or_default();
+    Some((id, format!("{tail}{q}")))
+}
+
+/// 扩展 id：1-32 位小写字母/数字/-/_，且以字母开头（与 XPlayer 插件 id 同形）。
+fn svc_id(args: &Value) -> Result<String, CapError> {
+    let id = str_arg(args, "id")?;
+    let ok = !id.is_empty()
+        && id.len() <= 32
+        && id.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !ok {
+        return Err(CapError::new(
+            "EINVAL",
+            "id 须为 1-32 位小写字母/数字/-/_，且以字母开头",
+        ));
+    }
+    Ok(id)
+}
+
+/// 启动参数：字符串数组，必须含 `{port}`（壳负责把随机端口填进去）。
+fn svc_args(args: &Value) -> Result<Vec<String>, CapError> {
+    let arr = args
+        .get("args")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| CapError::new("EINVAL", "args 必须是字符串数组"))?;
+    let mut out = Vec::new();
+    for v in arr {
+        out.push(
+            v.as_str()
+                .ok_or_else(|| CapError::new("EINVAL", "args 必须是字符串数组"))?
+                .to_string(),
+        );
+    }
+    if out.is_empty() {
+        return Err(CapError::new("EINVAL", "args 不能为空"));
+    }
+    if !out.iter().any(|a| a.contains("{port}")) {
+        return Err(CapError::new("EINVAL", "args 必须包含 {port} 占位符"));
+    }
+    Ok(out)
+}
+
+/// 健康检查路径（必须是以 / 开头的同端口路径）。
+fn svc_health(args: &Value) -> Result<String, CapError> {
+    let h = args
+        .get("health")
+        .and_then(|v| v.as_str())
+        .unwrap_or("/")
+        .to_string();
+    if !h.starts_with('/') {
+        return Err(CapError::new("EINVAL", "health 必须以 / 开头"));
+    }
+    Ok(h)
 }
 
 /// 从命令参数提取用户批准的权限清单。
@@ -5058,11 +5454,35 @@ mod tests {
             "net.download.list",
             "net.hosts.request",
             "net.types.request",
+            "svc.install",
+            "svc.start",
+            "svc.stop",
+            "svc.status",
+            "svc.forget",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }
         assert!(!is_shell_cap("fs.read"));
         assert!(!is_shell_cap("sys.info"));
+    }
+
+    #[test]
+    fn parses_service_logical_urls() {
+        assert_eq!(
+            parse_svc_url("https://svc.localhost/s1/music/search?q=a%20b"),
+            Some(("s1".to_string(), "/music/search?q=a%20b".to_string()))
+        );
+        assert_eq!(
+            parse_svc_url("https://svc.localhost/s1"),
+            Some(("s1".to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_svc_url("https://svc.localhost/s1/health"),
+            Some(("s1".to_string(), "/health".to_string()))
+        );
+        // 不是扩展逻辑主机 / 没有 id：都不改写
+        assert_eq!(parse_svc_url("https://svc.localhost/"), None);
+        assert_eq!(parse_svc_url("https://example.com/s1/x"), None);
     }
 
     #[test]

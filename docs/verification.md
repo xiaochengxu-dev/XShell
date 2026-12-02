@@ -333,3 +333,48 @@ cargo build --locked --release
 
 > 多连接只在 `total ≥ 64MB` 且服务端返回 `206` 时启用；小于阈值或服务端不支持 Range 会
 > 自动回退单连接，属于预期行为。
+
+## 13. v0.4：应用扩展（`svc.*`）
+
+### 13.1 准备
+
+- 新壳（bridge 0.4，schema v4）；
+- 测试应用 manifest 声明 `svc.local` 并批准；
+- 准备一个本地可执行文件当扩展：接受 `-p <port>` 监听 loopback，`GET /health` 返回 200。
+
+### 13.2 正向
+
+| 步骤 | 预期 |
+|---|---|
+| 点「安装」→ 系统文件框选 exe → 确认框 | 确认框显示**完整命令行**；`svc.status.installed=true`；`svc_approvals` 只有 hash，无路径/参数 |
+| 点「启动」 | 返回 `baseUrl=https://svc.localhost/<id>`；配置/截图里**没有端口** |
+| `net.fetch("https://svc.localhost/<id>/health")` | 200；审计 `host=svc.localhost`，不记端口 |
+| 点「停止」 | 进程消失；`svc.status.running=false` |
+| 关闭应用窗口 | 扩展进程一起消失（Job `KILL_ON_JOB_CLOSE` 兜底） |
+| 点「更新/重新选择」换 exe | 确认框再现；旧进程先停；启动用新 exe |
+| 删除插件 | `svc.forget`：记录删除；再 `svc.start` 报 `EPERM`（未确认） |
+| 同一 App 两个插件各带一个服务 | 两个随机端口互不影响；停一个另一个仍 `running`（自动化：`service::tests::runs_multiple_services_and_isolates_stop`） |
+| 两个 App 用同一个 service_id | 各自独立实例；A 的 `svc.stop` 不影响 B |
+
+### 13.3 反例（全绿才算过）
+
+| 步骤 | 预期 |
+|---|---|
+| 未批准 `svc.local` 时调用 `svc.install` | `EPERM`，不弹文件框 |
+| 改 `args` 后不重新安装直接 `svc.start` | `EPERM`（hash 不一致），提示重新确认 |
+| 端口被抢 | 子进程提前退出 → 自动换端口重试（≤3 次）；仍失败给 `EIO` |
+| 扩展运行中崩掉 | `svc.status.running=false`（回收运行态，不假装在跑） |
+| 页面请求 `svc.localhost` 但扩展未启动 | `ENOENT`，提示先 `svc.start` |
+| 审计回包 | 无端口、无 args、无 query |
+
+### 13.4 工程门禁
+
+```powershell
+cargo test              # service::tests::* + db::tests::svc_approvals_*
+cargo build --release
+```
+
+| 步骤 | 预期 |
+|---|---|
+| 用 v3 的 `shell.db` 启动 | 迁移到 `user_version=4`，生成 `shell.db.bak-v3`；旧数据不变 |
+| `svc_approvals` 表 | 存在；卸载应用时级联删除 |

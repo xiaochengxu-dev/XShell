@@ -18,7 +18,7 @@ pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 桥协议版本（与发布版本**解耦**，见 `docs/xshell-v0.2-实施规划.md` ADR-2）。
 ///
 /// 能力探测只看 `sys.info.caps`；`caps[].since` 用这里的语义。
-pub const BRIDGE_VERSION: &str = "0.3";
+pub const BRIDGE_VERSION: &str = "0.4";
 
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
@@ -52,6 +52,10 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     (
         "net.download",
         "从网络下载音乐/视频/图片/PDF 到授权目录（来源、类型、大小与完整性均受检查）",
+    ),
+    (
+        "svc.local",
+        "在本机运行该应用自带的扩展程序（只经壳启动/转发；可执行文件由你在系统文件框里选，壳记住确认过的启动参数）",
     ),
 ];
 
@@ -221,6 +225,32 @@ pub const CAPS: &[CapDescriptor] = &[
         name: "net.types.request",
         since: "0.3",
         perm: None,
+    },
+    // ---- bridge 0.4：应用自带扩展（本地服务：壳只做开关与转发）----
+    CapDescriptor {
+        name: "svc.install",
+        since: "0.4",
+        perm: Some("svc.local"),
+    },
+    CapDescriptor {
+        name: "svc.start",
+        since: "0.4",
+        perm: Some("svc.local"),
+    },
+    CapDescriptor {
+        name: "svc.stop",
+        since: "0.4",
+        perm: Some("svc.local"),
+    },
+    CapDescriptor {
+        name: "svc.status",
+        since: "0.4",
+        perm: Some("svc.local"),
+    },
+    CapDescriptor {
+        name: "svc.forget",
+        since: "0.4",
+        perm: Some("svc.local"),
     },
 ];
 
