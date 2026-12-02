@@ -822,6 +822,47 @@ impl Db {
         Ok(())
     }
 
+    /// 面板「应用扩展」用：列出该应用已确认过的扩展（service_id, spec_hash, approved_at）。
+    /// 面板只展示 id 与运行态，**不**展示 spec_hash（参数哈希，属调试信息）。
+    pub fn list_svc_approvals(&self, app_id: &str) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT service_id, spec_hash, approved_at FROM svc_approvals
+             WHERE app_id = ?1 ORDER BY service_id",
+        )?;
+        let rows = stmt.query_map(params![app_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------- 通用 KV（meta 表）：更新检查节流 / 待确认标记 ----------
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     // ---------- 运行时批准的下载类型（v0.3） ----------
 
     pub fn upsert_net_type(&self, app_id: &str, kind: &str) -> Result<()> {
@@ -1479,6 +1520,47 @@ mod tests {
         );
         db.delete_svc_approval("a9", "engine").unwrap();
         assert_eq!(db.get_svc_approval("a9", "engine").unwrap(), None);
+    }
+
+    #[test]
+    fn svc_approvals_list_for_panel() {
+        let path = temp_db("svc-list");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a10")).unwrap();
+        db.insert_app(&sample_app("a11")).unwrap();
+        db.upsert_svc_approval("a10", "localcache", "h1").unwrap();
+        db.upsert_svc_approval("a10", "engine", "h2").unwrap();
+        db.upsert_svc_approval("a11", "other", "h3").unwrap();
+        let list = db.list_svc_approvals("a10").unwrap();
+        assert_eq!(list.len(), 2);
+        // 按 service_id 排序，且只返回本应用的
+        assert_eq!(list[0].0, "engine");
+        assert_eq!(list[1].0, "localcache");
+        assert_eq!(list[1].1, "h1");
+        assert!(list.iter().all(|(id, _, _)| id != "other"));
+        assert!(db.list_svc_approvals("a12").unwrap().is_empty());
+    }
+
+    #[test]
+    fn meta_roundtrip_used_by_update_state() {
+        let path = temp_db("meta");
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.get_meta("update.checked.a1").unwrap(), None);
+        db.set_meta("update.checked.a1", "1700000000000").unwrap();
+        assert_eq!(
+            db.get_meta("update.checked.a1").unwrap().as_deref(),
+            Some("1700000000000")
+        );
+        // upsert
+        db.set_meta("update.checked.a1", "1700000000001").unwrap();
+        assert_eq!(
+            db.get_meta("update.checked.a1").unwrap().as_deref(),
+            Some("1700000000001")
+        );
+        db.delete_meta("update.checked.a1").unwrap();
+        assert_eq!(db.get_meta("update.checked.a1").unwrap(), None);
+        // 删除不存在的 key 是幂等的
+        db.delete_meta("update.checked.a1").unwrap();
     }
 
     #[test]

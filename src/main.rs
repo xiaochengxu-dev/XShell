@@ -101,6 +101,13 @@ const MAX_EVENT_BYTES: usize = 64 * 1024;
 /// `ev.publish` 的节流窗口（≈30 次/秒；超出按 topic 合并为最后一次）。
 const EVENT_THROTTLE_MS: u128 = 33;
 
+/// 启动后多久做第一次 manifest 更新检查（留给用户开应用的时间，别在启动瞬间打网络）。
+const UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// 之后的检查间隔。
+const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// 同一 App 两次检查的最小间隔（与 `UPDATE_INTERVAL` 对应，单位毫秒）。
+const UPDATE_CHECK_INTERVAL_MS: i64 = 24 * 3600 * 1000;
+
 /// 跨线程投递到事件循环的用户事件。
 enum UserEvent {
     Tray(TrayIconEvent),
@@ -128,6 +135,8 @@ enum UserEvent {
         app_id: String,
         result: Box<Result<PendingInstall, String>>,
     },
+    /// 定时器：该做一次 manifest 更新检查了（启动 5 分钟后 + 每 24h）。
+    UpdateTick,
     /// 导航守卫拦截到跨源跳转（§8.3）。
     NavBlocked {
         app_id: String,
@@ -693,6 +702,20 @@ impl Shell {
     ) -> anyhow::Result<Self> {
         let cfg = paths::load_config();
         let panel_pref = cfg.panel.sanitized();
+        // v0.4.1：定时检查 manifest 更新（启动 5 分钟后、之后每 24h）。
+        // 只拉 manifest，不打扰用户；需要重新审批时在面板上打「待确认」点。
+        {
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(UPDATE_FIRST_DELAY);
+                loop {
+                    if proxy.send_event(UserEvent::UpdateTick).is_err() {
+                        break; // 事件循环已退出
+                    }
+                    std::thread::sleep(UPDATE_INTERVAL);
+                }
+            });
+        }
         // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
         let _ = core.db.prune_expired_media(util::now_ms());
         // v0.3：上次异常退出残留的下载 → 标记 interrupted + 删 .part；顺手清 30 天前记录。
@@ -879,6 +902,7 @@ impl Shell {
             UserEvent::PanelIpc { body } => self.on_panel_ipc(&body, elwt, cf),
             UserEvent::InstallFetched { result } => self.on_install_fetched(*result),
             UserEvent::UpdateFetched { app_id, result } => self.on_update_fetched(&app_id, *result),
+            UserEvent::UpdateTick => self.run_update_tick(),
             UserEvent::NavBlocked { app_id, url } => self.on_nav_blocked(&app_id, &url),
             UserEvent::DirPicked {
                 app_id,
@@ -1509,7 +1533,16 @@ impl Shell {
             "apps.list" => {
                 let running = self.running_set();
                 let views = self.core.list_views(&running).map_err(ioe)?;
-                Ok(json!({ "apps": views }))
+                // 每个应用多带一个「有更新待确认」标记（定时检查写进 meta），面板据此显示小红点。
+                let apps: Vec<Value> = views
+                    .iter()
+                    .map(|v| {
+                        let mut val = serde_json::to_value(v).unwrap_or_else(|_| json!({}));
+                        val["pending_update"] = json!(self.update_pending(&v.app_id));
+                        val
+                    })
+                    .collect();
+                Ok(json!({ "apps": apps }))
             }
             "apps.open" => {
                 let app_id = str_arg(args, "app_id")?;
@@ -1576,7 +1609,35 @@ impl Shell {
                     "downloads": self.downloads_view(&app_id),
                     "cache_bytes": self.cache_usage(&app_id),
                     "running": self.apps.contains_key(&app_id),
+                    // 面板「应用扩展（本机）」：只给 id / 是否确认过 / 是否在跑，**不给端口**
+                    "services": self.core.db.list_svc_approvals(&app_id).map_err(ioe)?.iter()
+                        .map(|(id, _hash, at)| json!({
+                            "id": id,
+                            "installed": true,
+                            "running": self.svc.status(&app_id, id).is_some(),
+                            "approved_at": at,
+                        })).collect::<Vec<_>>(),
                 }))
+            }
+            // 面板侧停止/忘记扩展：启动权仍只在应用手里（参数 hash 才可比对）
+            "svc.panel_stop" => {
+                let app_id = str_arg(args, "app_id")?;
+                let id = str_arg(args, "id")?;
+                let stopped = self.svc.stop(&app_id, &id);
+                self.core.audit.record("svc.stop", Some(&app_id), json!({
+                    "id": id, "by": "panel", "stopped": stopped,
+                }));
+                Ok(json!({ "stopped": stopped }))
+            }
+            "svc.panel_forget" => {
+                let app_id = str_arg(args, "app_id")?;
+                let id = str_arg(args, "id")?;
+                let stopped = self.svc.stop(&app_id, &id);
+                self.core.db.delete_svc_approval(&app_id, &id).map_err(ioe)?;
+                self.core.audit.record("svc.forget", Some(&app_id), json!({
+                    "id": id, "by": "panel", "stopped": stopped,
+                }));
+                Ok(json!({ "forgotten": true, "stopped": stopped }))
             }
             "apps.check_dir" => {
                 let grant_id = str_arg(args, "grant_id")?;
@@ -1875,24 +1936,13 @@ impl Shell {
             }
             "apps.check_update" => {
                 let app_id = str_arg(args, "app_id")?;
-                let rec = self
-                    .core
-                    .db
-                    .get_app(&app_id)
-                    .map_err(ioe)?
-                    .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
+                if self.core.db.get_app(&app_id).map_err(ioe)?.is_none() {
+                    return Err(CapError::new("ENOENT", "应用不存在"));
+                }
                 self.core
                     .audit
                     .record("update.check", Some(&app_id), json!({}));
-                let proxy = self.proxy.clone();
-                let url = rec.start_url.clone();
-                std::thread::spawn(move || {
-                    let r = fetch_pending(&url);
-                    let _ = proxy.send_event(UserEvent::UpdateFetched {
-                        app_id,
-                        result: Box::new(r),
-                    });
-                });
+                self.spawn_update_fetch(&app_id);
                 Ok(json!({ "status": "fetching" }))
             }
             "install.fetch" => {
@@ -1940,6 +1990,8 @@ impl Shell {
                 match outcome {
                     Ok(app_id) => {
                         self.sync_running_perms(&app_id);
+                        // 更新已落地：清掉「待确认」标记（面板小红点随之消失）。
+                        self.set_update_pending(&app_id, false);
                         self.push_panel(&format!(
                             "window.xshellPanel && window.xshellPanel.onInstalled({});",
                             js_lit(&app_id)
@@ -2136,9 +2188,85 @@ impl Shell {
         }
     }
 
-    /// 比对拉取到的 manifest 与既有快照，决定「静默更新」还是「重新审批」（§15-3）。
-    fn apply_update(&mut self, app_id: &str, p: PendingInstall) {
+    /// 后台拉取某个 App 的最新 manifest（手点「检查更新」与定时检查共用的入口）。
+    fn spawn_update_fetch(&self, app_id: &str) {
         let Some(rec) = self.core.db.get_app(app_id).ok().flatten() else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        let url = rec.start_url.clone();
+        let app_id = app_id.to_string();
+        std::thread::spawn(move || {
+            let r = fetch_pending(&url);
+            let _ = proxy.send_event(UserEvent::UpdateFetched {
+                app_id,
+                result: Box::new(r),
+            });
+        });
+    }
+
+    /// 定时更新检查（启动后 5 分钟 + 每 24h）：只拉 manifest，不弹窗；
+    /// 需要重新审批时由 `apply_update` 打「待确认」标记，面板上给个点。
+    fn run_update_tick(&self) {
+        let now = util::now_ms();
+        for app in self.core.db.list_apps().unwrap_or_default() {
+            let key = format!("update.checked.{}", app.app_id);
+            let last = self
+                .core
+                .db
+                .get_meta(&key)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            if now - last < UPDATE_CHECK_INTERVAL_MS {
+                continue;
+            }
+            let _ = self.core.db.set_meta(&key, &now.to_string());
+            self.core.audit.record(
+                "update.check",
+                Some(&app.app_id),
+                json!({ "by": "tick" }),
+            );
+            self.spawn_update_fetch(&app.app_id);
+        }
+    }
+
+    /// 记录「有更新待确认」（面板据此显示小红点）；状态变化时才写审计，避免每小时刷日志。
+    fn set_update_pending(&self, app_id: &str, pending: bool) {
+        let key = format!("update.pending.{app_id}");
+        if pending {
+            let was = self
+                .core
+                .db
+                .get_meta(&key)
+                .ok()
+                .flatten()
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            let _ = self.core.db.set_meta(&key, "1");
+            if !was {
+                self.core
+                    .audit
+                    .record("update.notify", Some(app_id), json!({}));
+            }
+        } else {
+            let _ = self.core.db.delete_meta(&key);
+        }
+    }
+
+    fn update_pending(&self, app_id: &str) -> bool {
+        self.core
+            .db
+            .get_meta(&format!("update.pending.{app_id}"))
+            .ok()
+            .flatten()
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    }
+
+    /// 比对拉取到的 manifest 与既有快照，决定「静默更新」还是「重新审批」（§15-3）。
+    fn apply_update(&mut self, app_id: &str, p: PendingInstall) {        let Some(rec) = self.core.db.get_app(app_id).ok().flatten() else {
             return;
         };
 
@@ -2181,6 +2309,7 @@ impl Shell {
         // hash 相同但声明集合变多：通常是旧壳不认识新能力而把它过滤掉了（例如 v0.4 的 svc.local）。
         // 这时不能回「已是最新」，否则新权限永远没机会被批准。
         if p.manifest.hash == rec.manifest_hash && added.is_empty() && !hosts_changed {
+            self.set_update_pending(app_id, false);
             self.push_panel("window.xshellPanel && window.xshellPanel.onUpdateNone();");
             return;
         }
@@ -2190,6 +2319,7 @@ impl Shell {
             match self.core.update_manifest(app_id, &p.manifest, None) {
                 Ok(()) => {
                     self.sync_running_perms(app_id);
+                    self.set_update_pending(app_id, false);
                     self.push_panel("window.xshellPanel && window.xshellPanel.onUpdated();");
                 }
                 Err(e) => {
@@ -2203,6 +2333,7 @@ impl Shell {
         }
 
         // 新增权限类型或 hosts 变更 → 必须重新审批（§15-3）。
+        self.set_update_pending(app_id, true);
         let granted = self.core.db.list_grants(app_id).unwrap_or_default();
         let payload = manifest_payload(&p.manifest, &added, &removed, &hosts_added, &hosts_removed);
         self.pending = Some(PendingInstall {

@@ -399,3 +399,28 @@ cargo build --release
 - **预发布 tag**（如 `v0.4.0-rc.1`）：Release 自动标 `prerelease`，不会占据「最新正式版」。
 - **发布资产**：`xshell.exe`、`SHA256SUMS.txt`、`THIRD-PARTY-NOTICES.txt`、`LICENSE`；缺一个即失败
   （`fail_on_unmatched_files`）。
+---
+
+## 15. v0.4.1：定时更新检查 + 面板「应用扩展」
+
+> 目标：站点发了新权限/新 manifest，用户不点也能被发现；扩展（svc.*）在面板里看得见、停得掉。
+
+### 15.1 自动化（`cargo test`）
+
+| 断言 | 覆盖点 |
+|---|---|
+| `db::tests::meta_roundtrip_used_by_update_state` | 更新节流/待确认标记用的 KV 读写、upsert、删除幂等 |
+| `db::tests::svc_approvals_list_for_panel` | 面板列表只返回本应用、按 service_id 排序、跨应用不串 |
+
+### 15.2 手动场景
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| 1 | 启动壳，等 5 分钟 | 每个已安装应用各拉一次 manifest（`update.check by=tick`），**无任何弹窗** |
+| 2 | 站点 manifest 新增一个权限并发布，等下一轮 | 面板该应用图标出现强调色点；右键「检查更新」进入重审批页 |
+| 3 | 只改名称/描述 | 面板名称静默更新，没有点 |
+| 4 | 24h 内重启 3 次 | 每个应用仍只检查 1 次（`meta.update.checked.<app>` 节流） |
+| 5 | 断网启动 | 无报错、无点；24h 后再试 |
+| 6 | 应用确认更新完成 | 待确认点消失（`install.commit` 成功即清） |
+| 7 | 面板 → 应用详情 → 「应用扩展」 | 显示 `id` + 运行中/已确认未启动；「停止」后进程消失；「忘记」弹确认框并删除确认记录（不删程序） |
+| 8 | 面板「停止」后，应用再次 `svc.start` | 能正常拉起（面板不夺取启动权） |

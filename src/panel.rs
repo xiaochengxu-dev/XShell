@@ -132,6 +132,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     background:var(--ok); box-shadow:0 0 0 2px var(--bg); z-index:2;
   }
   .tile:hover .dot { box-shadow:0 0 0 2px var(--card); }
+  .dot.warn { top:26px; background:var(--accent); }
 
   .empty { color:var(--dim); text-align:center; padding:34px 12px; line-height:1.8; }
   .empty b { color:var(--fg-2); font-weight:600; }
@@ -380,9 +381,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   function tileHtml(a) {
     var ico = a.icon ? '<img src="' + esc(a.icon) + '" alt="">' : FALLBACK_ICON;
     var dot = a.running ? '<span class="dot" title="运行中"></span>' : '';
+    // 定时检查发现「需要重新审批」时，这里多一个强调色点（菜单 → 检查更新 打开审批页）
+    var upd = a.pending_update
+      ? '<span class="dot warn" title="有新版本待确认：右键 → 检查更新"></span>'
+      : '';
     return '<button class="tile" type="button" data-id="' + esc(a.app_id) + '" title="' +
              esc(a.name) + '\n' + esc(a.origin) + '">' +
-             dot + '<span class="ico">' + ico + '</span>' +
+             dot + upd + '<span class="ico">' + ico + '</span>' +
              '<span class="nm">' + esc(a.name) + '</span>' +
            '</button>';
   }
@@ -997,6 +1002,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       html += '<div class="section">浮层窗口（桌面歌词等）</div><div class="card" id="winBox"></div>';
       html += '<div class="section">全局快捷键（关闭应用即失效）</div><div class="card" id="hotkeyBox"></div>';
       html += '<div class="section">网络主机与下载类型</div><div class="card" id="netBox"></div>';
+      html += '<div class="section">应用扩展（本机，端口由壳分配）</div><div class="card" id="svcBox"></div>';
       html += '<div class="section">下载（进行中 / 失败；已完成可展开）</div><div class="card" id="dlBox"></div>';
       html += '<div class="section">缓存</div><div class="card" id="cacheBox"></div>';
       html += '<div class="btnrow"><button class="danger" id="revokeAll">一键全部撤销</button></div>';
@@ -1006,6 +1012,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       renderOverlays(r.windows);
       renderHotkeys(r.hotkeys);
       renderNetHosts(r);
+      renderServices(r);
       renderDownloads(r);
       renderCache(r);
       var mu = $('btnManifestUpdate');
@@ -1061,6 +1068,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       renderOverlays(r.windows);
       renderHotkeys(r.hotkeys);
       renderNetHosts(r);
+      renderServices(r);
       renderDownloads(r);
       renderCache(r);
       var sws = $('main').querySelectorAll('.switch[data-perm]');
@@ -1197,8 +1205,55 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       })(tbtns[q]);
     }
   }
-  function downloadName(rel) {
-    var parts = String(rel || '').split('/');
+  /* 应用扩展（v0.4 svc.*）：面板只负责「看状态 / 停止 / 忘记」。
+   * 启动权仍只在应用手里——只有它带回来的参数 hash 能跟用户确认过的一致。 */
+  function renderServices(r) {
+    var box = document.getElementById('svcBox');
+    if (!box) { return; }
+    var appId = r.app.app_id;
+    var list = r.services || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="pdesc">这个应用没有本机扩展。' +
+        '应用自带扩展时（例如本机缓存/本地引擎），会在这里显示状态。</div>';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i];
+      html += '<div class="perm"><div class="grow"><div class="pname">' + esc(s.id) +
+        ' <span class="badge">' + (s.running ? '运行中' : '已确认，未启动') + '</span></div>' +
+        '<div class="pdesc">由应用自己安装与启动；壳按你确认过的参数拉起它，端口不写进任何配置。' +
+        '忘记后会删除确认记录（不会删除程序本身）。</div></div>' +
+        '<button class="ghost" data-svc-stop="' + esc(s.id) + '"' + (s.running ? '' : ' disabled') + '>停止</button>' +
+        '<button class="danger" data-svc-forget="' + esc(s.id) + '">忘记</button></div>';
+    }
+    box.innerHTML = html;
+    var stops = box.querySelectorAll('button[data-svc-stop]');
+    for (var a = 0; a < stops.length; a++) {
+      (function (el) {
+        el.onclick = function () {
+          host('svc.panel_stop', { app_id: appId, id: el.getAttribute('data-svc-stop') })
+            .then(function () { toastInfo('已停止；应用下次使用会自动重新拉起'); reloadPerms(appId); })
+            .catch(function (e) { toastErr(e); });
+        };
+      })(stops[a]);
+    }
+    var forgets = box.querySelectorAll('button[data-svc-forget]');
+    for (var b = 0; b < forgets.length; b++) {
+      (function (el) {
+        el.onclick = function () {
+          var id = el.getAttribute('data-svc-forget');
+          if (!window.confirm('忘记扩展「' + id + '」？\n会停止进程并删除壳里的确认记录（不会删除程序本身）；应用下次使用需要你重新确认。')) {
+            return;
+          }
+          host('svc.panel_forget', { app_id: appId, id: id })
+            .then(function () { toastInfo('已忘记扩展：' + id); reloadPerms(appId); })
+            .catch(function (e) { toastErr(e); });
+        };
+      })(forgets[b]);
+    }
+  }
+  function downloadName(rel) {    var parts = String(rel || '').split('/');
     return parts[parts.length - 1] || rel || '';
   }
   function renderDownloads(r) {
