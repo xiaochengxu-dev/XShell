@@ -222,7 +222,7 @@ cargo fmt --check
 
 cargo run --example gen_icon   # 改了 src/icon.rs 后重新生成 assets/xshell.ico（产物要一起提交）
 powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe   # exe 资源门禁
-.\target\release\xshell.exe --version   # 版本 + commit + 构建时间 + 目标平台
+.\target\release\xshell.exe --version   # 版本 + commit + 构建时间 + 目标平台 + 桥协议版本 + 仓库
 .\target\release\xshell.exe --help
 ```
 
@@ -278,13 +278,22 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 ## 发布流程
 
 1. 改 `Cargo.toml` 的 `version`（唯一真源；`--version`、关于页、VERSIONINFO 都跟着走）；
-2. `git tag v0.1.0` → `git push --tags`；
-3. `.github/workflows/release.yml`：校验 tag 与 `Cargo.toml` 一致 → 构建 → 资源门禁
-   （图标 / 版本信息 / 清单 / ProductVersion）→ 生成 `SHA256SUMS.txt` → 发 GitHub Release
-   （`xshell.exe` + `SHA256SUMS.txt` + `LICENSE`）。
+2. 本地先把流水线的门跑一遍：`cargo fmt --check`、`cargo clippy --locked --all-targets`、
+   `cargo test --locked --all-targets`；
+3. `git tag v0.4.0` → `git push --tags`；
+4. `.github/workflows/release.yml`（**只有 tag 才发版**）：tag 与 `Cargo.toml` 版本一致 →
+   格式 / clippy / 单测 → 构建 → 资源门禁（图标 / 版本信息 / 清单 / ProductVersion）→
+   `--version` 自检（版本 + commit + bridge + repo）→ `SHA256SUMS.txt`（LF + 无 BOM，
+   linux/macOS 上 `sha256sum -c` 可直接用）→ `THIRD-PARTY-NOTICES.txt`（缺原文即失败）→
+   发 GitHub Release → **把资产拉回来复核哈希**。
+5. 手动 `workflow_dispatch` **只构建并上传产物，不发布**：ref 不是 tag，发布那一步会跳过——
+   用它在分支上先验「构建 + 门禁」这一段，不会把分支名当 tag 发出去。
+6. 发布资产：`xshell.exe` + `SHA256SUMS.txt` + `THIRD-PARTY-NOTICES.txt` + `LICENSE`。
 
 `.github/workflows/ci.yml` 在每次 push / PR 上跑 `fmt --check`、clippy、单测、release 构建、
-**exe 资源门禁**与 `--version` 自检——正是为了拦住 v0.1 那类「构建全绿但产物没有图标和版本信息」的漏检。
+**exe 资源门禁**、`--version` 自检与第三方许可清单自检——正是为了拦住 v0.1 那类
+「构建全绿但产物没有图标和版本信息」的漏检。workflow 里的 action 一律钉在 commit SHA 上
+（浮动 tag 可被上游改写），由 `.github/dependabot.yml` 每周提升级 PR。
 
 ---
 
@@ -318,8 +327,12 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
   失败回退 exe 图标；SVG/WebP 暂不支持。
 - **无边框主窗口的尺寸拖拽**：v0.2 增补 `win.chrome {action:"start_resize", direction}`（8 方向，走 tao `drag_resize_window`），
   网页侧用 8 个透明边缘热区触发；浮层窗口仍是固定尺寸（`win.set` 只能改位置/可见性）。
-- **第三方许可清单**：`THIRD-PARTY-NOTICES.txt` 尚未生成；公开分发二进制前需要补
-  （`rusqlite` 的 bundled SQLite、`rustls`、`wry` / `tao` / `tray-icon` 等）。
+- **无代码签名**：公开的 exe 未做 Authenticode 签名，首次运行会看到 SmartScreen「未知发布者」提示；
+  发布资产提供 `SHA256SUMS.txt`（LF，`sha256sum -c SHA256SUMS.txt` 可直接校验）。
+- **第三方许可清单**：`THIRD-PARTY-NOTICES.txt` 由 `tools/third-party-notices.ps1` 在发布时生成，
+  只统计 Windows 构建真正链接的依赖（164 个左右），许可原文按内容去重归并；`webview2-com*`
+  这类包里没带 LICENSE 文件的，从 `tools/notices-fallback/` 兜底。缺任何组件的许可原文，
+  发布流水线直接失败。
 
 ---
 

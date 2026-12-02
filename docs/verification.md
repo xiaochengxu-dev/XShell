@@ -127,7 +127,7 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVe
 | 资源管理器看 `xshell.exe` | 显示品牌 `>_` 图标（16 / 32 / 48 / 256 视图都不是通用白窗）；属性页有产品名、版本、公司、版权 MIT、备注里的 commit |
 | 高 DPI（150%+）下首次启动 | 单实例提示框 / Data Root 选择框不发虚（清单声明 PerMonitorV2 在进程启动前生效） |
 | 删掉 `assets/xshell.ico` 后重新构建 | 构建只警告、不失败；`check-exe.ps1` 必须 FAIL（证明门禁真的拦得住） |
-| `xshell.exe --version` | 5 行：版本、commit（clean/dirty）、提交日期、构建时间、profile、target、repo；退出码 0；不起面板、不留托盘图标 |
+| `xshell.exe --version` | 8 行：版本、commit（clean/dirty）、提交日期、构建时间、profile、target、bridge（桥协议版本）、repo；退出码 0；不起面板、不留托盘图标 |
 | `xshell.exe --help` | 列出 `--autostart` / `--version` / `--help` |
 | 面板「更多 → 关于 XShell」 | 进关于页：图标、版本、提交、构建时间、目标平台、Data Root / 配置 / 审计路径、自启、许可证、仓库 |
 | 托盘「关于 XShell」 | 打开面板并停在关于页（与上一条同一页） |
@@ -303,7 +303,7 @@ cargo fmt --check
 cargo clippy --all-targets          # 0 warning
 cargo test --all-targets            # 含 net 策略 / 魔数 / 真实回环下载 / 续传 / 多连接 / 迁移
 cargo build --locked --release
-./tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVersion 0.3.0
+./tools/check-exe.ps1 -Path target/release/xshell.exe   # 需要比版本时加 -ExpectedVersion <Cargo.toml 的 version>
 ```
 
 | 步骤 | 预期 |
@@ -378,3 +378,24 @@ cargo build --release
 |---|---|
 | 用 v3 的 `shell.db` 启动 | 迁移到 `user_version=4`，生成 `shell.db.bak-v3`；旧数据不变 |
 | `svc_approvals` 表 | 存在；卸载应用时级联删除 |
+
+## 14. 发布链路（tag → GitHub Release）
+
+### 14.1 门禁顺序（`.github/workflows/release.yml`）
+
+| 步骤 | 预期 | 拦的是什么 |
+|---|---|---|
+| tag 与 `Cargo.toml` 版本一致 | `v0.4.0` ↔ `0.4.0` | 版本没改就打 tag |
+| `cargo fmt --check` / clippy / test | 全绿 | 发布物比 main 上的检查更松 |
+| 资源门禁 `check-exe.ps1 -ExpectedVersion` | 0 项失败 | 白窗图标 / 属性页空白 |
+| `--version` 自检 | 版本 + commit（7 位 hex）+ bridge + repo 四项都在 | 构建元数据退化成 `unknown`、repo 指错组织 |
+| `SHA256SUMS.txt` | LF + 无 BOM；`sha256sum -c` 在 Linux/macOS 可用 | CRLF 让文件名带 `\r`，校验必失败 |
+| `THIRD-PARTY-NOTICES.txt` | 组件许可原文一个都不能缺 | MIT / Apache-2.0 的分发义务 |
+| 发布后复核 | 把资产拉回来比对 SHA256 | 上传损坏 / 资产缺失 |
+
+### 14.2 手动场景
+
+- **`workflow_dispatch`（分支上）**：只构建 + 上传 artifact，不建 Release（`github.ref_type != 'tag'` 跳过发布步骤）。
+- **预发布 tag**（如 `v0.4.0-rc.1`）：Release 自动标 `prerelease`，不会占据「最新正式版」。
+- **发布资产**：`xshell.exe`、`SHA256SUMS.txt`、`THIRD-PARTY-NOTICES.txt`、`LICENSE`；缺一个即失败
+  （`fail_on_unmatched_files`）。

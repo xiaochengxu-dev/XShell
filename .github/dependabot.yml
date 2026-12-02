@@ -1,0 +1,26 @@
+version: 2
+
+# 两个生态各一条：
+#   - github-actions：workflow 里的 action 都钉在 commit SHA 上（浮动 tag 可被上游改写），
+#     dependabot 负责把 SHA 往前推；
+#   - cargo：依赖升级单独开 PR，走同一套 fmt / clippy / test / 资源门禁。
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'ci'
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # 补丁升级合并成一条 PR，避免每周一堆单包 PR；次版本/主版本各走各的，方便逐个 review。
+    groups:
+      patch-updates:
+        update-types: ['patch']
+    commit-message:
+      prefix: 'deps'

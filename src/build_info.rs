@@ -4,7 +4,7 @@
 //! 运行期不读文件、不跑 git —— 所以用户手里那个 exe 报出来的，就是它自己被构建时的事实
 //! （哪次提交、什么时候、什么配置、什么目标平台），能直接对上 GitHub 上的 tag。
 
-use crate::model::{APP_NAME, SHELL_VERSION};
+use crate::model::{APP_NAME, BRIDGE_VERSION, SHELL_VERSION};
 
 macro_rules! env_or {
     ($key:literal, $fallback:literal) => {
@@ -61,6 +61,7 @@ pub fn version_text() -> String {
          built     {BUILD_TIME}\n  \
          profile   {PROFILE}\n  \
          target    {TARGET}\n  \
+         bridge    {BRIDGE_VERSION}\n  \
          repo      {REPO}",
         if dirty() { "dirty" } else { "clean" }
     )

@@ -28,10 +28,10 @@ jobs:
       XSHELL_CLI_NO_DIALOG: '1'
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
 
       - name: 安装 Rust 1.88.0（与 Cargo.toml 的 rust-version 对齐）
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable（toolchain 由 input 指定）
         with:
           toolchain: 1.88.0
           # dtolnay/rust-toolchain 默认 profile=minimal，不带 rustfmt/clippy，
@@ -39,7 +39,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: 缓存 cargo 依赖与构建产物
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: 格式
         run: cargo fmt --check
@@ -61,6 +61,12 @@ jobs:
         shell: pwsh
         run: ./tools/check-exe.ps1 -Path ./target/release/xshell.exe
 
+      # 发布链路用同一脚本生成随附的 THIRD-PARTY-NOTICES.txt；在这里先跑一遍，
+      # 依赖里冒出没有许可原文的 crate 时，PR 上就红，不会拖到打 tag 才发现。
+      - name: 第三方许可清单（脚本自检）
+        shell: pwsh
+        run: ./tools/third-party-notices.ps1 -OutFile target/THIRD-PARTY-NOTICES.txt -Strict
+
       - name: 版本自检（--version 能打印、且不依赖 GUI）
         shell: pwsh
         run: |
@@ -72,10 +78,13 @@ jobs:
           $out = Get-Content $outFile -Raw
           Write-Host $out
           if ($out -notmatch 'XShell \d+\.\d+\.\d+') { throw "版本输出异常：$out" }
-          if ($out -notmatch 'commit\s+\w+') { throw "版本输出缺少构建信息：$out" }
+          # 与 release.yml 同一套断言：构建元数据（commit / bridge / repo）任何一项退化都算坏。
+          if ($out -notmatch 'commit\s+[0-9a-f]{7}') { throw "版本输出缺少 commit：$out" }
+          if ($out -notmatch 'bridge\s+\d+\.\d+') { throw "版本输出缺少 bridge：$out" }
+          if ($out -notmatch 'repo\s+https://github\.com/') { throw "版本输出缺少 repo：$out" }
 
       - name: 上传 exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: xshell-exe
           path: target/release/xshell.exe
