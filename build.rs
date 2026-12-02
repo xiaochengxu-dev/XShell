@@ -275,7 +275,7 @@ fn string_file_info_blocks(version: &str, commit: &str, built: &str) -> String {
         out.push_str(&format!(
             "    BLOCK \"{lang}04B0\"\n\
              \x20   BEGIN\n\
-             \x20     VALUE \"CompanyName\", \"xiaozhai-dev\"\n\
+             \x20     VALUE \"CompanyName\", \"xiaochengxu-dev\"\n\
              \x20     VALUE \"Comments\", \"commit={commit}, built={built}\"\n\
              \x20     VALUE \"FileDescription\", \"{description}\"\n\
              \x20     VALUE \"FileVersion\", \"{version}\"\n\

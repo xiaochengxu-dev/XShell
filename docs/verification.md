@@ -132,7 +132,7 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVe
 | 面板「更多 → 关于 XShell」 | 进关于页：图标、版本、提交、构建时间、目标平台、Data Root / 配置 / 审计路径、自启、许可证、仓库 |
 | 托盘「关于 XShell」 | 打开面板并停在关于页（与上一条同一页） |
 | 关于页「复制诊断信息」 | 剪贴板里是一整块文本，含版本、commit、构建时间、路径；粘贴到记事本核对 |
-| 关于页「打开仓库」 | 默认浏览器打开 `https://github.com/xiaozhai-dev/XShell` |
+| 关于页「打开仓库」 | 默认浏览器打开 `https://github.com/xiaochengxu-dev/XShell` |
 | 关于页 `Esc` / 返回箭头 | 回到应用网格（不关面板、不报错） |
 
 > `--version` 的 PowerShell 取用要注意：`xshell.exe` 是 GUI 子系统，`& exe --version` 不会等它结束

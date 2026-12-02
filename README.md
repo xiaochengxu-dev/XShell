@@ -1,6 +1,6 @@
 # XShell v0
 
-[![CI](https://github.com/xiaozhai-dev/XShell/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaozhai-dev/XShell/actions/workflows/ci.yml)
+[![CI](https://github.com/xiaochengxu-dev/XShell/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaochengxu-dev/XShell/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 专注**远程 PWA** 的 Windows 宿主 + 跨源可信能力桥 + 托盘启动器。

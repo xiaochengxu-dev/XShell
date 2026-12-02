@@ -29,7 +29,7 @@ pub const TARGET: &str = env_or!("XSHELL_BUILD_TARGET", "unknown");
 /// 许可证（`LICENSE` 文件、exe 的 `LegalCopyright`、关于页三处必须一致）。
 pub const LICENSE: &str = "MIT";
 /// 仓库地址。关于页的「打开仓库」只允许打开这一个常量 URL。
-pub const REPO: &str = "https://github.com/xiaozhai-dev/XShell";
+pub const REPO: &str = "https://github.com/xiaochengxu-dev/XShell";
 
 /// 构建时工作树是否有未提交改动。
 ///
