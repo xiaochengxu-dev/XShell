@@ -28,7 +28,7 @@ jobs:
       XSHELL_CLI_NO_DIALOG: '1'
     steps:
       - name: 检出代码
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0（node24）
 
       - name: 安装 Rust 1.88.0（与 Cargo.toml 的 rust-version 对齐）
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable（toolchain 由 input 指定）
@@ -84,7 +84,7 @@ jobs:
           if ($out -notmatch 'repo\s+https://github\.com/') { throw "版本输出缺少 repo：$out" }
 
       - name: 上传 exe
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0（node24）
         with:
           name: xshell-exe
           path: target/release/xshell.exe
