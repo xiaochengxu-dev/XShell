@@ -2,16 +2,19 @@
 
 > 对应设计文档 §16「验证与验收」。每条都给出**可观察预期**，反例优先。
 > 执行环境：Windows 10/11，WebView2 Runtime 已安装。
+> 测试台已迁到独立仓 `xshell-test`，线上 <https://xshell-test.xiaochengxu.dev/>（反例 origin `xshell-test-evil.xiaochengxu.dev`）。
 
 ## 0. 准备
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1     # 起本地测试台 http://127.0.0.1:8787/
 cargo run                   # 起壳（首次会要求选择 Data Root）
 ```
 
-在面板点「安装应用」→ 输入 `http://127.0.0.1:8787/` → 拉取 manifest → 批准
+在面板点「安装应用」→ 输入 `https://xshell-test.xiaochengxu.dev/` → 拉取 manifest → 批准
 `fs.dir.request` 与 `notify`（可附加共享目录 `music`）→ 安装。
+
+> 只想本地预览页面（不安装）时：`powershell -File ..\xshell-test\tools\serve.ps1`，8789 端口；
+> 它只是预览，**验收以线上地址为准**（无端口、https、真实域名）。
 
 ## 1. P0：托盘与握手
 
@@ -55,7 +58,7 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 | 反例：未授权能力 | 未批准 `fs.dir.request` 的安装里点「能力门禁」的 `fs.dir.request` 按钮 | `EPERM`，且 `shared/demo` 不被创建；已批准时按钮显示「创建成功（预期）」 |
 | 反例：跨源导航 | 测试台点「跳到另一 origin」 | 导航被取消，页面停留在注册 origin；面板出现安全提示；审计记录 `nav.blocked` |
 | 反例：iframe 注入 | 测试台点「iframe 内桥注入」 | 日志显示「iframe 内无桥」 |
-| 反例：伪造 origin | 在普通浏览器打开 `http://localhost:8787/evil.html`；或若壳未拦截时跨源调用 | 调用被拒（`EPERM` / `EAUTH`） |
+| 反例：伪造 origin | 在普通浏览器打开 `https://xshell-test-evil.xiaochengxu.dev/evil.html`；或若壳未拦截时跨源调用 | 调用被拒（`EPERM` / `EAUTH`） |
 
 ## 4. P4：权限管理实时生效
 
@@ -151,17 +154,17 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVe
 
 ## 11. v0.2 验收（R1–R10，bridge 0.2）
 
-> 对应 `docs/xshell-v0.2-能力契约.md` §16。执行环境同上；测试台新增 `test-pwa/v02.html` +
-> `test-pwa/v02-overlay.html`，安装测试台时需批准 `fs.dir.external` / `win.overlay` / `hotkey.global`。
+> 对应 `docs/xshell-v0.2-能力契约.md` §16。执行环境同上；测试台（独立仓 `xshell-test`）含
+> `site/v02.html` + `site/v02-overlay.html`，安装线上测试台时需批准
+> `fs.dir.external` / `win.overlay` / `hotkey.global`。
 
 ### 11.1 准备
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1            # 本地测试台 http://127.0.0.1:8787/
 cargo run                          # 起壳
 ```
 
-安装 `http://127.0.0.1:8787/` → 审批页应出现新增三项权限（`fs.dir.external` / `win.overlay` /
+安装 `https://xshell-test.xiaochengxu.dev/` → 审批页应出现新增三项权限（`fs.dir.external` / `win.overlay` /
 `hotkey.global`）→ 全部批准 → 打开测试台 → 点「v0.2 探针」。
 
 ### 11.2 能力探测（R6）
@@ -255,15 +258,16 @@ cargo build --locked --release
 ### 12.1 准备
 
 ```powershell
-python test-pwa/serve-dl.py 8788     # 静态 test-pwa + /dl/* 反例路由
-cargo run                            # 壳
+python ..\xshell-test\tools\serve-dl.py 8788     # site/ + /dl/* 反例路由（只本地跑）
+cargo run                                        # 壳
 ```
 
 面板「安装应用」输入 `http://127.0.0.1:8788/`，批准 `net.fetch` / `net.download`（其它权限随意），
 安装后打开应用 → 点顶部「v0.3 探针：打开 v03.html」。
 
 > 用 8788 自己的服务安装，是为了让页面与 `/dl/*` 同源：`net.fetch` / `net.download` 无需再批准主机。
-> 另开 `powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1` 可测「运行时主机批准」（v03 里请求 `127.0.0.1:8787`）。
+> 另开 `powershell -NoProfile -ExecutionPolicy Bypass -File ..\xshell-test\tools\serve.ps1` 可测「运行时主机批准」（v03 里请求 `127.0.0.1:8789`）。
+> 线上 <https://xshell-test.xiaochengxu.dev/> 的 v03 页只能看：`/dl/*` 是动态响应，静态站没有。
 
 ### 12.2 正向
 
@@ -314,7 +318,7 @@ cargo build --locked --release
 | `net_types` 表 | 存在；`sys.info.net_types` 初始为空 |
 ### 12.5 大文件 / 续传 / 类型申请 / 进度（v0.3 扩展）
 
-先重新运行 `test-pwa/serve-dl.py`（新路由：`/dl/big`、`/dl/no-range`、`/dl/bin`、`/dl/svg` 与 Range 支持）。
+先重新运行 `..\xshell-test\tools\serve-dl.py`（新路由：`/dl/big`、`/dl/no-range`、`/dl/bin`、`/dl/svg` 与 Range 支持）。
 
 | 步骤 | 预期 |
 |---|---|

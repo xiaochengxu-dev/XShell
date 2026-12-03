@@ -31,9 +31,8 @@ struct RawManifest {
 #[derive(Debug, Deserialize)]
 struct RawIcon {
     src: Option<String>,
+    /// 只认 `WxH`；`"any"`（SVG 常见）解析不出来，按「尺寸未知」处理。
     sizes: Option<String>,
-    #[serde(rename = "type")]
-    mime: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,11 +157,15 @@ fn extract_attr(tag: &str, attr: &str) -> Option<String> {
 }
 
 /// 选择一个图标 URL（优先尺寸最大的 png/svg）。
+///
+/// 尺寸声明解析不出来的条目（典型是只声明 `"sizes": "any"` 的 SVG）不能参与比大小，
+/// 但没有带尺寸的候选时用它兜底——否则「只挂一张 SVG」的 PWA 会退化成占位图标。
 fn pick_icon(manifest: &RawManifest, base: &Url) -> Option<String> {
     let icons = manifest.icons.as_ref()?;
     let mut best: Option<(u32, String)> = None;
+    let mut any_size: Option<String> = None;
     for ic in icons {
-        let src = ic.src.as_ref()?;
+        let Some(src) = ic.src.as_ref() else { continue };
         let size = ic
             .sizes
             .as_deref()
@@ -170,16 +173,19 @@ fn pick_icon(manifest: &RawManifest, base: &Url) -> Option<String> {
             .and_then(|s| s.split('x').next())
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        // 跳过掩码图标
-        if ic.mime.as_deref() == Some("image/svg+xml") && size == 0 {
+        let Ok(abs) = base.join(src) else { continue };
+        let abs = abs.to_string();
+        if size == 0 {
+            if any_size.is_none() {
+                any_size = Some(abs);
+            }
             continue;
         }
-        let abs = base.join(src).ok()?.to_string();
         if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
             best = Some((size, abs));
         }
     }
-    best.map(|(_, u)| u)
+    best.map(|(_, u)| u).or(any_size)
 }
 
 /// 比较语义化版本号 `a >= b`（宽松实现）。
@@ -426,6 +432,50 @@ mod tests {
             find_manifest_link("<html><body>no manifest</body></html>"),
             None
         );
+    }
+
+    #[test]
+    fn picks_largest_sized_icon_and_falls_back_to_any() {
+        let base = Url::parse("http://127.0.0.1:8787/app/").unwrap();
+
+        // 只声明一张 SVG（`sizes: "any"`）：尺寸不可比，但单一候选必须兜底，
+        // 否则整张图标被丢掉，壳里退化成「窗口」占位。
+        let m: RawManifest = serde_json::from_str(
+            r#"{"icons":[{"src":"./icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_icon(&m, &base).as_deref(),
+            Some("http://127.0.0.1:8787/app/icon.svg")
+        );
+
+        // 有带尺寸的候选时按尺寸取最大，`any` 不参与抢位。
+        let m: RawManifest = serde_json::from_str(
+            r#"{"icons":[
+                {"src":"icon.svg","sizes":"any","type":"image/svg+xml"},
+                {"src":"icon-192.png","sizes":"192x192","type":"image/png"},
+                {"src":"icon-512.png","sizes":"512x512","type":"image/png"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_icon(&m, &base).as_deref(),
+            Some("http://127.0.0.1:8787/app/icon-512.png")
+        );
+
+        // 缺 src、URL 非法的条目跳过，不影响后面的候选。
+        let m: RawManifest = serde_json::from_str(
+            r#"{"icons":[{"sizes":"192x192"},{"src":"http://[::"},{"src":"icon-256.png","sizes":"256x256"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_icon(&m, &base).as_deref(),
+            Some("http://127.0.0.1:8787/app/icon-256.png")
+        );
+
+        // 没有 icons 就没有图标。
+        let m: RawManifest = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
+        assert_eq!(pick_icon(&m, &base), None);
     }
 
     #[test]

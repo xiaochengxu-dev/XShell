@@ -6,6 +6,8 @@
 > 状态：**v0.2 已实现**（待手工验收；实现偏差登记见 §18）｜初稿 draft-2 据 `src/*` 与 `wry-0.57.4` / `tao-0.37.3` 源码实测校正
 > 上游需求：`D:\work\xiaozhai-dev-music-player\docs\XShell-v0.2-能力扩展需求文档.md`（R1–R9 出处）
 > 基线契约：`docs/xshell-v0-设计与实施计划.md` §8.4（bridge 0.1）
+> 测试台已迁至独立仓 `xiaochengxu-dev/xshell-test`（线上 <https://xshell-test.xiaochengxu.dev/>）；
+> 本文出现的 `test-pwa/` 路径均指该仓的 `site/`（页面）与 `tools/`（本地服务）。
 
 ---
 

@@ -6,6 +6,9 @@
 > `D:\work\xiaozhai-dev-music-player\docs\音源插件方案与界面落点.md` §4（`net.fetch` 原始提案）。
 > 实测：2026-12-01，Windows 11 + WebView2 + `wry 0.57.4` / `ureq 3.5.2`（依赖源码实读）。
 > 隐私：本文不出现任何私有实例地址，一律写 `<你的私有实例>`。
+> 测试台已迁至独立仓 `xiaochengxu-dev/xshell-test`（线上 <https://xshell-test.xiaochengxu.dev/>）；
+> 本文出现的 `test-pwa/` 路径均指该仓的 `site/`（页面）与 `tools/`（本地服务）。
+> `/dl/*` 反例是动态响应，只能在本地跑（`tools/serve-dl.py`），静态线上站没有这些路由。
 
 ---
 

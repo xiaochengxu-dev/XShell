@@ -58,7 +58,7 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 | R9 明确不做（net.proxy / sys.* / 本地包） | 保持 | — |
 | R10 全局快捷键（申请 + 冲突检测） | ✅ | `hotkey.rs`（新） / `main.rs` |
 
-验收探针：`test-pwa/v02.html` + `test-pwa/v02-overlay.html`（安装测试台并批准新增三项权限后使用）。
+验收探针：`xshell-test` 仓的 `site/v02.html` + `site/v02-overlay.html`（安装线上测试台并批准新增三项权限后使用）。
 
 **v0.3（已实现，待手工验收）**：网络出口与文件下载。先关闭 wry 默认的页面下载（页面 `a[download]`
 一律拒绝），再提供受策略约束的 `net.fetch` / `net.download`：静态 hosts + 用户运行时批准、
@@ -80,7 +80,7 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 | 面板：网络主机 / 下载历史 / 缓存 | ✅ | `panel.rs` |
 | `media.open` mime 扩到图片 / 视频 / PDF | ✅ | `media.rs` |
 
-验收探针：`test-pwa/v03.html` + `test-pwa/serve-dl.py`（从 8788 安装，页内按钮覆盖正例与反例）。
+验收探针：`xshell-test` 仓的 `site/v03.html` + `tools/serve-dl.py`（本地 8788 起服务后安装，页内按钮覆盖正例与反例）。
 
 文档 §17.2 / §17.3 中的待办也已补齐：
 
@@ -257,23 +257,24 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe   # exe 资
 
 ---
 
-## 本地测试台（`test-pwa/`）
+## 验收测试台（独立仓 `xshell-test`）
 
-用于手工验证桥能力与反例：
+测试台不再放在本仓：它是公开站点，按产品站的方式发布，**正式身份是 https + 子域、没有端口**。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
+# 本地预览（只用于改页面时看一眼；验收请用线上）
+powershell -NoProfile -ExecutionPolicy Bypass -File ..\xshell-test\tools\serve.ps1    # http://127.0.0.1:8789/
+# v0.3 下载反例（/dl/* 需要能造畸形响应，只能本地跑）
+python ..\xshell-test\tools\serve-dl.py 8788
 ```
 
-在壳中安装 `http://127.0.0.1:8787/`，批准 `fs.dir.request`、`notify` 后即可逐项点击测试台按钮：
+- 线上：<https://xshell-test.xiaochengxu.dev/>（反例 origin：`xshell-test-evil.xiaochengxu.dev`）
+- 源码与说明：<https://github.com/xiaochengxu-dev/xshell-test>
+- 装法：面板「安装应用」→ 填线上地址 → 批准 manifest 里的权限；逐条预期见
+  [docs/verification.md](docs/verification.md)。
 
-- 正向：`sys.info` / `fs.dirs` / 自有目录读写 / 申请 `shared/demo` / Notification；
-- 反例：伪造 `grant_id` → `EPERM`；`../../shell.db` → `EINVAL`；未知能力 → `EUNSUPPORTED`；
-  未授权能力 → `EPERM`（只在未批准 `fs.dir.request` 的安装里成立，已批准时按预期成功）；
-  跨源导航 → 被拦截；iframe 内桥注入 → 无桥。
-
-改完测试台页面记得把 `sw.js` 的 `CACHE` 名改掉（`xshell-test-v2` → `v3`），否则已安装实例
-会继续用缓存里的旧页，看起来像「改了没生效」。
+改测试台页面要改的是 `xshell-test` 仓的 `site/`；发布流水线会注入 build-id 换 SW 缓存名
+（本地预览停在 `dev`，手改页面时自己改 `site/sw.js` 的 `VERSION`）。
 
 验收清单与逐条预期见 [docs/verification.md](docs/verification.md)。
 
