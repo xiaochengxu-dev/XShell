@@ -1,6 +1,7 @@
-# XShell 自更新设计（草案）
+# XShell 自更新设计（已实现 · 方案 B）
 
-> 状态：**方案待定**，尚未实现。落地前按 AGENTS.md 的规矩先定文档、再改代码。
+> 状态：**已实现（v0.5.1）**｜代码：`src/update.rs` + `main.rs`（定时器 / 托盘菜单 / CLI）
+> 落地前按 AGENTS.md 的规矩先定文档再改代码；本文末尾「实现说明」是实际行为。
 > 关联：站点发布已全自动（`ops/servers/hk/xshell/sync/xshell-sync-release.py`），
 > `https://xshell.xiaochengxu.dev/latest.json` 恒等于最新 Release 资产。
 
@@ -109,3 +110,23 @@ updater（新版本代码，跑在 %TEMP%）
 ## 9. 工作量
 
 约 300 行 Rust（`update.rs` + `main.rs` 接线 + 面板/托盘 UI）+ 4 个单测 + 1 次真实升级演练。
+
+---
+
+## 10. 实现说明（v0.5.1 实际落地）
+
+| 项 | 实现 |
+|---|---|
+| 自动检查 | 启动 3 分钟后查一次，之后每 24h（`update.self.checked` 节流）；**只查清单，不下载** |
+| 手动检查 | 托盘菜单「**检查更新…**」；或 CLI `xshell.exe --check-update`（打印结果，脚本可用） |
+| 有新版 | 弹「发现新版本 vX」：显示 notes 摘要 → 用户点「是」才下载（≤64 MiB，只下 `versionedUrl`） |
+| 下载后 | 校验 size + sha256 → 弹「立即重启升级？」→ 是 → 启动 updater 并退出当前进程 |
+| 替换机制 | 新版本拷到 `%TEMP%` → `--apply-update --target <exe>`：先给旧 exe 改名 `.old`，再拷成目标 exe，最后拉起新 exe；旧进程自然退出 |
+| 回滚 | 启动时 `update::recover()`：目标缺失且 `.old` 在 → 改回；目标在且有 `.old` → 清理 |
+| 校验 | 固定域名；`versionedUrl` 必须同源 + https；sha256 64 位 hex；size 上限；拒绝降级/同版本 |
+| 审计 | `update.self.check` / `update.self.download` / `update.self.apply`（成功失败都记） |
+| 开发 | `XSHELL_UPDATE_MANIFEST` 可覆盖清单地址（仅本地调试） |
+| 单测 | 清单校验（新版本/同版本/降级/坏 sha/坏 size/跨源）+ `recover` 回滚清理 |
+
+**有意不做**：静默下载、静默替换、增量更新、第三方更新框架、可配置更新源。
+

@@ -76,7 +76,10 @@ pub fn help_text() -> String {
          (无)              启动托盘与面板（已在运行时会提示）\n  \
          --autostart       开机登录拉起：静默启动，失败不弹框\n  \
          --version, -V     打印版本与构建信息\n  \
-         --help, -h        打印本帮助\n\n\
+         --help, -h        打印本帮助\n  \
+         --check-update    检查是否有新版本（有则打印清单要点）\n  \
+         --apply-update --target <exe>  内部用：由更新器调用完成替换\n  \
+         plugin <子命令>   插件包管理：pack/verify/sign/install/list/remove/rollback/trust\n\n\
          数据:\n  \
          Data Root 首次启动时选择，默认 %USERPROFILE%\\XShellData\n  \
          壳配置    %APPDATA%\\XShell\\config.json\n  \

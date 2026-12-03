@@ -287,7 +287,7 @@ python ..\xshell-test\tools\serve-dl.py 8788
 1. 改 `Cargo.toml` 的 `version`（唯一真源；`--version`、关于页、VERSIONINFO 都跟着走）；
 2. 本地先把流水线的门跑一遍：`cargo fmt --check`、`cargo clippy --locked --all-targets`、
    `cargo test --locked --all-targets`；
-3. `git tag v0.5.0` → `git push --tags`；
+3. `git tag v0.5.1` → `git push --tags`；
    （打 tag 前先退出正在运行的 XShell：`target/release/xshell.exe` 被占用时构建会拒绝覆盖）
 4. `.github/workflows/release.yml`（**只有 tag 才发版**）：tag 与 `Cargo.toml` 版本一致 →
    格式 / clippy / 单测 → 构建 → 资源门禁（图标 / 版本信息 / 清单 / ProductVersion）→

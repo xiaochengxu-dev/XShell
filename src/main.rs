@@ -32,6 +32,7 @@ mod svcinstall;
 mod svcproxy;
 #[cfg(windows)]
 mod svcproxy_webview;
+mod update;
 mod util;
 
 use std::collections::{HashMap, HashSet};
@@ -112,6 +113,8 @@ const EVENT_THROTTLE_MS: u128 = 33;
 
 /// 启动后多久做第一次 manifest 更新检查（留给用户开应用的时间，别在启动瞬间打网络）。
 const UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// 自更新首次检查延迟（比应用清单检查更保守：先让启动稳定）。
+const SELF_UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// 之后的检查间隔。
 const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// 同一 App 两次检查的最小间隔（与 `UPDATE_INTERVAL` 对应，单位毫秒）。
@@ -185,6 +188,17 @@ enum UserEvent {
         window_key: String,
         call_id: String,
         result: Box<Result<Value, CapError>>,
+    },
+    /// 自更新定时检查（启动后一次 + 每 24h）。
+    SelfUpdateTick,
+    /// 自更新清单检查结果（`manual` = 用户主动点的「检查更新」）。
+    SelfUpdateChecked {
+        manual: bool,
+        result: Box<Result<Option<update::Manifest>, String>>,
+    },
+    /// 自更新下载 + 校验结果。
+    SelfUpdateDownloaded {
+        result: Box<Result<std::path::PathBuf, String>>,
     },
     /// 全局快捷键触发（R10）：`id` 是 `RegisterHotKey` 的 id。
     Hotkey(i32),
@@ -422,6 +436,8 @@ fn main() {
     if handle_cli() {
         return;
     }
+    // 上次升级残留：目标缺失则回滚、否则清 .old
+    update::recover();
 
     // 开机拉起（自启项命令行为 `"exe" --autostart`）：全程不弹模态框，
     // 出问题就安静退出，避免登录瞬间被一个「XShell 已在运行」对话框挡住。
@@ -532,12 +548,51 @@ fn main() {
 fn handle_cli() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let wants = |flag: &str| args.iter().any(|a| a == flag);
+    // updater 侧：必须在单实例锁与 Data Root 之前处理（与 --version 同级）。
+    if wants("--apply-update") {
+        let target = args
+            .iter()
+            .position(|a| a == "--target")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        if target.is_empty() {
+            emit_cli("--apply-update 需要 --target <exe 路径>");
+            std::process::exit(2);
+        }
+        match update::run_apply_update(std::path::Path::new(&target)) {
+            Ok(msg) => emit_cli(&msg),
+            Err(e) => {
+                emit_cli(&format!("升级失败：{e}"));
+                std::process::exit(1);
+            }
+        }
+        return true;
+    }
     if wants("--version") || wants("-V") {
         emit_cli(&build_info::version_text());
         return true;
     }
     if wants("--help") || wants("-h") {
         emit_cli(&build_info::help_text());
+        return true;
+    }
+    // 手动检查更新（脚本可用）：有新版打印清单，无新版打印一行。
+    if wants("--check-update") {
+        match update::check(model::SHELL_VERSION) {
+            Ok(Some(m)) => emit_cli(&format!(
+                "有新版本：v{}（当前 v{}）\n下载：{}\n说明：{}",
+                m.version,
+                model::SHELL_VERSION,
+                m.versioned_url,
+                m.notes_url.clone().unwrap_or_default()
+            )),
+            Ok(None) => emit_cli(&format!("已是最新（v{}）", model::SHELL_VERSION)),
+            Err(e) => {
+                emit_cli(&format!("检查更新失败：{e}"));
+                std::process::exit(1);
+            }
+        }
         return true;
     }
     // `xshell plugin <verify|install|list|remove> ...`：包安装的脚本入口（与 GUI 共用同一实现）
@@ -620,6 +675,7 @@ fn build_tray_menu(autostart: bool) -> anyhow::Result<(Menu, CheckMenuItem)> {
     // 勾选式开关：勾选状态就是 HKCU Run 里有没有这一项。
     let mi_autostart = CheckMenuItem::with_id("autostart", "开机自动启动", true, autostart, None);
     let mi_data = MenuItem::with_id("data_root", "打开数据目录", true, None);
+    let mi_update = MenuItem::with_id("check_update", "检查更新…", true, None);
     let mi_about = MenuItem::with_id("about", "关于 XShell", true, None);
     let mi_quit = MenuItem::with_id("quit", "退出 XShell", true, None);
     menu.append(&mi_open)?;
@@ -627,6 +683,7 @@ fn build_tray_menu(autostart: bool) -> anyhow::Result<(Menu, CheckMenuItem)> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mi_autostart)?;
     menu.append(&mi_data)?;
+    menu.append(&mi_update)?;
     menu.append(&mi_about)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mi_quit)?;
@@ -760,7 +817,19 @@ impl Shell {
                 }
             });
         }
-        // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
+        // 自更新：启动 3 分钟后查一次清单，之后每 24h（只查清单，不下载）。
+        {
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(SELF_UPDATE_FIRST_DELAY);
+                loop {
+                    if proxy.send_event(UserEvent::SelfUpdateTick).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(UPDATE_INTERVAL);
+                }
+            });
+        } // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
         let _ = core.db.prune_expired_media(util::now_ms());
         // v0.3：上次异常退出残留的下载 → 标记 interrupted + 删 .part；顺手清 30 天前记录。
         let now = util::now_ms();
@@ -976,6 +1045,11 @@ impl Shell {
                 call_id,
                 result,
             } => self.on_pkg_catalog(&app_id, &window_key, &call_id, *result),
+            UserEvent::SelfUpdateTick => self.run_self_update_tick(),
+            UserEvent::SelfUpdateChecked { manual, result } => {
+                self.on_self_update_checked(manual, *result)
+            }
+            UserEvent::SelfUpdateDownloaded { result } => self.on_self_update_downloaded(*result),
             UserEvent::Hotkey(id) => self.on_hotkey(id),
             UserEvent::NetFetched {
                 app_id,
@@ -1305,6 +1379,8 @@ impl Shell {
             self.toggle_autostart();
         } else if id == "data_root" {
             self.open_data_root();
+        } else if id == "check_update" {
+            self.start_self_update_check(true);
         } else if id == "about" {
             self.show_about(elwt);
         } else if id == "quit" {
@@ -2299,6 +2375,166 @@ impl Shell {
                 .audit
                 .record("update.check", Some(&app.app_id), json!({ "by": "tick" }));
             self.spawn_update_fetch(&app.app_id);
+        }
+    }
+
+    /* ---------------- 壳自更新（方案 B：检查 → 下载校验 → 确认重启） ---------------- */
+
+    /// 定时器入口：24h 节流（meta 里记上次检查时间）。
+    fn run_self_update_tick(&mut self) {
+        let now = util::now_ms();
+        let last = self
+            .core
+            .db
+            .get_meta("update.self.checked")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if now - last < 24 * 3600 * 1000 {
+            return;
+        }
+        self.start_self_update_check(false);
+    }
+
+    /// 拉清单（后台线程）。`manual` = 用户主动点的「检查更新」。
+    fn start_self_update_check(&mut self, manual: bool) {
+        let proxy = self.proxy.clone();
+        let cur = model::SHELL_VERSION.to_string();
+        std::thread::spawn(move || {
+            let result = update::check(&cur);
+            let _ = proxy.send_event(UserEvent::SelfUpdateChecked {
+                manual,
+                result: Box::new(result),
+            });
+        });
+    }
+
+    fn on_self_update_checked(
+        &mut self,
+        manual: bool,
+        result: Result<Option<update::Manifest>, String>,
+    ) {
+        let _ = self
+            .core
+            .db
+            .set_meta("update.self.checked", &util::now_ms().to_string());
+        match result {
+            Err(e) => {
+                self.core.audit.record(
+                    "update.self.check",
+                    None,
+                    json!({ "ok": false, "error": e }),
+                );
+                if manual {
+                    rfd::MessageDialog::new()
+                        .set_title("检查更新")
+                        .set_description(format!("检查失败：{e}"))
+                        .set_level(rfd::MessageLevel::Warning)
+                        .show();
+                }
+            }
+            Ok(None) => {
+                self.core.audit.record(
+                    "update.self.check",
+                    None,
+                    json!({ "ok": true, "new": false }),
+                );
+                if manual {
+                    rfd::MessageDialog::new()
+                        .set_title("检查更新")
+                        .set_description(format!("已是最新版本（v{}）", model::SHELL_VERSION))
+                        .show();
+                }
+            }
+            Ok(Some(m)) => {
+                self.core.audit.record(
+                    "update.self.check",
+                    None,
+                    json!({ "ok": true, "new": true, "version": m.version }),
+                );
+                let mut notes = m.notes.clone().unwrap_or_default();
+                if notes.chars().count() > 600 {
+                    notes = notes.chars().take(600).collect::<String>() + "…";
+                }
+                let text = format!(
+                    "发现新版本 v{}（当前 v{}）\n\n{}\n\n现在下载并升级吗？下载后会校验 sha256，再问你一次是否重启。",
+                    m.version,
+                    model::SHELL_VERSION,
+                    notes
+                );
+                let yes = rfd::MessageDialog::new()
+                    .set_title("发现新版本")
+                    .set_description(text)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if yes {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let result = update::download(&m);
+                        let _ = proxy.send_event(UserEvent::SelfUpdateDownloaded {
+                            result: Box::new(result),
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_self_update_downloaded(&mut self, result: Result<std::path::PathBuf, String>) {
+        match result {
+            Err(e) => {
+                self.core.audit.record(
+                    "update.self.download",
+                    None,
+                    json!({ "ok": false, "error": e }),
+                );
+                rfd::MessageDialog::new()
+                    .set_title("下载更新")
+                    .set_description(format!("下载失败：{e}"))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+            }
+            Ok(path) => {
+                self.core.audit.record(
+                    "update.self.download",
+                    None,
+                    json!({ "ok": true, "path": path.to_string_lossy() }),
+                );
+                let yes = rfd::MessageDialog::new()
+                    .set_title("升级 XShell")
+                    .set_description(
+                        "已下载并通过 sha256 校验。\n\n立即重启升级吗？\n（只替换 exe；Data Root、已装应用与权限都不变）",
+                    )
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if !yes {
+                    return;
+                }
+                match update::spawn_apply(&path) {
+                    Ok(()) => {
+                        self.core
+                            .audit
+                            .record("update.self.apply", None, json!({ "ok": true }));
+                        hotkey::unregister_safety();
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        self.core.audit.record(
+                            "update.self.apply",
+                            None,
+                            json!({ "ok": false, "error": e }),
+                        );
+                        rfd::MessageDialog::new()
+                            .set_title("升级失败")
+                            .set_description(format!("{e}\n\n可以到站点手动下载覆盖。"))
+                            .set_level(rfd::MessageLevel::Error)
+                            .show();
+                    }
+                }
+            }
         }
     }
 
