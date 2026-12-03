@@ -244,3 +244,28 @@ host.call("pkg.install", { url: "https://…/foo.xplugin" })
 ```
 
 还缺的（下一步）：catalog 自身签名、撤销列表、安装后自动跳到「启用」引导。
+
+---
+
+## 14. P2 补完：撤销列表（本地信任存）
+
+`<data_root>/trust/revoked.json`：
+
+```jsonc
+{ "version": 1,
+  "keys": ["k-2026a"],                                  // 整把证书作废
+  "packages": [{ "id": "foo", "version": "1.0.0" }] }   // 单版本作废（省略 version = 全部）
+```
+
+| 命令 | 作用 |
+|---|---|
+| `plugin trust revoke <keyId>` | 该 key 签的包不能再安装/更新（验签直接拒绝） |
+| `plugin trust unrevoke <keyId>` | 恢复 |
+| `plugin trust revoke-pkg <id> [version]` | 撤销某个包（或某版本） |
+| `plugin trust revocations` | 查看撤销清单 |
+
+行为：撤销是**安装/更新闸**；已装的包不会被自动删除（避免误伤），但界面与 `verify` 都会拒绝它。
+真机验证：revoke → `verify` 失败；unrevoke → 通过；revoke-pkg → 失败。
+
+至此 P0/P1/P2 的落地项：包格式与安装器、共享插件只读通道、随包程序、签名与信任存、
+回滚与降级闸、`pkg.install`、catalog 发现、撤销列表。仍待做：catalog 自身签名、自动更新检查、`v0.5.0` 发版。

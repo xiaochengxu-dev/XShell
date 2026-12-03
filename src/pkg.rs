@@ -231,6 +231,14 @@ fn extract_verified(
         }
     };
 
+    // 撤销：被撤销的包（按 id/version）一律拒绝
+    if sign::is_package_revoked(data_root, &lock.id, &lock.version)? {
+        return Err(format!(
+            "包 {} v{} 已被撤销（trust 撤销清单）",
+            lock.id, lock.version
+        ));
+    }
+
     // 清单必须与包内条目一一对应（多出来的就是夹带）
     let listed: HashSet<&str> = lock.files.iter().map(|f| f.path.as_str()).collect();
     if !listed.contains("plugin.json") || !listed.contains("main.js") {
@@ -538,7 +546,15 @@ pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
             }
             Some("list") => sign::trust_list(data_root),
             Some("remove") => sign::trust_remove(data_root, args.get(2).ok_or("缺 keyId")?),
-            _ => Err("用法：xshell plugin trust import <pub.json> | list | remove <keyId>".into()),
+            Some("revoke") => sign::revoke(data_root, args.get(2).ok_or("缺 keyId")?),
+            Some("unrevoke") => sign::unrevoke(data_root, args.get(2).ok_or("缺 keyId")?),
+            Some("revoke-pkg") => sign::revoke_package(
+                data_root,
+                args.get(2).ok_or("缺插件 id")?,
+                args.get(3).map(|s| s.as_str()),
+            ),
+            Some("revocations") => sign::list_revocations(data_root),
+            _ => Err("用法：xshell plugin trust import <pub.json> | list | remove <keyId> | revoke <keyId> | unrevoke <keyId> | revoke-pkg <id> [version] | revocations".into()),
         },
         _ => Err(usage()),
     }
@@ -587,7 +603,7 @@ fn parse_keygen_flags(args: &[String]) -> (String, String) {
 }
 
 fn usage() -> String {
-    "用法：\n  xshell plugin verify <包.xplugin>\n  xshell plugin install <包.xplugin> [--app <app_id>] [--dev] [--allow-downgrade]\n  xshell plugin list\n  xshell plugin remove <id>\n  xshell plugin rollback <id>\n  xshell plugin keygen [--id <keyId>] [--out <目录>]\n  xshell plugin sign <包.xplugin> --key <私钥.json>\n  xshell plugin trust import <公钥.json> | list | remove <keyId>".into()
+    "用法：\n  xshell plugin verify <包.xplugin>\n  xshell plugin install <包.xplugin> [--app <app_id>] [--dev] [--allow-downgrade]\n  xshell plugin list\n  xshell plugin remove <id>\n  xshell plugin rollback <id>\n  xshell plugin keygen [--id <keyId>] [--out <目录>]\n  xshell plugin sign <包.xplugin> --key <私钥.json>\n  xshell plugin trust import <公钥.json> | list | remove <keyId> | revoke <keyId> | unrevoke <keyId> | revoke-pkg <id> [version] | revocations".into()
 }
 
 #[cfg(test)]

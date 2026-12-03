@@ -222,6 +222,9 @@ pub fn verify_signature(
     key_id: &str,
     data_root: &Path,
 ) -> Result<(), String> {
+    if is_key_revoked(data_root, key_id)? {
+        return Err(format!("发布者 {key_id} 已被撤销：拒绝验签"));
+    }
     let store = load_trust(data_root)?;
     let key = store
         .keys
@@ -238,7 +241,121 @@ pub fn verify_signature(
         .map_err(|_| format!("签名校验失败（lock 被改动，或不是 {key_id} 签的）"))
 }
 
-/* ---------------- 给包签名 ---------------- */
+/* ---------------- 撤销列表 ---------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedPkg {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Revocations {
+    #[serde(default = "one")]
+    pub version: u32,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub packages: Vec<RevokedPkg>,
+}
+
+pub fn revocations_path(data_root: &Path) -> std::path::PathBuf {
+    data_root.join("trust/revoked.json")
+}
+
+fn load_revocations(data_root: &Path) -> Result<Revocations, String> {
+    match fs::read_to_string(revocations_path(data_root)) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("撤销清单损坏：{e}")),
+        Err(_) => Ok(Revocations {
+            version: 1,
+            ..Default::default()
+        }),
+    }
+}
+
+fn save_revocations(data_root: &Path, r: &Revocations) -> Result<(), String> {
+    let p = revocations_path(data_root);
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
+    fs::write(&p, text + "\n").map_err(|e| format!("写撤销清单失败：{e}"))
+}
+
+pub fn is_key_revoked(data_root: &Path, key_id: &str) -> Result<bool, String> {
+    Ok(load_revocations(data_root)?
+        .keys
+        .iter()
+        .any(|k| k == key_id))
+}
+
+pub fn is_package_revoked(data_root: &Path, id: &str, version: &str) -> Result<bool, String> {
+    let r = load_revocations(data_root)?;
+    Ok(r.packages
+        .iter()
+        .any(|p| p.id == id && p.version.as_deref().map(|v| v == version).unwrap_or(true)))
+}
+
+pub fn revoke(data_root: &Path, key_id: &str) -> Result<String, String> {
+    let mut r = load_revocations(data_root)?;
+    if !r.keys.iter().any(|k| k == key_id) {
+        r.keys.push(key_id.to_string());
+    }
+    save_revocations(data_root, &r)?;
+    Ok(format!(
+        "已撤销 {key_id}：它签的包将无法安装/更新（已装的可继续运行，但标记为已撤销）"
+    ))
+}
+
+pub fn unrevoke(data_root: &Path, key_id: &str) -> Result<String, String> {
+    let mut r = load_revocations(data_root)?;
+    let before = r.keys.len();
+    r.keys.retain(|k| k != key_id);
+    if r.keys.len() == before {
+        return Err(format!("{key_id} 不在撤销清单里"));
+    }
+    save_revocations(data_root, &r)?;
+    Ok(format!("已恢复信任 {key_id}"))
+}
+
+pub fn revoke_package(data_root: &Path, id: &str, version: Option<&str>) -> Result<String, String> {
+    let mut r = load_revocations(data_root)?;
+    r.packages.push(RevokedPkg {
+        id: id.to_string(),
+        version: version.map(|v| v.to_string()),
+    });
+    save_revocations(data_root, &r)?;
+    Ok(format!(
+        "已撤销包 {id}{}",
+        version.map(|v| format!(" v{v}")).unwrap_or_default()
+    ))
+}
+
+pub fn list_revocations(data_root: &Path) -> Result<String, String> {
+    let r = load_revocations(data_root)?;
+    if r.keys.is_empty() && r.packages.is_empty() {
+        return Ok(format!(
+            "（没有撤销项；清单：{}）",
+            revocations_path(data_root).display()
+        ));
+    }
+    let mut out = format!("撤销清单（{}）：", revocations_path(data_root).display());
+    for k in &r.keys {
+        out.push_str(&format!("\n  key    {k}"));
+    }
+    for p in &r.packages {
+        out.push_str(&format!(
+            "\n  pkg    {}{}",
+            p.id,
+            p.version
+                .clone()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_else(|| " (全部版本)".into())
+        ));
+    }
+    Ok(out)
+}
 
 /// 给已有 `.xplugin` 签名：把 `keyId` 写进 lock、对 lock 原始字节签名、重写包。
 pub fn sign_package(pkg: &Path, key_path: &Path) -> Result<String, String> {
@@ -367,7 +484,33 @@ mod tests {
     }
 
     #[test]
-    fn sign_package_adds_signature_and_verifies() {
+    fn revoked_key_is_rejected_even_if_still_trusted() {
+        let dir = tmp("revoked");
+        let _ = keygen(&dir, "k3").unwrap();
+        trust_import(&dir, &dir.join("k3.pub.json")).unwrap();
+        let (key_id, sk) = load_signing_key(&dir.join("k3.key.json")).unwrap();
+        let sig = B64.encode(sk.sign(b"m").to_bytes());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_ok());
+        revoke(&dir, &key_id).unwrap();
+        assert!(is_key_revoked(&dir, &key_id).unwrap());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_err());
+        unrevoke(&dir, &key_id).unwrap();
+        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoked_package_is_detected() {
+        let dir = tmp("revokedpkg");
+        assert!(!is_package_revoked(&dir, "x", "1.0.0").unwrap());
+        revoke_package(&dir, "x", Some("1.0.0")).unwrap();
+        assert!(is_package_revoked(&dir, "x", "1.0.0").unwrap());
+        assert!(!is_package_revoked(&dir, "x", "1.1.0").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signs_and_verifies_package_roundtrip() {
         let dir = tmp("pkg");
         let _ = keygen(&dir, "k2").unwrap();
         trust_import(&dir, &dir.join("k2.pub.json")).unwrap();
