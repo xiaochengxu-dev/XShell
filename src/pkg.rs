@@ -579,6 +579,15 @@ pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
                 flag_value(&args[2..], "--key").ok_or("sign-catalog 需要 --key <私钥.json>")?;
             sign::sign_catalog_file(Path::new(p), Path::new(&key))
         }
+        "verify-catalog" => {
+            let p = Path::new(args.get(1).ok_or_else(usage)?);
+            let bytes = fs::read(p).map_err(|e| format!("读目录失败：{e}"))?;
+            let sig_path = p.with_extension("json.sig");
+            let sig =
+                fs::read_to_string(&sig_path).map_err(|e| format!("读签名失败：{e}"))?;
+            let key = sign::verify_catalog(&bytes, &sig, data_root)?;
+            Ok(format!("目录验签通过（发布者 {key}）"))
+        }
         "trust" => match args.get(1).map(|s| s.as_str()) {
             Some("import") => {
                 let p = args.get(2).ok_or("trust import 需要公钥文件")?;
@@ -643,7 +652,7 @@ fn parse_keygen_flags(args: &[String]) -> (String, String) {
 }
 
 fn usage() -> String {
-    "用法：\n  xshell plugin verify <包.xplugin>\n  xshell plugin install <包.xplugin> [--app <app_id>] [--dev] [--allow-downgrade]\n  xshell plugin list\n  xshell plugin remove <id>\n  xshell plugin rollback <id>\n  xshell plugin keygen [--id <keyId>] [--out <目录>]\n  xshell plugin sign <包.xplugin> --key <私钥.json>\n  xshell plugin trust import <公钥.json> | list | remove <keyId> | revoke <keyId> | unrevoke <keyId> | revoke-pkg <id> [version] | revocations".into()
+    "用法：\n  xshell plugin verify <包.xplugin>\n  xshell plugin install <包.xplugin> [--app <app_id>] [--dev] [--allow-downgrade]\n  xshell plugin list\n  xshell plugin remove <id>\n  xshell plugin rollback <id>\n  xshell plugin keygen [--id <keyId>] [--out <目录>]\n  xshell plugin sign <包.xplugin> --key <私钥.json>\n  xshell plugin sign-catalog <catalog.json> --key <私钥.json>\n  xshell plugin verify-catalog <catalog.json>\n  xshell plugin trust import <公钥.json> | list | remove <keyId> | revoke <keyId> | unrevoke <keyId> | revoke-pkg <id> [version] | revocations".into()
 }
 
 #[cfg(test)]

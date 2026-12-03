@@ -282,6 +282,7 @@ catalog.json.sig    detached Ed25519 签名（base64，对 catalog.json 原始�
 ```
 
 - 发布侧：`xshell plugin sign-catalog <catalog.json> --key <私钥>`（写回格式化 JSON + 生成 `.sig`）
+- 校验侧（发布前自检）：`xshell plugin verify-catalog <catalog.json>`（读同名 `.sig`，用信任存验）
 - 消费侧：新能力 **`pkg.catalog`**（权限 `pkg.read`）——壳拉 `url` 与 `url.sig`（各 ≤2MiB/4KiB），
   用信任存验签，回 `{ keyId, catalog }`；验签失败 → `EPERM`
 - 应用侧：有 `pkg.catalog` 就走它（目录已验签），旧壳退回 `net.fetch`（提示"目录未验签，安装时仍强制校验包签名"）
