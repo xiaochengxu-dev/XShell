@@ -288,16 +288,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1      # �
    `--version` 自检（版本 + commit + bridge + repo）→ `SHA256SUMS.txt`（LF + 无 BOM，
    linux/macOS 上 `sha256sum -c` 可直接用）→ `THIRD-PARTY-NOTICES.txt`（缺原文即失败）→
    发 GitHub Release → **把资产拉回来复核哈希**。
-5. **站点自动跟上**：香港服务器上的 systemd timer 每 15 分钟拉 GitHub Release 的
-   `xshell.exe` + `SHA256SUMS.txt`，校验后原子替换 `/xshell.exe` 并重写 `latest.json`
-   （脚本在 `xshell-web/tools/hk/`）。页面上的版本 / SHA256 与下载文件永远是同一份字节，
-   不需要本地再跑发布脚本。
+5. **站点自动跟上（两条路，都不用手动）**：
+   - **秒级**：GitHub 的 `release` 事件 → `webhook.xiaochengxu.dev` → mf01 的 worker 跑
+     `projects/xshell-release.sh`，只做「触发香港同步 + 验证线上确实切到该 tag」
+     （二进制不跨公网搬，下载/校验/落盘都在香港）；
+   - **兜底**：香港的 systemd timer 每 15 分钟自己拉一次 GitHub Release 的
+     `xshell.exe` + `SHA256SUMS.txt`，校验后原子替换 `/xshell.exe` 并重写 `latest.json`
+     （脚本在 `xshell-web/tools/hk/`）。
+   两条路都是幂等的，页面上的版本 / SHA256 与下载文件永远是同一份字节。
 6. 手动 `workflow_dispatch` **只构建并上传产物，不发布**：ref 不是 tag，发布那一步会跳过——
    用它在分支上先验「构建 + 门禁」这一段，不会把分支名当 tag 发出去。
 7. 发布资产：`xshell.exe` + `SHA256SUMS.txt` + `THIRD-PARTY-NOTICES.txt` + `LICENSE`。
 
-> 想不等 15 分钟立刻同步站点：`powershell -NoProfile -ExecutionPolicy Bypass -File xshell-web/tools/publish-xshell.ps1`（默认取 latest release，
-> 校验后上传），或在服务器上 `systemctl start xshell-sync.service`。
+> 想强制立刻同步一次：`ssh hk 'systemctl start xshell-sync.service'`，
+> 或在服务器上看 `journalctl -u xshell-sync`；站点发布链路断了不会影响 GitHub Release 本身。
 
 `.github/workflows/ci.yml` 在每次 push / PR 上跑 `fmt --check`、clippy、单测、release 构建、
 **exe 资源门禁**、`--version` 自检与第三方许可清单自检——正是为了拦住 v0.1 那类
