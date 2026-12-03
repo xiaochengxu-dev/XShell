@@ -27,8 +27,8 @@ use webview2_com::WebResourceRequestedEventHandler;
 use windows::Win32::Foundation::{E_NOTIMPL, E_POINTER, S_OK};
 use windows::Win32::System::Com::{
     IAgileObject, IAgileObject_Impl, ISequentialStream, ISequentialStream_Impl, IStream,
-    IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR,
-    STREAM_SEEK_SET,
+    IStream_Impl, LOCKTYPE, STATFLAG, STATFLAG_NONAME, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK,
+    STREAM_SEEK_CUR, STREAM_SEEK_SET,
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{HRESULT, HSTRING, Interface, PWSTR, Ref, Result as WinResult, implement};
@@ -274,7 +274,7 @@ fn respond_json(
         msg.replace('\\', "\\\\").replace('"', "\\\"")
     );
     let headers = HSTRING::from(
-        "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n",
+        "Content-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n",
     );
     unsafe {
         let stream = SHCreateMemStream(Some(body.as_bytes()));
@@ -510,7 +510,11 @@ impl IStream_Impl for PipeStream_Impl {
         if pstatstg.is_null() {
             return Err(E_POINTER.into());
         }
-        let len = self.pipe.len.lock().unwrap().unwrap_or(0);
+        // 长度未知（chunked / ZIP 流）时返回 E_NOTIMPL，而不是 cbSize=0：
+        // 报 0 会让消费方误判「空 body」。
+        let Some(len) = *self.pipe.len.lock().unwrap() else {
+            return Err(E_NOTIMPL.into());
+        };
         unsafe {
             (*pstatstg).r#type = STGTY_STREAM.0 as u32;
             (*pstatstg).cbSize = len;
@@ -597,5 +601,23 @@ mod tests {
             "取消后写端应立即失败，而不是卡在背压上"
         );
         writer.finish();
+    }
+
+    #[test]
+    fn stat_reports_unknown_length_as_not_implemented() {
+        // 未知长度（chunked/ZIP）不能报 cbSize=0，否则消费方可能当成空 body。
+        let (pipe, _writer) = Pipe::new();
+        let stream: IStream = PipeStream { pipe }.into();
+        let mut stg = STATSTG::default();
+        let err = unsafe { stream.Stat(&mut stg, STATFLAG_NONAME) }.unwrap_err();
+        assert_eq!(err.code(), E_NOTIMPL, "未知长度应返回 E_NOTIMPL");
+
+        // 已知长度时给出 cbSize。
+        let (pipe2, writer2) = Pipe::new();
+        writer2.set_len(Some(42));
+        let stream2: IStream = PipeStream { pipe: pipe2 }.into();
+        let mut stg2 = STATSTG::default();
+        unsafe { stream2.Stat(&mut stg2, STATFLAG_NONAME) }.unwrap();
+        assert_eq!(stg2.cbSize, 42);
     }
 }
