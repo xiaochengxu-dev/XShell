@@ -554,4 +554,48 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(out, b"hello world");
     }
+
+    #[test]
+    fn response_headers_drop_hop_by_hop_and_unknown_length() {
+        let head = svcproxy::ResponseHead {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/zip".into()),
+                ("Connection".into(), "keep-alive".into()),
+                ("Transfer-Encoding".into(), "chunked".into()),
+                ("Content-Length".into(), "999".into()),
+                ("Content-Disposition".into(), "attachment".into()),
+            ],
+            content_length: None,
+        };
+        let text = response_headers(&head);
+        assert!(text.contains("Content-Type: application/zip"));
+        assert!(text.contains("Content-Disposition: attachment"));
+        assert!(!text.to_ascii_lowercase().contains("connection:"));
+        assert!(!text.to_ascii_lowercase().contains("transfer-encoding:"));
+        assert!(!text.to_ascii_lowercase().contains("content-length:"));
+
+        // 已知长度时保留 Content-Length（让 WebView2 能做进度/大小判断）。
+        let known = svcproxy::ResponseHead {
+            content_length: Some(4),
+            ..head
+        };
+        assert!(
+            response_headers(&known)
+                .to_ascii_lowercase()
+                .contains("content-length: 999")
+        );
+    }
+
+    #[test]
+    fn pipe_cancel_unblocks_writer() {
+        let (pipe, writer) = Pipe::new();
+        pipe.cancel();
+        assert!(
+            !writer.write(b"x"),
+            "取消后写端应立即失败，而不是卡在背压上"
+        );
+        writer.finish();
+    }
 }

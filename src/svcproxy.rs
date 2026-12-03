@@ -481,4 +481,50 @@ mod tests {
     fn body_limit_is_contract_constant() {
         assert_eq!(MAX_REQUEST_BODY, 8 * 1024 * 1024);
     }
+
+    #[test]
+    fn forward_fails_when_upstream_is_closed() {
+        // 端口上没人监听：必须快速失败，而不是挂住 UI 线程。
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let req = Request {
+            method: "GET".into(),
+            target: "/api/healthz".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        let err = forward(port, &req).err().expect("应当连接失败");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::Other
+            ),
+            "意外错误类型：{err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_response_headers() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n");
+            // 每行 ~90 字节，累计超过 64 KiB 上限。
+            for i in 0..800 {
+                let _ = s.write_all(format!("X-Pad-{i}: 0123456789012345678901234567890123456789012345678901234567890123456789\r\n").as_bytes());
+            }
+            let _ = s.write_all(b"\r\n");
+        });
+        let req = Request {
+            method: "GET".into(),
+            target: "/".into(),
+            headers: vec![],
+            body: vec![],
+        };
+        let err = forward(port, &req).err().expect("超长响应头应被拒绝");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

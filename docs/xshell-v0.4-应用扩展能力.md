@@ -1,5 +1,9 @@
 # XShell v0.4 应用扩展能力（bridge 0.4）
 
+> **v0.5 起已改**：安装改为 manifest 声明式（`x_shell.svc`），页面不再传 exe/args/health，
+> `svc.localhost` 也可被页面直连。新契约见 [xshell-v0.5-本机服务直连.md](xshell-v0.5-本机服务直连.md)；
+> 本文保留 v0.4 的历史语义，便于对照旧记录。
+
 > 状态：已实现（2026-12-02）｜代码：`src/service.rs`、`src/main.rs`、`src/db.rs`、`src/model.rs`
 > 上位方案：`docs/本地引擎托管与端口治理方案.md` ｜ 验收：`docs/verification.md` §13
 > 写作口径对齐：`docs/xshell-v0.2-能力契约.md`、`docs/xshell-v0.3-网络出口与文件下载能力设计.md`
