@@ -6,7 +6,7 @@
 > 定位：**执行计划**。契约在 `docs/xshell-v0.2-能力契约.md`（下称「契约」），本文回答
 > 「现状到底缺什么、按什么顺序改、改哪个文件哪个函数、怎么验」。
 > 状态：draft-2 ｜ 依据：`src/*` 与本机 `wry-0.57.4` / `tao-0.37.3` / `cap-std-4.0.3` 源码核对
-> 目标应用：音匣 XPlayer（`D:\work\xiaozhai-dev-music-player`），M1 = 直读曲库 + 播放 50MB FLAC，
+> 目标应用：音匣 XPlayer（`D:\xiaochengxu-dev\music-player`），M1 = 直读曲库 + 播放 50MB FLAC，
 > M2 = 桌面歌词浮层。
 
 ---
@@ -74,7 +74,7 @@
 
 另外两处**非代码**问题：
 
-- v0.2 文档在**播放器仓库**（`D:\work\xiaozhai-dev-music-player\docs\`），壳仓库 `docs/` 里没有；
+- v0.2 文档在**播放器仓库**（`D:\xiaochengxu-dev\music-player\docs\`），壳仓库 `docs/` 里没有；
   本文与契约放进壳仓库后，两边要互相引用（避免「契约在 A、实现在 B」）。
 - v0.2 文档的行号引用（`main.rs:1531` / `core.rs:424` / `capability.rs:64`）目前**仍然准确**，
   但 `main.rs` 已 2090 行、`panel.rs` 59KB —— 本版必须**新开模块**，不能再往 main 里堆（§2 ADR-1）。

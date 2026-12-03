@@ -3,7 +3,7 @@
 > 读者：壳侧实现者、应用接入者、评审者。
 > 定位：**已实现**（v0.3）。实现与设计的偏差统一登记在 §18；§15 是仍可调整的产品决策。
 > 上游：`docs/xshell-v0.2-能力契约.md`（bridge 0.2）；
-> `D:\work\xiaozhai-dev-music-player\docs\音源插件方案与界面落点.md` §4（`net.fetch` 原始提案）。
+> `D:\xiaochengxu-dev\music-player\docs\音源插件方案与界面落点.md` §4（`net.fetch` 原始提案）。
 > 实测：2026-12-01，Windows 11 + WebView2 + `wry 0.57.4` / `ureq 3.5.2`（依赖源码实读）。
 > 隐私：本文不出现任何私有实例地址，一律写 `<你的私有实例>`。
 > 测试台已迁至独立仓 `xiaochengxu-dev/xshell-test`（线上 <https://xshell-test.xiaochengxu.dev/>）；
