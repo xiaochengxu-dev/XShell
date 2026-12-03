@@ -18,7 +18,7 @@ pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 桥协议版本（与发布版本**解耦**，见 `docs/xshell-v0.2-实施规划.md` ADR-2）。
 ///
 /// 能力探测只看 `sys.info.caps`；`caps[].since` 用这里的语义。
-pub const BRIDGE_VERSION: &str = "0.4";
+pub const BRIDGE_VERSION: &str = "0.5";
 
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
@@ -55,7 +55,7 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     ),
     (
         "svc.local",
-        "在本机运行该应用自带的扩展程序（只经壳启动/转发；可执行文件由你在系统文件框里选，壳记住确认过的启动参数）",
+        "在本机运行该应用声明的扩展程序（由清单声明、你确认后下载并校验 sha256；壳负责启动/停止与转发，端口由壳分配）",
     ),
 ];
 
@@ -250,6 +250,12 @@ pub const CAPS: &[CapDescriptor] = &[
     CapDescriptor {
         name: "svc.forget",
         since: "0.4",
+        perm: Some("svc.local"),
+    },
+    // ---- bridge 0.5：svc.localhost 可被页面直连 + 声明式安装 ----
+    CapDescriptor {
+        name: "svc.list",
+        since: "0.5",
         perm: Some("svc.local"),
     },
 ];

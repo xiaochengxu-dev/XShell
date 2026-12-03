@@ -26,6 +26,7 @@ mod overlay;
 mod panel;
 mod paths;
 mod service;
+mod svcproxy;
 mod util;
 
 use std::collections::{HashMap, HashSet};

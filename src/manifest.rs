@@ -42,6 +42,9 @@ struct XShellExt {
     permissions: Vec<String>,
     #[serde(default)]
     net: Option<RawNet>,
+    /// bridge 0.5：应用声明的本机服务（`x_shell.svc`）。
+    #[serde(default)]
+    svc: Vec<RawSvc>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -49,6 +52,50 @@ struct RawNet {
     #[serde(default)]
     hosts: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+struct RawSvc {
+    id: Option<String>,
+    name: Option<String>,
+    artifact: Option<RawArtifact>,
+    #[serde(default)]
+    args: Vec<String>,
+    health: Option<String>,
+    #[serde(default = "default_true")]
+    start_on_open: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawArtifact {
+    url: Option<String>,
+    sha256: Option<String>,
+    size: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 一个应用声明的本机服务（bridge 0.5，见 `docs/xshell-v0.5-本机服务直连.md` §3）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvcDecl {
+    pub id: String,
+    pub name: String,
+    /// 解析后的绝对 URL：与 manifest 同 origin，页面/应用都不能另指。
+    pub artifact_url: String,
+    pub artifact_sha256: String,
+    pub artifact_size: Option<u64>,
+    pub args: Vec<String>,
+    pub health: String,
+    pub start_on_open: bool,
+}
+
+/// 单个 App 最多声明的服务数。
+pub const MAX_SVC_DECLS: usize = 8;
+/// artifact 上限：64 MiB（超过就不是「插件」了）。
+pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SVC_ARG: usize = 512;
+const MAX_SVC_HEALTH: usize = 256;
 
 /// 拉取并规范化后的 manifest。
 #[derive(Debug, Clone)]
@@ -66,6 +113,8 @@ pub struct FetchedManifest {
     /// 声明中出现的、壳并不认识或本版不支持的权限（用于提示）。
     pub unknown_perms: Vec<String>,
     pub icon_url: Option<String>,
+    /// `x_shell.svc` 声明（已校验；artifact 已解析成同 origin 绝对 URL）。
+    pub svc: Vec<SvcDecl>,
     /// manifest 原文快照。
     pub snapshot: String,
     pub hash: String,
@@ -305,6 +354,9 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
     // 出网白名单：只允许静态域名（可 `*.` 前缀），IP / 通配在中间 / 端口一律拒。
     let net_hosts = parse_net_hosts(raw.x_shell.as_ref())?;
 
+    // bridge 0.5：应用声明的本机服务（artifact 必须同 origin）。
+    let svc = parse_svc_decls(raw.x_shell.as_ref(), &origin)?;
+
     let icon_url = pick_icon(&raw, &murl);
     let snapshot = manifest_text.clone();
     let hash = sha256_hex(snapshot.as_bytes());
@@ -319,6 +371,7 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         net_hosts,
         unknown_perms: unknown,
         icon_url,
+        svc,
         snapshot,
         hash,
         min_shell_version: raw.x_shell.and_then(|x| x.min_shell_version),
@@ -347,6 +400,164 @@ fn parse_net_hosts(x: Option<&XShellExt>) -> Result<Vec<String>, String> {
         ));
     }
     Ok(out)
+}
+
+/// 从 manifest 快照解析 `x_shell.svc`。
+///
+/// 安装、启动、`svc.list` 都读这里：声明只有 manifest 这一份，不另存数据库。
+pub fn parse_declarations(snapshot: &str, origin: &str) -> Result<Vec<SvcDecl>, String> {
+    let raw: RawManifest =
+        serde_json::from_str(snapshot).map_err(|e| format!("manifest 快照不是合法 JSON: {e}"))?;
+    parse_svc_decls(raw.x_shell.as_ref(), origin)
+}
+
+fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, String> {
+    let list: &[RawSvc] = x.map(|x| x.svc.as_slice()).unwrap_or(&[]);
+    if list.len() > MAX_SVC_DECLS {
+        return Err(format!("x_shell.svc 最多 {MAX_SVC_DECLS} 条"));
+    }
+    let base = Url::parse(origin).map_err(|e| format!("origin 非法: {e}"))?;
+    let mut out: Vec<SvcDecl> = Vec::new();
+    for raw in list {
+        let id = raw.id.clone().unwrap_or_default();
+        if !valid_svc_id(&id) {
+            return Err(format!(
+                "svc.id 非法（{id}）：需匹配 ^[a-z][a-z0-9_-]{{1,31}}$"
+            ));
+        }
+        if out.iter().any(|d| d.id == id) {
+            return Err(format!("svc.id 重复：{id}"));
+        }
+
+        let art = raw
+            .artifact
+            .as_ref()
+            .ok_or_else(|| format!("svc.{id} 缺 artifact"))?;
+        let raw_url = art
+            .url
+            .as_deref()
+            .ok_or_else(|| format!("svc.{id} 缺 artifact.url"))?;
+        let artifact_url = resolve_artifact_url(raw_url, &base)
+            .map_err(|e| format!("svc.{id} 的 artifact.url：{e}"))?;
+
+        let sha = art.sha256.clone().unwrap_or_default().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("svc.{id} 的 artifact.sha256 必须是 64 位 hex"));
+        }
+        if let Some(size) = art.size {
+            if size == 0 || size > MAX_ARTIFACT_BYTES {
+                return Err(format!(
+                    "svc.{id} 的 artifact.size 需在 1..{MAX_ARTIFACT_BYTES}"
+                ));
+            }
+        }
+
+        if raw.args.is_empty() {
+            return Err(format!("svc.{id} 的 args 不能为空"));
+        }
+        let mut has_port = false;
+        for a in &raw.args {
+            if a.is_empty() || a.len() > MAX_SVC_ARG {
+                return Err(format!("svc.{id} 的 args 有空项或单项过长"));
+            }
+            if a.contains("{port}") {
+                has_port = true;
+            }
+            check_placeholders(a).map_err(|e| format!("svc.{id} 的 args：{e}"))?;
+        }
+        if !has_port {
+            return Err(format!("svc.{id} 的 args 必须包含 {{port}}"));
+        }
+
+        let health = raw.health.clone().unwrap_or_default();
+        if !valid_health(&health) {
+            return Err(format!(
+                "svc.{id} 的 health 需以 / 开头、无空白且不超过 {MAX_SVC_HEALTH} 字节"
+            ));
+        }
+
+        let name = raw.name.clone().unwrap_or_else(|| id.clone());
+        if name.trim().is_empty() || name.chars().count() > 64 {
+            return Err(format!("svc.{id} 的 name 为空或过长"));
+        }
+
+        out.push(SvcDecl {
+            id,
+            name,
+            artifact_url,
+            artifact_sha256: sha,
+            artifact_size: art.size,
+            args: raw.args.clone(),
+            health,
+            start_on_open: raw.start_on_open,
+        });
+    }
+    Ok(out)
+}
+
+fn valid_svc_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || b.len() > 32 || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    b[1..]
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+fn valid_health(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() <= MAX_SVC_HEALTH
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 占位符只认 `{port}` 与 `{appdata}`；出现别的就是声明写错了。
+fn check_placeholders(arg: &str) -> Result<(), String> {
+    let mut rest = arg;
+    while let Some(i) = rest.find('{') {
+        let after = &rest[i + 1..];
+        let j = after
+            .find('}')
+            .ok_or_else(|| "占位符没有闭合".to_string())?;
+        let name = &after[..j];
+        if name != "port" && name != "appdata" {
+            return Err(format!(
+                "未知占位符 {{{name}}}（只支持 {{port}} / {{appdata}}）"
+            ));
+        }
+        rest = &after[j + 1..];
+    }
+    if rest.contains('}') {
+        return Err("多余的 }".to_string());
+    }
+    Ok(())
+}
+
+/// artifact 必须与 manifest 同 origin：`/x` 形式的同源绝对路径，或同源绝对 URL。
+fn resolve_artifact_url(raw: &str, base: &Url) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("为空".into());
+    }
+    let url = if raw.starts_with('/') {
+        base.join(raw).map_err(|e| e.to_string())?
+    } else {
+        Url::parse(raw).map_err(|_| "必须是 / 开头的同源路径或完整 URL".to_string())?
+    };
+    if url.origin() != base.origin() {
+        return Err(format!(
+            "必须与 manifest 同 origin（{}）",
+            base.origin().ascii_serialization()
+        ));
+    }
+    let loopback = matches!(
+        url.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1")
+    );
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err("只允许 https（loopback origin 可用 http）".into());
+    }
+    Ok(url.to_string())
 }
 
 /// 下载图标字节。
@@ -523,5 +734,81 @@ mod tests {
         assert!(normalize_input_url("   ").is_err());
         assert!(normalize_input_url("ftp://example.com").is_err());
         assert!(normalize_input_url("file:///C:/x").is_err());
+    }
+
+    fn svc_json(fields: &str) -> String {
+        format!(r#"{{"x_shell":{{"svc":[{fields}]}}}}"#)
+    }
+
+    fn good_svc() -> String {
+        r#"{"id":"xdrive","name":"XDrive Server",
+            "artifact":{"url":"/plugin/xdrive-server.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":9879552},
+            "args":["-addr","127.0.0.1:{port}","-data","{appdata}/xdrive"],
+            "health":"/api/healthz"}"#
+            .to_string()
+    }
+
+    #[test]
+    fn svc_declarations_are_parsed_and_artifact_is_origin_anchored() {
+        let snapshot = svc_json(&good_svc());
+        let decls = parse_declarations(&snapshot, "https://netdisk.xiaochengxu.dev").unwrap();
+        assert_eq!(decls.len(), 1);
+        let d = &decls[0];
+        assert_eq!(d.id, "xdrive");
+        assert_eq!(d.name, "XDrive Server");
+        assert_eq!(
+            d.artifact_url,
+            "https://netdisk.xiaochengxu.dev/plugin/xdrive-server.exe"
+        );
+        assert_eq!(d.artifact_size, Some(9879552));
+        assert_eq!(d.health, "/api/healthz");
+        assert!(d.start_on_open);
+        assert!(d.args.iter().any(|a| a.contains("{port}")));
+    }
+
+    #[test]
+    fn svc_artifact_allows_http_only_on_loopback_origin() {
+        let snapshot = svc_json(&good_svc());
+        let decls = parse_declarations(&snapshot, "http://127.0.0.1:8789").unwrap();
+        assert_eq!(
+            decls[0].artifact_url,
+            "http://127.0.0.1:8789/plugin/xdrive-server.exe"
+        );
+    }
+
+    #[test]
+    fn svc_declarations_reject_bad_shapes() {
+        let cases = [
+            // 缺 {port} 占位
+            r#"{"id":"xdrive","artifact":{"url":"/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"args":["-addr","127.0.0.1"],"health":"/h"}"#,
+            // 未知占位符
+            r#"{"id":"xdrive","artifact":{"url":"/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"args":["-addr","127.0.0.1:{port}","--x","{home}"],"health":"/h"}"#,
+            // sha256 非 64 位
+            r#"{"id":"xdrive","artifact":{"url":"/p.exe","sha256":"abc"},"args":["-a","{port}"],"health":"/h"}"#,
+            // 跨 origin
+            r#"{"id":"xdrive","artifact":{"url":"https://evil.example/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"args":["-a","{port}"],"health":"/h"}"#,
+            // id 形状
+            r#"{"id":"XDrive","artifact":{"url":"/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"args":["-a","{port}"],"health":"/h"}"#,
+            // health 不以 / 开头
+            r#"{"id":"xdrive","artifact":{"url":"/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"args":["-a","{port}"],"health":"healthz"}"#,
+            // args 为空
+            r#"{"id":"xdrive","artifact":{"url":"/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"args":[],"health":"/h"}"#,
+            // size 超限
+            r#"{"id":"xdrive","artifact":{"url":"/p.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":67108865},"args":["-a","{port}"],"health":"/h"}"#,
+        ];
+        for case in cases {
+            let snapshot = svc_json(case);
+            assert!(
+                parse_declarations(&snapshot, "https://netdisk.xiaochengxu.dev").is_err(),
+                "应拒绝: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn svc_ids_must_be_unique() {
+        let one = good_svc();
+        let snapshot = svc_json(&format!("{one},{one}"));
+        assert!(parse_declarations(&snapshot, "https://netdisk.xiaochengxu.dev").is_err());
     }
 }
