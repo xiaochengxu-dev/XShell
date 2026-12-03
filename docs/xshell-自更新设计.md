@@ -20,16 +20,24 @@
 
 ## 2. 数据源
 
-`GET https://xshell.xiaochengxu.dev/latest.json`（服务器定时从 Release 同步，见站点仓 README）：
+`GET https://xshell.xiaochengxu.dev/latest.json`（香港服务器从 GitHub Release 同步，
+见 `ops/servers/hk/xshell/`）：
 
 ```json
 { "version": "0.4.1", "tag": "v0.4.1", "commit": "…", "sha256": "…",
-  "size": 3869184, "url": "https://xshell.xiaochengxu.dev/xshell.exe",
+  "size": 3869184,
+  "url": "https://xshell.xiaochengxu.dev/xshell.exe",
+  "versionedUrl": "https://xshell.xiaochengxu.dev/dl/xshell-0.4.1.exe",
+  "notes": "## XShell v0.4.1 …", "notesUrl": "https://github.com/…/releases/tag/v0.4.1",
   "releasedAt": "…", "minWindows": "Windows 10 1809+", "webview2": true }
 ```
 
+- **下载用 `versionedUrl`（不可变文件），不要请求 `url`**：`url` 是给人点的、会 302 到当前版本；
+  更新器按 `versionedUrl` 下载，天然满足「下到的就是 manifest 描述的那一版」。
+- `notes` 可直接展示成「本次更新内容」，`notesUrl` 给完整发布说明。
+
 **信任边界**：域名写死为常量（`UPDATE_MANIFEST_HOST = "xshell.xiaochengxu.dev"`），
-不做可配置更新源；manifest 里的 `url` 必须与固定域名同源，否则拒绝。
+不做可配置更新源；manifest 里的 `url` / `versionedUrl` 必须与固定域名同源，否则拒绝。
 
 ## 3. 三个档位
 

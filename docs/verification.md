@@ -385,7 +385,7 @@ cargo build --release
 
 | 步骤 | 预期 | 拦的是什么 |
 |---|---|---|
-| tag 与 `Cargo.toml` 版本一致 | `v0.4.0` ↔ `0.4.0` | 版本没改就打 tag |
+| tag 与 `Cargo.toml` 版本一致 | `v0.4.1` ↔ `0.4.1` | 版本没改就打 tag |
 | `cargo fmt --check` / clippy / test | 全绿 | 发布物比 main 上的检查更松 |
 | 资源门禁 `check-exe.ps1 -ExpectedVersion` | 0 项失败 | 白窗图标 / 属性页空白 |
 | `--version` 自检 | 版本 + commit（7 位 hex）+ bridge + repo 四项都在 | 构建元数据退化成 `unknown`、repo 指错组织 |
@@ -393,12 +393,38 @@ cargo build --release
 | `THIRD-PARTY-NOTICES.txt` | 组件许可原文一个都不能缺 | MIT / Apache-2.0 的分发义务 |
 | 发布后复核 | 把资产拉回来比对 SHA256 | 上传损坏 / 资产缺失 |
 
-### 14.2 手动场景
+### 14.2 站点同步（Release → xshell.xiaochengxu.dev）
+
+两条路，都是幂等的；脚本与 systemd 单元在私有仓 `ops/servers/hk/xshell/`：
+
+| 触发 | 路径 | 延迟 |
+|---|---|---|
+| webhook release 事件 | GitHub → `webhook.xiaochengxu.dev` → mf01 worker（`projects/xshell-release.sh`）→ ssh 香港 `systemctl start xshell-sync.service` | 秒级 |
+| 兜底 timer | 香港 `xshell-sync.timer` 每 15 分钟自己跑同一脚本 | ≤15 分钟 |
+
+同步脚本做的事（顺序不能换）：
+
+| 步骤 | 预期 |
+|---|---|
+| 1. 拉 `releases/latest` | tag 与 `live/.state.json` 相同 → 直接退出（例行只花 1 次 API） |
+| 2. 校验资产 | 下载 `xshell.exe` + `SHA256SUMS.txt`，哈希/size 对不上就**不动线上文件** |
+| 3. 落不可变文件 | `dl/xshell-<version>.exe`，已存在且哈希一致则复用 |
+| 4. 切 302 | 版本变了才重写 `live/redirect.conf`（`/xshell.exe` → 302 → `/dl/xshell-<version>.exe`）并 reload 静态容器 |
+| 5. 写 `latest.json` | `version / sha256 / size / versionedUrl / notes（Release body 截断 4000 字）/ notesUrl` |
+
+站点侧断言：`/xshell.exe` 必须 302 到 `/dl/xshell-<当前版本>.exe`；`/latest.json` 由 nginx 的
+`location = /latest.json` 指向 `live/`（站点部署不会把它回滚成仓库里的旧值）；页面「本次更新内容」块
+渲染 `notes`。`/dl/` 带 `public, max-age=31536000, immutable`。
+
+### 14.3 手动场景
 
 - **`workflow_dispatch`（分支上）**：只构建 + 上传 artifact，不建 Release（`github.ref_type != 'tag'` 跳过发布步骤）。
-- **预发布 tag**（如 `v0.4.0-rc.1`）：Release 自动标 `prerelease`，不会占据「最新正式版」。
+- **预发布 tag**（如 `v0.4.2-rc.1`）：Release 自动标 `prerelease`，不会占据「最新正式版」；
+  webhook 侧也会忽略 prerelease（不入队）。
 - **发布资产**：`xshell.exe`、`SHA256SUMS.txt`、`THIRD-PARTY-NOTICES.txt`、`LICENSE`；缺一个即失败
   （`fail_on_unmatched_files`）。
+- **手动补一次同步**：`ssh hk 'systemctl start xshell-sync.service'`，或跑 `xshell-web/tools/publish-xshell.ps1`
+  （触发 + 跟随 302 校验，不本地发布）。
 ---
 
 ## 15. v0.4.1：定时更新检查 + 面板「应用扩展」
