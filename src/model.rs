@@ -57,6 +57,10 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
         "svc.local",
         "在本机运行该应用声明的扩展程序（由清单声明、你确认后下载并校验 sha256；壳负责启动/停止与转发，端口由壳分配）",
     ),
+    (
+        "pkg.read",
+        "只读访问壳统一落位的共享插件（<data_root>/plugins/<id>/ 下的清单与代码；写盘与校验只由壳做）",
+    ),
 ];
 
 /// 一个能力描述：名称、引入的桥版本、所需权限（`None` 表示会话内即可用）。
@@ -258,6 +262,17 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.5",
         perm: Some("svc.local"),
     },
+    // ---- bridge 0.5：共享插件只读通道（写盘/校验只由壳做）----
+    CapDescriptor {
+        name: "pkg.list",
+        since: "0.5",
+        perm: Some("pkg.read"),
+    },
+    CapDescriptor {
+        name: "pkg.read",
+        since: "0.5",
+        perm: Some("pkg.read"),
+    },
 ];
 
 /// 一个权限族：面板「权限详情」按域分组展示用的标签。
@@ -296,6 +311,10 @@ pub const PERM_FAMILIES: &[PermFamily] = &[
         id: "svc",
         label: "本机扩展",
     },
+    PermFamily {
+        id: "plugin",
+        label: "插件",
+    },
 ];
 
 /// 未登记族的兜底分组：新增权限忘了登记时仍然出现在面板上，不会静默消失。
@@ -314,6 +333,7 @@ pub fn family_of(perm: &str) -> &'static str {
         "hotkey.global" => "input",
         "kv" | "notify" | "clipboard" => "system",
         "svc.local" => "svc",
+        "pkg.read" => "plugin",
         _ => FAMILY_OTHER,
     }
 }

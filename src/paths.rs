@@ -203,7 +203,13 @@ impl DataRoot {
         std::fs::create_dir_all(self.apps_dir())?;
         std::fs::create_dir_all(self.shared_dir())?;
         std::fs::create_dir_all(self.webview_dir())?;
+        std::fs::create_dir_all(self.plugins_dir())?;
         Ok(())
+    }
+
+    /// 共享插件目录：`<data_root>/plugins/<id>/`（bridge 0.5 起由壳校验落位，多个 App 只读共用）。
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins")
     }
 }
 

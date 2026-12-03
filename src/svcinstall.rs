@@ -74,6 +74,17 @@ pub fn download(
     Ok(())
 }
 
+/// 计算本地文件的 sha256（「随包程序」与 manifest 声明比对用）。
+pub fn file_sha256(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("读不到程序文件：{e}"))?;
+    if data.len() as u64 > MAX_ARTIFACT_BYTES {
+        return Err("程序文件超过上限".into());
+    }
+    let mut h = Sha256::new();
+    h.update(&data);
+    Ok(hex(h.finalize().as_slice()))
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

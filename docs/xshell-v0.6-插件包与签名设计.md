@@ -1,7 +1,7 @@
 # XShell v0.6 · 插件包、发现与签名（与 bridge 0.5 对齐）
 
-> 状态：设计稿（未实现）。最后核对：2026-12-03。
-> 上位：`docs/xshell-v0.5-本机服务直连.md`（已实现中：声明式 artifact 下载 + svc.localhost 直连）。
+> 状态：**P0 已实现（2026-12-03）**，P1/P2 未做。最后核对：2026-12-03。
+> 上位：`docs/xshell-v0.5-本机服务直连.md`（已实现：声明式 artifact 下载 + svc.localhost 直连）。
 > 本篇只解决上一版没覆盖的三件事：**插件包、签名信任、可发现**。
 
 ## 0. 先划清：服务 ≠ 插件包
@@ -170,3 +170,22 @@ xshell.exe trust import publisher.crt --yes | list | revoke <keyId>
 1. `svc.artifact.source:"package"` 是否接受（这是给非官方引擎开的口子，靠包签名兜底）。
 2. 第三方是否允许 `shared`（建议否）。
 3. 音匣对 bridge 0.5 的迁移排期（现版本传 `exe/args/health` 会被 `EINVAL`）。
+
+---
+
+## 11. 实现进度（P0 已落地，2026-12-03）
+
+已实现（`src/pkg.rs`，161 项单测通过）：
+
+| 项 | 实现 |
+|---|---|
+| 共享插件目录 | `<data_root>/plugins/<id>/`（`paths::plugins_dir()`；`init_layout` 建目录） |
+| 只读通道 | 能力 `pkg.list` / `pkg.read`，权限 **`pkg.read`**（新权限族「插件」）；只允许 `plugin.json` / `main.js`，≤512 KiB，id 严格校验，审计 `pkg.read` |
+| 包校验 | `plugin.lock.json` 为唯一真相；结构/后缀白名单/`..` 拒绝/exe 只许 `svc/`/逐文件 sha256/清单外文件一律拒绝/`min_shell` 版本闸 |
+| 安装 | `xshell plugin install <包> [--app <id>]`：解压到 `tmp/` → 校验 → 原子替换（旧的挪开，失败回滚） |
+| 其它子命令 | `plugin verify` / `plugin list` / `plugin remove`；`XSHELL_DATA_ROOT` 可指定根（测试/脚本用） |
+| 随包程序 | manifest `svc[].artifact.source:"package"` + `package` + `path`（`svc/<name>.exe`）；`svc_install` 不下载，改为校验该文件 sha256；**仍然一次确认框**（展示路径/哈希/完整命令行） |
+
+未做（P1/P2）：Ed25519 签名与信任链、catalog 发现、撤销列表、自动更新/回滚、App 内一键安装（`pkg.install` 能力）。
+
+包格式补充：`.exe` 允许出现在 `svc/` 下（随包程序），其余位置一律拒绝；`SIGNATURE` 文件位置预留给 P1，本版忽略。

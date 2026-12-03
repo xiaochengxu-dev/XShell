@@ -67,7 +67,14 @@ struct RawSvc {
 
 #[derive(Debug, Deserialize)]
 struct RawArtifact {
+    /// `remote`（缺省）= 同 origin 下载；`package` = 取共享插件包里随包携带的程序。
+    #[serde(default)]
+    source: Option<String>,
     url: Option<String>,
+    /// `source: "package"` 时：共享插件 id（`<data_root>/plugins/<package>/`）。
+    package: Option<String>,
+    /// `source: "package"` 时：包内相对路径，必须形如 `svc/xxx.exe`。
+    path: Option<String>,
     sha256: Option<String>,
     size: Option<u64>,
 }
@@ -82,7 +89,12 @@ pub struct SvcDecl {
     pub id: String,
     pub name: String,
     /// 解析后的绝对 URL：与 manifest 同 origin，页面/应用都不能另指。
+    /// `source: "package"` 时为空串，靠 `artifact_package` / `artifact_path` 定位。
     pub artifact_url: String,
+    /// 随包程序：共享插件 id（`None` = 走 URL 下载）。
+    pub artifact_package: Option<String>,
+    /// 随包程序的包内相对路径（`svc/xxx.exe`）。
+    pub artifact_path: Option<String>,
     pub artifact_sha256: String,
     pub artifact_size: Option<u64>,
     pub args: Vec<String>,
@@ -236,7 +248,7 @@ fn pick_icon(manifest: &RawManifest, base: &Url) -> Option<String> {
 }
 
 /// 比较语义化版本号 `a >= b`（宽松实现）。
-fn version_ge(a: &str, b: &str) -> bool {
+pub fn version_ge(a: &str, b: &str) -> bool {
     fn parts(v: &str) -> Vec<u32> {
         v.split(|c: char| !c.is_ascii_digit())
             .filter(|s| !s.is_empty())
@@ -431,12 +443,50 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             .artifact
             .as_ref()
             .ok_or_else(|| format!("svc.{id} 缺 artifact"))?;
-        let raw_url = art
-            .url
-            .as_deref()
-            .ok_or_else(|| format!("svc.{id} 缺 artifact.url"))?;
-        let artifact_url = resolve_artifact_url(raw_url, &base)
-            .map_err(|e| format!("svc.{id} 的 artifact.url：{e}"))?;
+        let source = art.source.as_deref().unwrap_or("remote");
+        let (artifact_url, artifact_package, artifact_path) = match source {
+            "remote" => {
+                let raw_url = art
+                    .url
+                    .as_deref()
+                    .ok_or_else(|| format!("svc.{id} 缺 artifact.url"))?;
+                let url = resolve_artifact_url(raw_url, &base)
+                    .map_err(|e| format!("svc.{id} 的 artifact.url：{e}"))?;
+                (url, None, None)
+            }
+            "package" => {
+                if art.url.is_some() {
+                    return Err(format!("svc.{id}：artifact.source=package 时不能再给 url"));
+                }
+                let pkg = art
+                    .package
+                    .clone()
+                    .ok_or_else(|| format!("svc.{id} 缺 artifact.package"))?;
+                if !valid_svc_id(&pkg) {
+                    return Err(format!("svc.{id} 的 artifact.package 非法：{pkg}"));
+                }
+                let path = art
+                    .path
+                    .clone()
+                    .ok_or_else(|| format!("svc.{id} 缺 artifact.path"))?;
+                if path.contains('\\')
+                    || path.contains("..")
+                    || path.starts_with('/')
+                    || !path.starts_with("svc/")
+                    || !path.ends_with(".exe")
+                {
+                    return Err(format!(
+                        "svc.{id} 的 artifact.path 必须是 svc/<name>.exe（相对、无 ..）：{path}"
+                    ));
+                }
+                (String::new(), Some(pkg), Some(path))
+            }
+            other => {
+                return Err(format!(
+                    "svc.{id} 的 artifact.source 只能是 remote / package：{other}"
+                ));
+            }
+        };
 
         let sha = art.sha256.clone().unwrap_or_default().to_ascii_lowercase();
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -483,6 +533,8 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             id,
             name,
             artifact_url,
+            artifact_package,
+            artifact_path,
             artifact_sha256: sha,
             artifact_size: art.size,
             args: raw.args.clone(),
@@ -796,6 +848,53 @@ mod tests {
         ];
         for case in cases {
             let snapshot = svc_json(case);
+            assert!(
+                parse_declarations(&snapshot, "https://netdisk.xiaochengxu.dev").is_err(),
+                "应拒绝: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn svc_artifact_can_come_from_a_shared_package() {
+        let case = r#"{"id":"gomusicdl-engine","name":"G",
+            "artifact":{"source":"package","package":"gomusicdl","path":"svc/engine.exe",
+                        "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "args":["web","-p","{port}","--base-path","/music"],"health":"/music/health"}"#;
+        let decls =
+            parse_declarations(&svc_json(case), "https://music-player.xiaochengxu.dev").unwrap();
+        assert_eq!(decls[0].artifact_package.as_deref(), Some("gomusicdl"));
+        assert_eq!(decls[0].artifact_path.as_deref(), Some("svc/engine.exe"));
+        assert!(decls[0].artifact_url.is_empty(), "随包程序没有 URL");
+    }
+
+    #[test]
+    fn svc_package_artifact_rejects_bad_shapes() {
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let cases = [
+            // 同时给 url 与 package
+            format!(
+                r#"{{"id":"s1","artifact":{{"source":"package","package":"p","path":"svc/e.exe","url":"/e.exe","sha256":"{sha}"}},"args":["-p","{{port}}"],"health":"/h"}}"#
+            ),
+            // path 不在 svc/ 下
+            format!(
+                r#"{{"id":"s1","artifact":{{"source":"package","package":"p","path":"e.exe","sha256":"{sha}"}},"args":["-p","{{port}}"],"health":"/h"}}"#
+            ),
+            // path 带 ..
+            format!(
+                r#"{{"id":"s1","artifact":{{"source":"package","package":"p","path":"svc/../e.exe","sha256":"{sha}"}},"args":["-p","{{port}}"],"health":"/h"}}"#
+            ),
+            // package id 非法
+            format!(
+                r#"{{"id":"s1","artifact":{{"source":"package","package":"Bad Id","path":"svc/e.exe","sha256":"{sha}"}},"args":["-p","{{port}}"],"health":"/h"}}"#
+            ),
+            // 未知 source
+            format!(
+                r#"{{"id":"s1","artifact":{{"source":"usb","package":"p","path":"svc/e.exe","sha256":"{sha}"}},"args":["-p","{{port}}"],"health":"/h"}}"#
+            ),
+        ];
+        for case in cases {
+            let snapshot = svc_json(&case);
             assert!(
                 parse_declarations(&snapshot, "https://netdisk.xiaochengxu.dev").is_err(),
                 "应拒绝: {case}"

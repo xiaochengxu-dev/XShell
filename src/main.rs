@@ -25,6 +25,7 @@ mod net;
 mod overlay;
 mod panel;
 mod paths;
+mod pkg;
 mod service;
 mod svcinstall;
 mod svcproxy;
@@ -81,6 +82,9 @@ struct ResizeSession {
 
 /// 一次安装 / 更新审批最多允许申请几个共享目录。
 const MAX_DIR_REQUESTS: usize = 8;
+
+/// `pkg.read` 单文件上限：插件只有 plugin.json / main.js，512 KiB 足够且挡住误用。
+const PKG_FILE_MAX_BYTES: u64 = 512 * 1024;
 
 /// 同一 App 的浮层窗口上限（契约 R4）。
 const MAX_OVERLAYS_PER_APP: usize = 2;
@@ -521,7 +525,29 @@ fn handle_cli() -> bool {
         emit_cli(&build_info::help_text());
         return true;
     }
+    // `xshell plugin <verify|install|list|remove> ...`：包安装的脚本入口（与 GUI 共用同一实现）
+    if args.first().map(|s| s.as_str()) == Some("plugin") {
+        let root = cli_data_root();
+        match pkg::cli(&args[1..], &root) {
+            Ok(msg) => emit_cli(&msg),
+            Err(e) => {
+                emit_cli(&format!("失败：{e}"));
+                std::process::exit(1);
+            }
+        }
+        return true;
+    }
     false
+}
+
+/// CLI 用的 Data Root：`XSHELL_DATA_ROOT` 优先（测试/脚本用），否则读
+/// `%APPDATA%\XShell\config.json`，绝不弹选择框。
+fn cli_data_root() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("XSHELL_DATA_ROOT") {
+        return std::path::PathBuf::from(p);
+    }
+    let cfg = paths::load_config();
+    cfg.data_root.unwrap_or_else(paths::default_data_root)
 }
 
 /// 打印 CLI 输出。
@@ -2530,6 +2556,8 @@ impl Shell {
             "svc.stop" => self.svc_stop(app_id, args).map(Some),
             "svc.status" => self.svc_status(app_id, args).map(Some),
             "svc.forget" => self.svc_forget(app_id, args).map(Some),
+            "pkg.list" => self.pkg_list(app_id).map(Some),
+            "pkg.read" => self.pkg_read(app_id, args).map(Some),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -2831,6 +2859,10 @@ impl Shell {
 
     /// 插件落点固定为 `<app_dir>/svc/<id>/<id>.exe`（不看 URL 文件名，避免路径花样）。
     fn svc_exe_path(&self, app_id: &str, decl: &manifest::SvcDecl) -> std::path::PathBuf {
+        // 随包程序：直接指向共享插件目录里那份（由 `xshell plugin install` 校验落位）
+        if let (Some(pkg), Some(path)) = (&decl.artifact_package, &decl.artifact_path) {
+            return self.core.data_root.plugins_dir().join(pkg).join(path);
+        }
         self.core
             .data_root
             .app_dir(app_id)
@@ -2914,25 +2946,41 @@ impl Shell {
         {
             return Err(CapError::new("EBUSY", "已有进行中的插件安装"));
         }
+        let is_package = decl.artifact_package.is_some();
+        let sha_want = decl.artifact_sha256.clone();
         let th_app = app_id.to_string();
         let th_call = call_id.to_string();
         let proxy = self.proxy.clone();
         let decl_for_thread = decl.clone();
         let dest_for_thread = dest.clone();
         std::thread::spawn(move || {
-            let picked = match svcinstall::download(
-                &decl_for_thread.artifact_url,
-                &dest_for_thread,
-                &decl_for_thread.artifact_sha256,
-                decl_for_thread.artifact_size,
-            ) {
+            // 随包程序不下载：直接校验共享插件目录里那份文件的 sha256
+            let staged: Result<(), String> = if is_package {
+                match svcinstall::file_sha256(&dest_for_thread) {
+                    Ok(got) if got.eq_ignore_ascii_case(&sha_want) => Ok(()),
+                    Ok(_) => Err("共享插件包里的程序与 manifest 声明的 sha256 不一致".to_string()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                svcinstall::download(
+                    &decl_for_thread.artifact_url,
+                    &dest_for_thread,
+                    &decl_for_thread.artifact_sha256,
+                    decl_for_thread.artifact_size,
+                )
+            };
+            let picked = match staged {
                 Err(e) => Err(e),
                 Ok(()) => {
                     let line = format!(
-                        "将下载并运行本机服务：\n{}\n\n保存到：{}\nSHA256：{}\n\n服务：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。",
-                        decl_for_thread.name,
+                        "{}\n\n位置：{}\nSHA256：{}\n\n服务：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。",
+                        if is_package {
+                            "将运行共享插件包内的程序"
+                        } else {
+                            "将下载并运行本机服务"
+                        },
                         dest_for_thread.display(),
-                        decl_for_thread.artifact_sha256,
+                        sha_want,
                         decl_for_thread.name,
                         decl_for_thread.id,
                         decl_for_thread.args.join(" "),
@@ -3174,6 +3222,82 @@ impl Shell {
             .audit
             .record("svc.forget", Some(app_id), json!({ "id": id }));
         Ok(json!({ "forgotten": true }))
+    }
+
+    /// `pkg.list`：壳统一落位的共享插件（只读，写盘与校验只由壳做）。
+    fn pkg_list(&mut self, app_id: &str) -> Result<Value, CapError> {
+        self.core.check_perm(app_id, "pkg.list")?;
+        let dir = self.core.data_root.plugins_dir();
+        let mut items: Vec<Value> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let id = e.file_name().to_string_lossy().to_string();
+                if !valid_pkg_id(&id) || !e.path().is_dir() {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(e.path().join("plugin.json")) else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if meta.get("id").and_then(|v| v.as_str()) != Some(id.as_str()) {
+                    continue; // 目录名必须等于 id
+                }
+                items.push(json!({
+                    "id": id,
+                    "name": meta.get("name").cloned().unwrap_or(Value::Null),
+                    "version": meta.get("version").cloned().unwrap_or(Value::Null),
+                    "unofficial": meta.get("unofficial").and_then(|v| v.as_bool()).unwrap_or(false),
+                }));
+            }
+        }
+        items.sort_by(|a, b| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        });
+        Ok(json!({ "plugins": items }))
+    }
+
+    /// `pkg.read`：读共享插件的 `plugin.json` / `main.js`（白名单 + 大小上限 + 只读）。
+    fn pkg_read(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        self.core.check_perm(app_id, "pkg.read")?;
+        let id = str_arg(args, "id")?;
+        if !valid_pkg_id(&id) {
+            return Err(CapError::new("EINVAL", "插件 id 不合法"));
+        }
+        let file = str_arg(args, "file")?;
+        if file != "plugin.json" && file != "main.js" {
+            return Err(CapError::new(
+                "EINVAL",
+                "pkg.read 只允许 plugin.json / main.js",
+            ));
+        }
+        let path = self.core.data_root.plugins_dir().join(&id).join(&file);
+        let meta =
+            std::fs::metadata(&path).map_err(|_| CapError::new("ENOENT", "共享插件不存在"))?;
+        if !meta.is_file() {
+            return Err(CapError::new("ENOENT", "共享插件不存在"));
+        }
+        if meta.len() > PKG_FILE_MAX_BYTES {
+            return Err(CapError::new("ELIMIT", "插件文件超过 512 KiB 上限"));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| CapError::new("EIO", "读取失败或不是 UTF-8"))?;
+        self.core.audit.record(
+            "pkg.read",
+            Some(app_id),
+            json!({ "id": id, "file": file, "size": meta.len() }),
+        );
+        Ok(json!({
+            "id": id,
+            "file": file,
+            "encoding": "utf8",
+            "data": text,
+            "size": meta.len(),
+        }))
     }
 
     /// 把 `svc.localhost` 的转发目标登记成就绪的 loopback 主机（不弹框，审计里记逻辑名）。
@@ -5480,6 +5604,8 @@ fn is_shell_cap(cap: &str) -> bool {
             | "svc.status"
             | "svc.forget"
             | "svc.list"
+            | "pkg.list"
+            | "pkg.read"
     )
 }
 
@@ -5577,6 +5703,20 @@ fn parse_svc_url(raw: &str) -> Option<(String, String)> {
     let tail = full.strip_prefix(id.as_str()).unwrap_or("");
     let q = u.query().map(|q| format!("?{q}")).unwrap_or_default();
     Some((id, format!("{tail}{q}")))
+}
+
+/// 插件 id 形状（与 `svc_id` 同形；shared 目录名必须与 `plugin.json` 的 id 一致）。
+fn valid_pkg_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 /// 扩展 id：1-32 位小写字母/数字/-/_，且以字母开头（与 XPlayer 插件 id 同形）。
@@ -5790,11 +5930,26 @@ mod tests {
             "svc.stop",
             "svc.status",
             "svc.forget",
+            "svc.list",
+            "pkg.list",
+            "pkg.read",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }
         assert!(!is_shell_cap("fs.read"));
         assert!(!is_shell_cap("sys.info"));
+    }
+
+    #[test]
+    fn pkg_ids_reject_traversal_and_uppercase() {
+        assert!(valid_pkg_id("gomusicdl"));
+        assert!(valid_pkg_id("x-1_a"));
+        assert!(!valid_pkg_id(""));
+        assert!(!valid_pkg_id("../evil"));
+        assert!(!valid_pkg_id("a/b"));
+        assert!(!valid_pkg_id("UPPER"));
+        assert!(!valid_pkg_id("1abc"));
+        assert!(!valid_pkg_id(&"a".repeat(33)));
     }
 
     #[test]
