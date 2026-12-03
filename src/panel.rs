@@ -388,10 +388,12 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var upd = a.pending_update
       ? '<span class="dot warn" title="有新版本待确认：右键 → 检查更新"></span>'
       : '';
+    // 磁贴显示 manifest 的 short_name（没有就用全名）；全名留在 title 里。
+    var label = a.label || a.name;
     return '<button class="tile" type="button" data-id="' + esc(a.app_id) + '" title="' +
              esc(a.name) + '\n' + esc(a.origin) + '">' +
              dot + upd + '<span class="ico">' + ico + '</span>' +
-             '<span class="nm">' + esc(a.name) + '</span>' +
+             '<span class="nm">' + esc(label) + '</span>' +
            '</button>';
   }
   function visibleApps() {
@@ -399,6 +401,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     if (!q) { return state.apps; }
     return state.apps.filter(function (a) {
       return (a.name || '').toLowerCase().indexOf(q) >= 0
+          || (a.label || '').toLowerCase().indexOf(q) >= 0
           || (a.origin || '').toLowerCase().indexOf(q) >= 0;
     });
   }

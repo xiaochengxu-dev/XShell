@@ -118,6 +118,9 @@ pub struct FetchedManifest {
     pub origin: String,
     pub start_url: String,
     pub name: String,
+    /// manifest 声明的 `short_name`（PWA 给主屏图标用的短名）：面板磁贴优先用它，
+    /// 窗口标题仍用 `name`。空串/纯空白视为未声明。
+    pub short_name: Option<String>,
     /// manifest 声明的权限上限（已与内置清单求交）。
     pub declared_perms: Vec<String>,
     /// manifest `x_shell.net.hosts` 声明的出网白名单（已归一化）。
@@ -324,6 +327,8 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         .clone()
         .or(raw.short_name.clone())
         .unwrap_or_else(|| origin.clone());
+    // 短名只用于磁贴：空串/纯空白当作没声明（否则磁贴会变成一片空白）。
+    let short_name = normalize_short_name(raw.short_name.as_deref());
 
     // 版本门槛
     if let Some(min) = raw
@@ -378,6 +383,7 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         origin,
         start_url,
         name,
+        short_name,
         declared_perms: declared,
         net_hosts,
         unknown_perms: unknown,
@@ -386,6 +392,13 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         hash,
         min_shell_version: raw.x_shell.and_then(|x| x.min_shell_version),
     })
+}
+
+/// manifest 的 `short_name`：只用于面板磁贴，空串/纯空白视为未声明。
+fn normalize_short_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// 解析并校验 `x_shell.net.hosts`（静态白名单）。
@@ -849,6 +862,14 @@ mod tests {
         let json = format!(r#"{{"x_shell":{{"net":{{"hosts":[{many}]}}}}}}"#);
         let m: RawManifest = serde_json::from_str(&json).unwrap();
         assert!(parse_net_hosts(m.x_shell.as_ref()).is_err());
+    }
+
+    #[test]
+    fn short_name_is_trimmed_and_blank_is_ignored() {
+        assert_eq!(normalize_short_name(Some("  XUI ")).as_deref(), Some("XUI"));
+        assert_eq!(normalize_short_name(Some("   ")), None);
+        assert_eq!(normalize_short_name(Some("")), None);
+        assert_eq!(normalize_short_name(None), None);
     }
 
     #[test]

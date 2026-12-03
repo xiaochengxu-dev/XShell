@@ -6730,6 +6730,7 @@ mod tests {
             origin: "https://ui.example".into(),
             start_url: "https://ui.example/".into(),
             name: "Xiaochengxu Dev UI".into(),
+            short_name: Some("XUI".into()),
             declared_perms: vec![],
             net_hosts: vec![],
             unknown_perms: vec![],

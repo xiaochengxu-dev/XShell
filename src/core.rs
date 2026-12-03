@@ -52,6 +52,8 @@ impl Core {
             let granted_count = self.db.list_grants(&a.app_id)?.len();
             out.push(AppView {
                 app_id: a.app_id.clone(),
+                // 磁贴用短名（没声明就退回全名）；窗口标题仍走 rec.name。
+                label: a.short_name.clone().unwrap_or_else(|| a.name.clone()),
                 name: a.name.clone(),
                 origin: a.origin.clone(),
                 icon: a.icon_path.as_deref().and_then(icon_data_url),
@@ -158,6 +160,7 @@ impl Core {
             origin: m.origin.clone(),
             start_url: m.start_url.clone(),
             name: m.name.clone(),
+            short_name: m.short_name.clone(),
             icon_path,
             manifest_snapshot: m.snapshot.clone(),
             manifest_hash: m.hash.clone(),
@@ -313,6 +316,7 @@ impl Core {
 
         // 4. 更新注册表内容
         rec.name = m.name.clone();
+        rec.short_name = m.short_name.clone();
         rec.start_url = m.start_url.clone();
         rec.manifest_snapshot = m.snapshot.clone();
         rec.manifest_hash = m.hash.clone();
@@ -803,6 +807,7 @@ mod tests {
             origin: origin.into(),
             start_url: format!("{origin}/"),
             name: "测试应用".into(),
+            short_name: None,
             declared_perms: declared.iter().map(|s| s.to_string()).collect(),
             net_hosts: vec![],
             unknown_perms: vec![],
@@ -1294,5 +1299,28 @@ mod tests {
         assert!(!clipboard.declared);
         assert!(!clipboard.granted);
         assert_eq!(dirs.len(), 1);
+    }
+
+    /// 磁贴显示名：manifest 的 short_name 优先，没声明时退回全名（窗口标题始终用全名）。
+    #[test]
+    fn list_views_label_prefers_short_name() {
+        let env = Env::new();
+        let mut m = manifest("https://ui.example", &[]);
+        m.name = "Xiaochengxu Dev UI".into();
+        m.short_name = Some("XUI".into());
+        env.core.install(&m, "app-1", &[], &[], None).unwrap();
+
+        let views = env.core.list_views(&HashSet::new()).unwrap();
+        assert_eq!(views[0].label, "XUI");
+        assert_eq!(views[0].name, "Xiaochengxu Dev UI");
+
+        // 没有 short_name 的旧应用：仍显示全名，不会变成空白。
+        let mut bare = manifest("https://other.example", &[]);
+        bare.name = "完整名字".into();
+        bare.short_name = None;
+        env.core.install(&bare, "app-2", &[], &[], None).unwrap();
+        let views = env.core.list_views(&HashSet::new()).unwrap();
+        let other = views.iter().find(|v| v.app_id == "app-2").unwrap();
+        assert_eq!(other.label, "完整名字");
     }
 }

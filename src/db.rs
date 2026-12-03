@@ -20,7 +20,7 @@ use crate::model::{
 };
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub struct Db {
     conn: Connection,
@@ -83,6 +83,7 @@ impl Db {
                 origin            TEXT NOT NULL,
                 start_url         TEXT NOT NULL,
                 name              TEXT NOT NULL,
+                short_name        TEXT,
                 icon_path         TEXT,
                 manifest_snapshot TEXT NOT NULL,
                 manifest_hash     TEXT NOT NULL,
@@ -271,6 +272,17 @@ impl Db {
                 }
             }
         }
+
+        // v5：apps.short_name（manifest 的短名，面板磁贴用；旧库补列）。
+        if from < 5 && !has_column(&self.conn, "apps", "short_name")? {
+            self.conn
+                .execute_batch("ALTER TABLE apps ADD COLUMN short_name TEXT")?;
+        }
+        // v5 回填：老应用没有这一列，短名从已存的 manifest 快照里取，
+        // 这样升级后不用重装/等下一次更新，磁贴立刻就是短名。
+        if from < 5 {
+            backfill_short_names(&self.conn)?;
+        }
         Ok(())
     }
 
@@ -280,8 +292,8 @@ impl Db {
         let declared = serde_json::to_string(&a.declared_perms)?;
         let hosts = serde_json::to_string(&a.declared_hosts)?;
         self.conn.execute(
-            "INSERT INTO apps (app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO apps (app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at, short_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 a.app_id,
                 a.origin,
@@ -293,6 +305,7 @@ impl Db {
                 declared,
                 hosts,
                 a.created_at,
+                a.short_name,
             ],
         )?;
         Ok(())
@@ -314,7 +327,7 @@ impl Db {
         let row = self
             .conn
             .query_row(
-                "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at
+                "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at, short_name
                  FROM apps WHERE app_id = ?1",
                 params![app_id],
                 row_to_app,
@@ -330,7 +343,7 @@ impl Db {
         self.conn.execute(
             "UPDATE apps SET origin = ?2, start_url = ?3, name = ?4, icon_path = ?5,
                     manifest_snapshot = ?6, manifest_hash = ?7, declared_perms = ?8,
-                    declared_hosts = ?9
+                    declared_hosts = ?9, short_name = ?10
              WHERE app_id = ?1",
             params![
                 a.app_id,
@@ -342,6 +355,7 @@ impl Db {
                 a.manifest_hash,
                 declared,
                 hosts,
+                a.short_name,
             ],
         )?;
         Ok(())
@@ -349,7 +363,7 @@ impl Db {
 
     pub fn list_apps(&self) -> Result<Vec<AppRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at
+            "SELECT app_id, origin, start_url, name, icon_path, manifest_snapshot, manifest_hash, declared_perms, declared_hosts, created_at, short_name
              FROM apps ORDER BY name COLLATE NOCASE",
         )?;
         let rows = stmt.query_map([], row_to_app)?;
@@ -1084,6 +1098,7 @@ fn row_to_app(r: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
         declared_perms: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
         declared_hosts: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
         created_at: r.get(9)?,
+        short_name: r.get(10)?,
     })
 }
 
@@ -1217,6 +1232,35 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// v5 迁移：把已安装应用 manifest 快照里的 `short_name` 回填到新列。
+///
+/// 快照是安装时的原文；解析失败（历史脏数据）就跳过——磁贴退回全名，不影响使用。
+fn backfill_short_names(conn: &Connection) -> Result<()> {
+    let mut stmt =
+        conn.prepare("SELECT app_id, manifest_snapshot FROM apps WHERE short_name IS NULL")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+    for (app_id, snapshot) in rows {
+        let short = serde_json::from_str::<serde_json::Value>(&snapshot)
+            .ok()
+            .and_then(|v| {
+                v.get("short_name")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let Some(short) = short else { continue };
+        conn.execute(
+            "UPDATE apps SET short_name = ?2 WHERE app_id = ?1",
+            params![app_id, short],
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,6 +1280,7 @@ mod tests {
             origin: "https://example.com".into(),
             start_url: "https://example.com/".into(),
             name: "Example".into(),
+            short_name: Some("eg".into()),
             icon_path: None,
             manifest_snapshot: "{}".into(),
             manifest_hash: "h".into(),
@@ -1651,6 +1696,54 @@ mod tests {
         db.delete_app("a7").unwrap();
         assert_eq!(db.count_net_hosts("a7").unwrap(), 0);
         assert!(db.get_download("dl1").unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// v4（0.5.x 发布版）→ v5：补 `apps.short_name`，旧行照常可读。
+    #[test]
+    fn migrates_v4_db_and_adds_short_name() {
+        let path = temp_db("v4");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE apps (
+                app_id TEXT PRIMARY KEY, origin TEXT NOT NULL, start_url TEXT NOT NULL,
+                name TEXT NOT NULL, icon_path TEXT, manifest_snapshot TEXT NOT NULL,
+                manifest_hash TEXT NOT NULL, declared_perms TEXT NOT NULL,
+                declared_hosts TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL
+            );
+            INSERT INTO apps VALUES ('a1','https://example.com','https://example.com/','Old',
+                NULL,'{}','h','[]','[]',1);
+            INSERT INTO apps VALUES ('a2','https://x.example','https://x.example/','Long Name',
+                NULL,'{"name":"Long Name","short_name":" XUI "}','h','[]','[]',2);
+            PRAGMA user_version = 4;
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.version(), SCHEMA_VERSION);
+        assert!(has_column(&db.conn, "apps", "short_name").unwrap());
+        let rec = db.get_app("a1").unwrap().unwrap();
+        assert_eq!(rec.name, "Old");
+        assert_eq!(rec.short_name, None, "快照里没有 short_name 就不回填");
+
+        // 老应用从已存的 manifest 快照回填短名（升级后不用重装）。
+        let backfilled = db.get_app("a2").unwrap().unwrap();
+        assert_eq!(backfilled.name, "Long Name");
+        assert_eq!(backfilled.short_name.as_deref(), Some("XUI"));
+
+        // 写回短名后能读出来（面板磁贴走的就是这条路径）。
+        let mut rec = rec;
+        rec.short_name = Some("短名".into());
+        db.update_app(&rec).unwrap();
+        assert_eq!(
+            db.get_app("a1").unwrap().unwrap().short_name.as_deref(),
+            Some("短名")
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

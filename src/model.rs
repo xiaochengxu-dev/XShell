@@ -378,6 +378,9 @@ pub struct AppRecord {
     pub origin: String,
     pub start_url: String,
     pub name: String,
+    /// manifest 的 `short_name`（PWA 里给主屏图标用的短名）。磁贴优先用它，
+    /// 窗口标题仍用 `name`；没声明时为空。
+    pub short_name: Option<String>,
     /// 本地缓存的图标绝对路径（不为空则优先用于面板展示）。
     pub icon_path: Option<String>,
     /// 安装时的 manifest 原文快照。
@@ -626,6 +629,8 @@ pub struct DirRequestSpec {
 pub struct AppView {
     pub app_id: String,
     pub name: String,
+    /// 磁贴显示名：`short_name` 优先（同上），没声明则退回 `name`。
+    pub label: String,
     pub origin: String,
     pub icon: Option<String>,
     pub running: bool,
