@@ -1995,7 +1995,12 @@ impl Shell {
                     }
                     PendingMode::Update { app_id } => self
                         .core
-                        .update_manifest(app_id, &pending.manifest, Some(&approved))
+                        .update_manifest(
+                            app_id,
+                            &pending.manifest,
+                            Some(&approved),
+                            pending.icon.clone(),
+                        )
                         .map(|()| app_id.clone()),
                 };
                 match outcome {
@@ -2326,7 +2331,10 @@ impl Shell {
 
         if added.is_empty() && !hosts_changed {
             // 只是内容/权限收缩：按上限收敛即可，无需再审批。
-            match self.core.update_manifest(app_id, &p.manifest, None) {
+            match self
+                .core
+                .update_manifest(app_id, &p.manifest, None, p.icon.clone())
+            {
                 Ok(()) => {
                     self.sync_running_perms(app_id);
                     self.set_update_pending(app_id, false);

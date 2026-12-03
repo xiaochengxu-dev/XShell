@@ -150,12 +150,7 @@ impl Core {
         std::fs::create_dir_all(self.data_root.app_tmp_dir(app_id))?;
 
         // 2. 图标（best-effort）
-        let icon_path = icon.and_then(|(bytes, ext)| {
-            let p = self.data_root.app_icon_path(app_id, &ext);
-            std::fs::write(&p, bytes)
-                .ok()
-                .map(|_| p.to_string_lossy().to_string())
-        });
+        let icon_path = self.store_icon(app_id, icon);
 
         // 3. 注册表
         let rec = AppRecord {
@@ -213,16 +208,39 @@ impl Core {
         Ok(())
     }
 
-    /// 权限变化后重新落库 manifest 快照（§15-3 / §17.3-1）。
+    /// 落图标并返回新路径；换扩展名时删掉旧的 `icon.*`，避免窗口/面板继续取到旧文件。
+    fn store_icon(&self, app_id: &str, icon: Option<(Vec<u8>, String)>) -> Option<String> {
+        let (bytes, ext) = icon?;
+        let path = self.data_root.app_icon_path(app_id, &ext);
+        std::fs::write(&path, bytes).ok()?;
+        if let Ok(entries) = std::fs::read_dir(self.data_root.app_dir(app_id)) {
+            for entry in entries.flatten() {
+                let old = entry.path();
+                let is_icon = old
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("icon."))
+                    .unwrap_or(false);
+                if is_icon && old != path {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+        Some(path.to_string_lossy().to_string())
+    }
+
+    /// 权限变化后重新落库 manifest 快照（§15-3 / §17.3-1），并刷新图标。
     ///
     /// - 权限上限收敛：已不在新 declared 中的授权立即吊销；
     /// - `approved` 为 `Some` 时表示经过了再审批：declared 内按该清单授予 / 回收；
     /// - `approved` 为 `None` 时表示仅为内容更新：保留现有声明内授权。
+    /// - `icon` 为 `Some` 时替换 `apps/<app_id>/icon.*`（manifest 换图标不再需要卸载重装）。
     pub fn update_manifest(
         &self,
         app_id: &str,
         m: &FetchedManifest,
         approved: Option<&[String]>,
+        icon: Option<(Vec<u8>, String)>,
     ) -> Result<()> {
         let mut rec = self
             .db
@@ -300,6 +318,10 @@ impl Core {
         rec.manifest_hash = m.hash.clone();
         rec.declared_perms = m.declared_perms.clone();
         rec.declared_hosts = m.net_hosts.clone();
+        // 图标也属于「manifest 内容」：能下载到就一起换，下载失败保留旧图标。
+        if let Some(path) = self.store_icon(app_id, icon) {
+            rec.icon_path = Some(path);
+        }
         self.db.update_app(&rec)?;
 
         self.audit.record(
@@ -1094,6 +1116,7 @@ mod tests {
                 "app-1",
                 &next,
                 Some(&strings(&["fs.dir.request", "notify"])),
+                None,
             )
             .unwrap();
 
@@ -1122,7 +1145,7 @@ mod tests {
 
         // manifest 收缩到不再声明任何期望权限。
         env.core
-            .update_manifest("app-1", &manifest("https://example.com", &[]), None)
+            .update_manifest("app-1", &manifest("https://example.com", &[]), None, None)
             .unwrap();
 
         let granted = env.core.db.list_grants("app-1").unwrap();
@@ -1148,13 +1171,70 @@ mod tests {
         let mut next = manifest("https://example.com", &["net.download"]);
         next.net_hosts = vec!["*.cdn.example".into(), "other.example".into()];
         env.core
-            .update_manifest("app-1", &next, Some(&strings(&["net.download"])))
+            .update_manifest("app-1", &next, Some(&strings(&["net.download"])), None)
             .unwrap();
         let rec = env.core.db.get_app("app-1").unwrap().unwrap();
         assert_eq!(
             rec.declared_hosts,
             vec!["*.cdn.example".to_string(), "other.example".to_string()]
         );
+    }
+
+    #[test]
+    fn update_manifest_replaces_icon_and_removes_old_ext() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                Some((b"svg-old".to_vec(), "svg".into())),
+            )
+            .unwrap();
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        let old = rec.icon_path.clone().unwrap();
+        assert!(old.ends_with("icon.svg"));
+
+        env.core
+            .update_manifest(
+                "app-1",
+                &manifest("https://example.com", &[]),
+                None,
+                Some((b"png-new".to_vec(), "png".into())),
+            )
+            .unwrap();
+
+        let rec = env.core.db.get_app("app-1").unwrap().unwrap();
+        let new = rec.icon_path.clone().unwrap();
+        assert!(new.ends_with("icon.png"), "icon_path = {new}");
+        assert_eq!(std::fs::read(&new).unwrap(), b"png-new");
+        assert!(
+            !std::path::Path::new(&old).exists(),
+            "旧扩展名的图标应被删掉"
+        );
+    }
+
+    #[test]
+    fn update_manifest_keeps_old_icon_when_download_fails() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                Some((b"svg-old".to_vec(), "svg".into())),
+            )
+            .unwrap();
+        let before = env.core.db.get_app("app-1").unwrap().unwrap().icon_path;
+
+        // 拿不到图标时（None）不应该把已有图标清掉。
+        env.core
+            .update_manifest("app-1", &manifest("https://example.com", &[]), None, None)
+            .unwrap();
+        let after = env.core.db.get_app("app-1").unwrap().unwrap().icon_path;
+        assert_eq!(before, after);
     }
 
     #[test]
@@ -1171,7 +1251,7 @@ mod tests {
             .unwrap();
         assert!(
             env.core
-                .update_manifest("app-1", &manifest("https://evil.example", &[]), None)
+                .update_manifest("app-1", &manifest("https://evil.example", &[]), None, None)
                 .is_err()
         );
     }
