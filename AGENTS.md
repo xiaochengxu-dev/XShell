@@ -1,0 +1,37 @@
+# AGENTS.md · XShell 桌面端
+
+> 打开本仓先读这一页。它是 Rust 源码；**打 tag 即发版**：GitHub Release 产出后，香港服务器上的
+> systemd timer 会在 15 分钟内把资产同步到 <https://xshell.xiaochengxu.dev/>（脚本在
+> `xshell-web/tools/hk/`），页面上的版本 / SHA256 与下载文件始终是同一份字节。
+> 产品说明见 [README.md](README.md)。
+
+## 提交前跑什么
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --all-targets
+cargo test --locked --all-targets
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
+```
+
+最后一条是 **exe 资源门禁**：图标 / 版本信息 / 应用清单 / DPI 声明，缺一项就失败。它直接读 PE 资源目录，
+因为构建、测试、clippy 全绿也发现不了「release 产物资源目录 size=0」这种事。
+
+## 真源文档
+
+| 改什么 | 看哪 |
+|---|---|
+| 能力契约、权限模型、app 身份 | [docs/xshell-v0.2-能力契约.md](docs/xshell-v0.2-能力契约.md) |
+| 网络出口与文件下载 | [docs/xshell-v0.3-网络出口与文件下载能力设计.md](docs/xshell-v0.3-网络出口与文件下载能力设计.md) |
+| 应用扩展能力 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
+| 整体设计与实施计划 | [docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md) |
+| 自更新（方案待定） | [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) |
+| 每次提交的记录 | `gits/<YYYYMMDD>-<主题>/`：`summary` / `detail` / `decision-chain` / `lessons` |
+
+## 坑
+
+- **版本号源头是 `Cargo.toml`**；`check-exe.ps1` 会核对 exe 的 ProductVersion 与它一致，防止「tag 对了、资源没编进去」。
+- 本机只装了 Windows PowerShell 5.1（没有 `pwsh`）：文档里的 `pwsh` 命令要换成
+  `powershell -NoProfile -ExecutionPolicy Bypass -File`。
+- `target/`、`.screenshots/`、`.trae-html-share-packages/` 已在 `.gitignore`，别硬加进来。
+- 改了能力边界（新增权限、新出口）**先改契约文档再改代码**——壳和应用的兼容性靠那份契约，不靠实现。

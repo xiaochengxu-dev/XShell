@@ -277,18 +277,27 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 
 ## 发布流程
 
+**打 tag 就是发版**，之后不用再手动跑任何东西：
+
 1. 改 `Cargo.toml` 的 `version`（唯一真源；`--version`、关于页、VERSIONINFO 都跟着走）；
 2. 本地先把流水线的门跑一遍：`cargo fmt --check`、`cargo clippy --locked --all-targets`、
    `cargo test --locked --all-targets`；
-3. `git tag v0.4.0` → `git push --tags`；
+3. `git tag v0.4.1` → `git push --tags`；
 4. `.github/workflows/release.yml`（**只有 tag 才发版**）：tag 与 `Cargo.toml` 版本一致 →
    格式 / clippy / 单测 → 构建 → 资源门禁（图标 / 版本信息 / 清单 / ProductVersion）→
    `--version` 自检（版本 + commit + bridge + repo）→ `SHA256SUMS.txt`（LF + 无 BOM，
    linux/macOS 上 `sha256sum -c` 可直接用）→ `THIRD-PARTY-NOTICES.txt`（缺原文即失败）→
    发 GitHub Release → **把资产拉回来复核哈希**。
-5. 手动 `workflow_dispatch` **只构建并上传产物，不发布**：ref 不是 tag，发布那一步会跳过——
+5. **站点自动跟上**：香港服务器上的 systemd timer 每 15 分钟拉 GitHub Release 的
+   `xshell.exe` + `SHA256SUMS.txt`，校验后原子替换 `/xshell.exe` 并重写 `latest.json`
+   （脚本在 `xshell-web/tools/hk/`）。页面上的版本 / SHA256 与下载文件永远是同一份字节，
+   不需要本地再跑发布脚本。
+6. 手动 `workflow_dispatch` **只构建并上传产物，不发布**：ref 不是 tag，发布那一步会跳过——
    用它在分支上先验「构建 + 门禁」这一段，不会把分支名当 tag 发出去。
-6. 发布资产：`xshell.exe` + `SHA256SUMS.txt` + `THIRD-PARTY-NOTICES.txt` + `LICENSE`。
+7. 发布资产：`xshell.exe` + `SHA256SUMS.txt` + `THIRD-PARTY-NOTICES.txt` + `LICENSE`。
+
+> 想不等 15 分钟立刻同步站点：`pwsh xshell-web/tools/publish-xshell.ps1`（默认取 latest release，
+> 校验后上传），或在服务器上 `systemctl start xshell-sync.service`。
 
 `.github/workflows/ci.yml` 在每次 push / PR 上跑 `fmt --check`、clippy、单测、release 构建、
 **exe 资源门禁**、`--version` 自检与第三方许可清单自检——正是为了拦住 v0.1 那类
