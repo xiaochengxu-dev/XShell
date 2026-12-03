@@ -2,7 +2,7 @@
 
 > 打开本仓先读这一页。它是 Rust 源码；**打 tag 即发版**：GitHub Release 一发布，webhook 就会通知
 > mf01 触发香港同步（秒级；15 分钟 timer 兜底），产物落到 <https://xshell.xiaochengxu.dev/>
-> （脚本在 `xshell-web/tools/hk/`）。页面上的版本 / SHA256 与下载文件始终是同一份字节。
+> （脚本与 systemd 单元在私有仓 `ops/servers/hk/xshell/`）。页面上的版本 / SHA256 与下载文件始终是同一份字节。
 > 产品说明见 [README.md](README.md)。
 
 ## 提交前跑什么
