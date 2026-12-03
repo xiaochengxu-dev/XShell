@@ -2818,6 +2818,17 @@ impl Shell {
             .ok_or_else(|| CapError::new("ENOENT", format!("manifest 没有声明服务 {id}")))
     }
 
+    /// App origin（`{origin}` 占位符用；例如网盘页面的 https://netdisk.xiaochengxu.dev）。
+    fn app_origin(&self, app_id: &str) -> String {
+        self.core
+            .db
+            .get_app(app_id)
+            .ok()
+            .flatten()
+            .map(|r| r.origin)
+            .unwrap_or_default()
+    }
+
     /// 插件落点固定为 `<app_dir>/svc/<id>/<id>.exe`（不看 URL 文件名，避免路径花样）。
     fn svc_exe_path(&self, app_id: &str, decl: &manifest::SvcDecl) -> std::path::PathBuf {
         self.core
@@ -3031,12 +3042,16 @@ impl Shell {
             ));
         }
         let appdata = self.core.data_root.app_data_dir(app_id);
+        let origin = self.app_origin(app_id);
         let mut spec = self.svc_spec(&decl, exe);
-        // `{appdata}` 在启动时展开；hash 用的是未展开的原始 args。
+        // `{appdata}` / `{origin}` 在启动时展开；hash 用的是未展开的原始 args。
         spec.args = spec
             .args
             .iter()
-            .map(|a| a.replace("{appdata}", &appdata.to_string_lossy()))
+            .map(|a| {
+                a.replace("{appdata}", &appdata.to_string_lossy())
+                    .replace("{origin}", &origin)
+            })
             .collect();
         let svc = self.svc.clone();
         let proxy = self.proxy.clone();
@@ -3070,6 +3085,7 @@ impl Shell {
             return;
         };
         let appdata = self.core.data_root.app_data_dir(app_id);
+        let origin = self.app_origin(app_id);
         for decl in decls.into_iter().filter(|d| d.start_on_open) {
             if self.svc.status(app_id, &decl.id).is_some() {
                 continue;
@@ -3089,7 +3105,10 @@ impl Shell {
             spec.args = spec
                 .args
                 .iter()
-                .map(|a| a.replace("{appdata}", &appdata.to_string_lossy()))
+                .map(|a| {
+                    a.replace("{appdata}", &appdata.to_string_lossy())
+                        .replace("{origin}", &origin)
+                })
                 .collect();
             let svc = self.svc.clone();
             let app = app_id.to_string();
@@ -3315,11 +3334,24 @@ impl Shell {
         call_id: &str,
     ) -> Result<Option<Value>, CapError> {
         let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
-        let url = str_arg(args, "url")?;
+        let mut url = str_arg(args, "url")?;
         let dir = str_arg(args, "dir")?;
         let rel = str_arg(args, "rel")?;
         net::validate_download_rel(&rel)?;
         let headers = net::headers_from_value(args.get("headers"), false)?;
+        // bridge 0.5：`https://svc.localhost/<id>/…` 由壳改写成 loopback（与 net.fetch 同规则）。
+        // 网盘的批量下载逐个文件走签名链接，因此这里必须认得这种 URL。
+        let mut svc_audit: Option<String> = None;
+        if let Some((id, tail)) = parse_svc_url(&url) {
+            self.core.check_perm(app_id, "svc.status")?;
+            let port = self
+                .svc
+                .status(app_id, &id)
+                .ok_or_else(|| CapError::new("ENOENT", "扩展未启动：请先调用 svc.start"))?;
+            self.allow_loopback(app_id, port)?;
+            svc_audit = Some(format!("/{id}{}", tail.split('?').next().unwrap_or("")));
+            url = format!("http://127.0.0.1:{port}{tail}");
+        }
         let overwrite = match args
             .get("overwrite")
             .and_then(|v| v.as_str())
@@ -3426,8 +3458,13 @@ impl Shell {
 
         let policy = self.net_policy(app_id)?;
         let parsed = policy.check(&url, false)?;
-        let url_host = parsed.host_str().unwrap_or("").to_string();
-        let url_path = truncate_chars(parsed.path(), 120);
+        let (url_host, url_path) = match svc_audit {
+            Some(p) => (service::HOST.to_string(), truncate_chars(&p, 120)),
+            None => (
+                parsed.host_str().unwrap_or("").to_string(),
+                truncate_chars(parsed.path(), 120),
+            ),
+        };
 
         // 续传候选：同一 App、同一 grant、同一目标，且 .part 还在。
         let download_id = util::new_token();

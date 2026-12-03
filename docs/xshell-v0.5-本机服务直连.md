@@ -63,7 +63,7 @@
         "size": 9879552                              // 可选；声明了就校验
       },
       "args": ["-addr", "127.0.0.1:{port}", "-data", "{appdata}/xdrive",
-               "-app-origin", "https://netdisk.xiaochengxu.dev"],
+               "-app-origin", "{origin}"],
       "health": "/api/healthz",
       "startOnOpen": true
     }
@@ -76,7 +76,8 @@
 - `id` 匹配 `^[a-z][a-z0-9_-]{1,31}$`，同一 App 内唯一；
 - `artifact.url` 必须与 manifest **同 origin**（相对路径或同源绝对 URL）。loopback origin 允许 `http`，其余必须 `https`；
 - `sha256` 必填 64 位 hex；`size` 若声明则必须与实际一致；`format` 目前只有 `exe`（解压包等真正需要时再加）；
-- `args` 非空、至少一个元素包含 `{port}`；占位符只有 `{port}` 与 `{appdata}`；
+- `args` 非空、至少一个元素包含 `{port}`；占位符只有 `{port}`、`{appdata}`、`{origin}`
+  （`{origin}` = 应用自己的 origin，避免在 manifest 里硬编码域名）；
 - `health` 以 `/` 开头；`startOnOpen` 缺省 `true`；关窗必停（沿用 Job 对象，不可配）。
 
 ---

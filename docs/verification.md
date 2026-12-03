@@ -455,3 +455,51 @@ cargo build --release
 | 6 | 应用确认更新完成 | 待确认点消失（`install.commit` 成功即清） |
 | 7 | 面板 → 应用详情 → 「应用扩展」 | 显示 `id` + 运行中/已确认未启动；「停止」后进程消失；「忘记」弹确认框并删除确认记录（不删程序） |
 | 8 | 面板「停止」后，应用再次 `svc.start` | 能正常拉起（面板不夺取启动权） |
+
+---
+
+## 16. v0.5：本机服务直连（`svc.localhost` 页面可达 + 声明式安装）
+
+> 目标：页面能像普通 https origin 一样直连本机服务（fetch / `<video>` / Range / 上传）；
+> 服务由 manifest 声明，壳负责下载、校验、确认、启动、停止。
+
+### 16.1 自动化（`cargo test`）
+
+| 断言 | 覆盖点 |
+|---|---|
+| `svcproxy::tests::parse_url_maps_svc_origin` | `https://svc.localhost/<id>/…` 的解析与非法输入 |
+| `svcproxy::tests::forwards_method_headers_range_and_body` | 方法/头/Range/Authorization/请求体透传，逐跳头被丢弃 |
+| `svcproxy::tests::decodes_chunked_response` | `transfer-encoding: chunked` 正确解码（ZIP 流） |
+| `svcproxy_webview::tests::pipe_streams_bytes_with_backpressure` | 自定义 IStream 的顺序读与写端背压 |
+| `svcinstall::tests::*` | artifact 下载后 sha256/大小校验；失败不留 `.part`、不留目标文件 |
+| `manifest::tests::svc_declarations_*` | `x_shell.svc` 校验：同 origin、sha256、占位符、health、重复 id |
+| `service::tests::hash_changes_with_args` | spec hash 覆盖 artifact sha256（换插件版本必须重新确认） |
+
+### 16.2 手动场景（真壳）
+
+前置：`xshell-test` 已更新到含 `site/v05.html` 的版本（或直接用网盘产品页做 §16.3）。
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| 1 | 装 `https://xshell-test.xiaochengxu.dev/`，批准 `svc.local` | 权限页出现「本机扩展」一行；拒绝时 `svc.*` 一律 `EPERM` |
+| 2 | 打开 v05.html → `svc.list` | `{ services: [] }`（测试台 manifest 没声明服务） |
+| 3 | 点「svc.install 带 exe」/「svc.start 带 args」 | `EINVAL`（bridge 0.5 不再接受页面传 exe/args/health） |
+| 4 | 点「svc.start 未声明 id」 | `ENOENT`（manifest 里没有这个声明） |
+| 5 | 面板 → 应用详情 → 「应用扩展」 | 没有扩展时不显示条目；有扩展时显示运行状态（沿用 §15 第 7 条） |
+
+### 16.3 端到端（网盘产品页，必须真壳）
+
+前置：`netdisk` 发布流水线已构建插件（`/plugin/xdrive-server.exe`）并把 sha256 写进 manifest。
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| 1 | XShell 里装 `https://netdisk.xiaochengxu.dev/`，批准「本机扩展」 | 登录页显示「启用本机服务」 |
+| 2 | 点「启用本机服务」 | 壳下载插件（有进度/不卡 UI）→ 校验 sha256 → 原生确认框显示完整命令行 → 启动 |
+| 3 | 首次进入 | 显示「设置访问密码」；设置后自动登录，`<state>/auth.json` 出现（0600） |
+| 4 | 关闭应用窗口再打开 | 插件随窗口自动拉起（`startOnOpen`），无需再点安装；直接登录 |
+| 5 | 打开 100 MB+ 视频预览并拖动进度条 | `<video>` 走 `Range` 206；壳内存不随文件大小增长 |
+| 6 | 上传一个 > 8 MiB 文件 | 分片 PUT 正常（请求体上限 8 MiB），落盘一致 |
+| 7 | 批量下载多个文件 | `net.download` 逐个落盘（短签名 URL），不触发页面下载拦截 |
+| 8 | 断网/服务未启动时打开页面 | 明示「连不上本机服务」/「启用本机服务」，**不出现**「存储服务出错」 |
+| 9 | 改 manifest 的 artifact sha256 但保留旧 approval | `svc.start` → `EPERM`；页面引导重新 `svc.install` |
+| 10 | 浏览器（非壳）打开站点 | 明示「网盘后端由 XShell 托管的本机插件提供；请在 XShell 里打开」 |

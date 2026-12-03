@@ -518,9 +518,9 @@ fn check_placeholders(arg: &str) -> Result<(), String> {
             .find('}')
             .ok_or_else(|| "占位符没有闭合".to_string())?;
         let name = &after[..j];
-        if name != "port" && name != "appdata" {
+        if name != "port" && name != "appdata" && name != "origin" {
             return Err(format!(
-                "未知占位符 {{{name}}}（只支持 {{port}} / {{appdata}}）"
+                "未知占位符 {{{name}}}（只支持 {{port}} / {{appdata}} / {{origin}}）"
             ));
         }
         rest = &after[j + 1..];
