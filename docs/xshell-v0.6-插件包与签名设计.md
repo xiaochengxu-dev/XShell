@@ -203,6 +203,7 @@ xshell.exe trust import publisher.crt --yes | list | revoke <keyId>
 | 信任存 | `<data_root>/trust/keys.json`；`plugin trust import <pub.json>` / `list` / `remove <keyId>` |
 | 签名 | `plugin sign <包> --key <私钥>`：把 `keyId` 写进 lock，对 **lock 原始字节**签名，写入 `SIGNATURE`（base64） |
 | 验签 | `verify` / `install` 必验；未签名 → 必须 `--dev`，且**不得 shared** |
+| 作用域绑定 | `trust import <pub> --scope app,shared` 可限定这把 key 能签什么；不写 = 不限制（兼容老信任存）。验签时用 lock 的 `scope` 比对 |
 | 回滚 | 安装保留上一版到 `plugins/.prev/<id>/`；`plugin rollback <id>` 一键回退 |
 | 降级闸 | 默认拒绝把已装的新版本换成更旧的版本；确需降级用 `--allow-downgrade` |
 
@@ -269,6 +270,19 @@ host.call("pkg.install", { url: "https://…/foo.xplugin" })
 
 至此 P0/P1/P2 的落地项：包格式与安装器、共享插件只读通道、随包程序、签名与信任存、
 回滚与降级闸、`pkg.install`、catalog 发现、撤销列表。仍待做：catalog 自身签名、自动更新检查、`v0.5.0` 发版。
+
+### 12.1 为什么现在不需要 CA（以及什么时候需要）
+
+当前模型是「一层 keyId + 公钥 + 本地信任存 + 撤销清单」，信任由**本人在自己机器上 import** 建立，
+等价于 SSH 的 known_hosts / TOFU。单发布者场景下，CA 只会增加"证书签发 + 有效期"的运维成本。
+
+需要 CA（或更准确：**离线 root + 发布者证书**）的信号：
+
+1. 发布者 > 1 且互不信任；2. 要把发布权委托给别人；3. 需要按作用域/有效期自动授权与吊销。
+
+届时也不是传统 PKI：离线 root 签 `publisher.crt{keyId, scopes, validUntil}`，壳内置 root 公钥验
+证书链，再用 publisher key 验包。**现在能先做的是把 `scopes` 绑进信任存**（已实现 `--scope`），
+这就是"穷人版证书"：一把 key 只能签它被授权的作用域。
 
 ---
 

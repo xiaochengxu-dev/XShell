@@ -215,7 +215,13 @@ fn extract_verified(
                 .key_id
                 .clone()
                 .ok_or("包里有 SIGNATURE，但 lock 没有 keyId")?;
-            sign::verify_signature(&lock_bytes, sig.trim(), &key_id, data_root)?;
+            sign::verify_signature(
+                &lock_bytes,
+                sig.trim(),
+                &key_id,
+                data_root,
+                Some(scope.as_str()),
+            )?;
             Some(key_id)
         }
         None => {
@@ -591,7 +597,7 @@ pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
         "trust" => match args.get(1).map(|s| s.as_str()) {
             Some("import") => {
                 let p = args.get(2).ok_or("trust import 需要公钥文件")?;
-                sign::trust_import(data_root, Path::new(p))
+                sign::trust_import(data_root, Path::new(p), parse_scopes(&args[3..]).as_deref())
             }
             Some("list") => sign::trust_list(data_root),
             Some("remove") => sign::trust_remove(data_root, args.get(2).ok_or("缺 keyId")?),
@@ -607,6 +613,16 @@ pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
         },
         _ => Err(usage()),
     }
+}
+
+fn parse_scopes(args: &[String]) -> Option<Vec<String>> {
+    let v = flag_value(args, "--scope")?;
+    let out: Vec<String> = v
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {

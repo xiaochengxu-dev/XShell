@@ -48,6 +48,9 @@ pub struct PubFile {
     pub pub_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<String>,
+    /// 这把密钥允许签什么（`app` / `shared`）。缺省 = 不限制（向后兼容老信任存）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -97,6 +100,7 @@ pub fn keygen(out_dir: &Path, key_id: &str) -> Result<String, String> {
         alg: "ed25519".into(),
         pub_key,
         added_at: None,
+        scopes: None,
     };
     fs::write(
         &key_path,
@@ -155,7 +159,11 @@ fn save_trust(data_root: &Path, store: &TrustStore) -> Result<(), String> {
     fs::write(&p, text + "\n").map_err(|e| format!("写信任存失败：{e}"))
 }
 
-pub fn trust_import(data_root: &Path, pub_path: &Path) -> Result<String, String> {
+pub fn trust_import(
+    data_root: &Path,
+    pub_path: &Path,
+    scopes: Option<&[String]>,
+) -> Result<String, String> {
     let text = fs::read_to_string(pub_path).map_err(|e| format!("读公钥失败：{e}"))?;
     let mut f: PubFile = serde_json::from_str(&text).map_err(|e| format!("公钥文件不合法：{e}"))?;
     if f.alg != "ed25519" {
@@ -163,6 +171,14 @@ pub fn trust_import(data_root: &Path, pub_path: &Path) -> Result<String, String>
     }
     if !key_id_ok(&f.key_id) {
         return Err("keyId 不合法".into());
+    }
+    if let Some(s) = scopes {
+        for x in s {
+            if x != "app" && x != "shared" {
+                return Err(format!("作用域只能是 app / shared：{x}"));
+            }
+        }
+        f.scopes = Some(s.to_vec());
     }
     let raw = b64d(&f.pub_key)?;
     let raw: [u8; 32] = raw
@@ -246,16 +262,18 @@ pub fn verify_catalog(
         .get("keyId")
         .and_then(|x| x.as_str())
         .ok_or("目录没有 keyId：先用 plugin sign-catalog 签名")?;
-    verify_signature(catalog_bytes, sig_b64.trim(), key_id, data_root)?;
+    verify_signature(catalog_bytes, sig_b64.trim(), key_id, data_root, None)?;
     Ok(key_id.to_string())
 }
 
 /// 用信任存验签：`sig_b64` 是 `plugin.lock.json` 原始字节的签名。
+/// `scope` 给出时，会与信任存里该 key 的 `scopes` 比对（缺省 = 不限制）。
 pub fn verify_signature(
     lock_bytes: &[u8],
     sig_b64: &str,
     key_id: &str,
     data_root: &Path,
+    scope: Option<&str>,
 ) -> Result<(), String> {
     if is_key_revoked(data_root, key_id)? {
         return Err(format!("发布者 {key_id} 已被撤销：拒绝验签"));
@@ -266,6 +284,14 @@ pub fn verify_signature(
         .iter()
         .find(|k| k.key_id == key_id)
         .ok_or_else(|| format!("发布者 {key_id} 未被信任：先 xshell plugin trust import"))?;
+    if let (Some(allowed), Some(need)) = (&key.scopes, scope) {
+        if !allowed.iter().any(|s| s == need) {
+            return Err(format!(
+                "发布者 {key_id} 未被授权签 {need} 作用域的包（信任时限定为 {}）",
+                allowed.join(" / ")
+            ));
+        }
+    }
     let raw = b64d(&key.pub_key)?;
     let raw: [u8; 32] = raw
         .try_into()
@@ -484,16 +510,16 @@ mod tests {
         let out = keygen(&dir, "k-test").unwrap();
         assert!(out.contains("k-test"));
         let pub_path = dir.join("k-test.pub.json");
-        trust_import(&dir, &pub_path).unwrap();
+        trust_import(&dir, &pub_path, None).unwrap();
 
         let (key_id, sk) = load_signing_key(&dir.join("k-test.key.json")).unwrap();
         let msg = b"{\"format\":1}";
         let sig = B64.encode(sk.sign(msg).to_bytes());
-        assert!(verify_signature(msg, &sig, &key_id, &dir).is_ok());
+        assert!(verify_signature(msg, &sig, &key_id, &dir, None).is_ok());
         // 内容一改就失败
-        assert!(verify_signature(b"{\"format\":2}", &sig, &key_id, &dir).is_err());
+        assert!(verify_signature(b"{\"format\":2}", &sig, &key_id, &dir, None).is_err());
         // 未知 key 失败
-        assert!(verify_signature(msg, &sig, "k-other", &dir).is_err());
+        assert!(verify_signature(msg, &sig, "k-other", &dir, None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -501,12 +527,12 @@ mod tests {
     fn trust_remove_revokes() {
         let dir = tmp("revoke");
         let _ = keygen(&dir, "k1").unwrap();
-        trust_import(&dir, &dir.join("k1.pub.json")).unwrap();
+        trust_import(&dir, &dir.join("k1.pub.json"), None).unwrap();
         let (key_id, sk) = load_signing_key(&dir.join("k1.key.json")).unwrap();
         let sig = B64.encode(sk.sign(b"m").to_bytes());
-        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_ok());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, None).is_ok());
         trust_remove(&dir, "k1").unwrap();
-        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_err());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -519,10 +545,24 @@ mod tests {
     }
 
     #[test]
+    fn scoped_key_cannot_sign_other_scopes() {
+        let dir = tmp("scope");
+        let _ = keygen(&dir, "ks").unwrap();
+        trust_import(&dir, &dir.join("ks.pub.json"), Some(&["app".to_string()])).unwrap();
+        let (key_id, sk) = load_signing_key(&dir.join("ks.key.json")).unwrap();
+        let sig = B64.encode(sk.sign(b"m").to_bytes());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, Some("app")).is_ok());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, Some("shared")).is_err());
+        // 不声明 scope 时不限制（catalog 等无作用域对象）
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, None).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn catalog_sign_and_verify_roundtrip() {
         let dir = tmp("catalog");
         let _ = keygen(&dir, "kc").unwrap();
-        trust_import(&dir, &dir.join("kc.pub.json")).unwrap();
+        trust_import(&dir, &dir.join("kc.pub.json"), None).unwrap();
         let cat = dir.join("catalog.json");
         fs::write(&cat, br#"{"schemaVersion":2,"plugins":[]}"#).unwrap();
         sign_catalog_file(&cat, &dir.join("kc.key.json")).unwrap();
@@ -541,15 +581,15 @@ mod tests {
     fn revoked_key_is_rejected_even_if_still_trusted() {
         let dir = tmp("revoked");
         let _ = keygen(&dir, "k3").unwrap();
-        trust_import(&dir, &dir.join("k3.pub.json")).unwrap();
+        trust_import(&dir, &dir.join("k3.pub.json"), None).unwrap();
         let (key_id, sk) = load_signing_key(&dir.join("k3.key.json")).unwrap();
         let sig = B64.encode(sk.sign(b"m").to_bytes());
-        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_ok());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, None).is_ok());
         revoke(&dir, &key_id).unwrap();
         assert!(is_key_revoked(&dir, &key_id).unwrap());
-        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_err());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, None).is_err());
         unrevoke(&dir, &key_id).unwrap();
-        assert!(verify_signature(b"m", &sig, &key_id, &dir).is_ok());
+        assert!(verify_signature(b"m", &sig, &key_id, &dir, None).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -567,7 +607,7 @@ mod tests {
     fn signs_and_verifies_package_roundtrip() {
         let dir = tmp("pkg");
         let _ = keygen(&dir, "k2").unwrap();
-        trust_import(&dir, &dir.join("k2.pub.json")).unwrap();
+        trust_import(&dir, &dir.join("k2.pub.json"), None).unwrap();
 
         // 造一个最小包
         let pkg = dir.join("p.xplugin");
@@ -598,7 +638,7 @@ mod tests {
             .unwrap()
             .read_to_string(&mut sig)
             .unwrap();
-        assert!(verify_signature(&lock, &sig, "k2", &dir).is_ok());
+        assert!(verify_signature(&lock, &sig, "k2", &dir, None).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }
