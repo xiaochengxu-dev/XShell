@@ -123,7 +123,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     display:flex; align-items:center; justify-content:center; overflow:hidden; flex:none;
     font-size:20px; font-weight:600; color:var(--fg-2); position:relative;
   }
-  .tile .ico img { width:100%; height:100%; object-fit:cover; display:block; }
+  /* 图标一律铺满容器：壳挑的是最大那张（常见 512px），不设尺寸会被裁成中心一块。 */
+  .ico img { width:100%; height:100%; object-fit:cover; display:block; }
   .tile .nm { font-size:12px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .tile.add .ico { border-style:dashed; background:transparent; color:var(--dim); }
   .tile.add:hover .ico { color:var(--accent); border-color:var(--accent); }
@@ -323,7 +324,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   var state = {
     view: 'list', apps: [], current: null, manifest: null, q: '',
     reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '',
-    autostart: false, about: null, dlShowDone: false, showUndecl: {}
+    autostart: false, about: null, dlShowDone: false, showUndecl: {},
+    // 安装页在飞的这次 manifest 拉取；回包靠它认领，避免重叠请求串台。
+    fetchReq: ''
   };
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -606,7 +609,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       { label: '权限与目录', action: function () { renderPerms(appId); } },
       { label: '检查 manifest 更新', action: function () {
           host('apps.check_update', { app_id: appId }).then(function () {
-            toastInfo('正在检查 manifest 更新…');
+            toastInfo('已请求检查 manifest 更新，结果稍后推送…');
           }).catch(function (e) { toastErr(e); });
         } },
       { sep: true },
@@ -679,6 +682,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     $('hdTitle').textContent = '安装应用';
     state.manifest = null;
     state.reqDirs = [];
+    state.fetchReq = '';
     $('main').innerHTML =
       '<div class="card">' +
         '<div class="hint">输入 PWA 的 URL（含 Web App Manifest）。壳只解析 manifest，' +
@@ -694,14 +698,28 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     $('fetch').onclick = doFetch;
     $('url').onkeydown = function (e) { if (e.key === 'Enter') { doFetch(); } };
   }
+  // 拉取是「发起即返回 + 事件回包」，两次重叠时只能靠请求号认领，否则卡片会和 URL 框对不上。
+  function newFetchReq() {
+    return 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+  // 加载态只有这一个出口：成功、失败、取消都从这里复位，别各写各的。
+  function installBusy(on, html) {
+    var f = $('fetch');
+    if (f) { f.disabled = !!on; }
+    var m = $('instMsg');
+    if (m) { m.innerHTML = html || ''; }
+  }
   function doFetch() {
     var url = $('url').value.trim();
     if (!url) { return; }
-    $('fetch').disabled = true;
-    $('instMsg').innerHTML = '<span class="spinner"></span> <span class="muted">正在拉取 manifest…</span>';
-    host('install.fetch', { url: url }).catch(function (e) {
-      $('fetch').disabled = false;
-      $('instMsg').innerHTML = '<div class="banner err">' + esc(e.message || e.code) + '</div>';
+    state.fetchReq = newFetchReq();
+    installBusy(true, '<span class="spinner"></span> <span class="muted">正在拉取 manifest…</span>');
+    // 旧卡片先收起：这次拉取失败时，不该还留着上一个应用的「安装」按钮。
+    var detail = $('instDetail');
+    if (detail) { detail.innerHTML = ''; }
+    host('install.fetch', { url: url, req: state.fetchReq }).catch(function (e) {
+      state.fetchReq = '';
+      installBusy(false, '<div class="banner err">' + esc(e.message || e.code) + '</div>');
     });
   }
   function renderManifest(m) {
@@ -802,7 +820,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var dirs = approved.indexOf('fs.dir.request') >= 0 ? state.reqDirs.slice() : [];
       $('doInstall').disabled = true;
       host('install.commit', { approved: approved, dirs: dirs }).catch(function (e) {
-        $('doInstall').disabled = false;
+        // 提交期间视图可能已被切走（节点不存在），别让 catch 自己抛错把原因吞掉。
+        var b = document.getElementById('doInstall');
+        if (b) { b.disabled = false; }
         toastErr(e);
       });
     };
@@ -913,7 +933,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       for (var t = 0; t < on.length; t++) { approved.push(on[t].getAttribute('data-perm')); }
       $('doUpdate').disabled = true;
       host('install.commit', { approved: approved }).catch(function (e) {
-        $('doUpdate').disabled = false;
+        var b = document.getElementById('doUpdate');
+        if (b) { b.disabled = false; }
         toastErr(e);
       });
     };
@@ -942,6 +963,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       if (!seen[ids[k]]) { out.push({ id: ids[k], label: '其他' }); }
     }
     return out;
+  }
+  // 检查更新是「发起即返回 + 事件回包」：按钮在回包前保持不可点，避免连点叠出多次检查。
+  function setCheckBusy(on) {
+    var b = document.getElementById('btnManifestUpdate');
+    if (!b) { return; }
+    b.disabled = !!on;
+    b.textContent = on ? '检查中…' : '检查 manifest 更新';
   }
   function renderPerms(appId) {
     host('apps.perms', { app_id: appId }).then(function (r) {
@@ -1018,9 +1046,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var mu = $('btnManifestUpdate');
       if (mu) {
         mu.onclick = function () {
+          setCheckBusy(true);
           host('apps.check_update', { app_id: appId }).then(function () {
-            toastInfo('正在检查 manifest 更新…');
-          }).catch(function (e) { toastErr(e); });
+            toastInfo('已请求检查 manifest 更新，结果稍后推送…');
+          }).catch(function (e) { setCheckBusy(false); toastErr(e); });
         };
       }
       var un = $('main').querySelectorAll('button[data-undecl]');
@@ -1080,7 +1109,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         for (var j = 0; j < r.perms.length; j++) { if (r.perms[j].perm === perm) { g = r.perms[j].granted; } }
         el.classList.toggle('on', !!g);
       }
-    });
+    }).catch(function (e) { toastErr(e); });
   }
   function renderDirs(dirs) {
     var box = document.getElementById('dirsBox');
@@ -1657,21 +1686,48 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     },
     // 托盘「关于 XShell」/ 面板「更多 → 关于」：壳打开面板后推整份信息过来。
     showAbout: function (info) { renderAbout(info); },
+    // 回包只认当前这次拉取：重叠请求 / 取消后迟到的结果一律丢掉，别让卡片跟 URL 框对不上。
     onManifest: function (m) {
-      if (state.view === 'install') { renderManifest(m); }
+      if (state.view !== 'install') { return; }
+      var req = (m && m.req) || '';
+      if (req && req !== state.fetchReq) { return; }
+      if (!req && !state.fetchReq) { return; }
+      state.fetchReq = '';
+      installBusy(false, '');
+      renderManifest(m);
     },
-    onInstallError: function (msg) {
-      var el = document.getElementById('instMsg');
-      if (el) { el.innerHTML = '<div class="banner err">' + esc(msg) + '</div>'; }
-      var f = document.getElementById('fetch');
-      if (f) { f.disabled = false; }
+    onInstallError: function (info) {
+      if (state.view !== 'install') { return; }
+      var req = (info && info.req) || '';
+      if (req && req !== state.fetchReq) { return; }
+      var msg = (typeof info === 'string') ? info : ((info && info.message) || '拉取 manifest 失败');
+      state.fetchReq = '';
+      // 失败时这次拉取没有任何可安装的东西：旧卡片必须一起清掉，
+      // 否则用户会对着「上一个应用」点安装。
+      var detail = document.getElementById('instDetail');
+      if (detail) { detail.innerHTML = ''; }
+      installBusy(false, '<div class="banner err">' + esc(msg) + '</div>');
     },
     onInstalled: function () { renderList(); refresh(); toastInfo('应用已安装。'); },
+    // 后台（24h tick / 手动检查）来的更新审批：不在安装页硬切视图，
+    // 否则正在填 URL 或审批别的应用时会被顶掉；徽标留给列表页。
     onUpdateAvailable: function (m, appId, currentGrants) {
+      setCheckBusy(false);
+      if (state.view === 'install' || state.view === 'about') {
+        toastInfo('有应用申请了新的权限，可在应用列表右键「检查 manifest 更新」确认。');
+        return;
+      }
       renderUpdate(m, appId, currentGrants);
     },
-    onUpdateNone: function () { renderList(); refresh(); toastInfo('已是最新 manifest，无权限变化。'); },
-    onUpdateError: function (msg) { toastErr({ message: msg }); },
+    onUpdateNone: function () {
+      setCheckBusy(false);
+      if (state.view === 'install' || state.view === 'about') {
+        toastInfo('manifest 已是最新。');
+        return;
+      }
+      renderList(); refresh(); toastInfo('已是最新 manifest，无权限变化。');
+    },
+    onUpdateError: function (msg) { setCheckBusy(false); toastErr({ message: msg }); },
     onUpdated: function () { renderList(); refresh(); toastInfo('应用信息已更新。'); },
     onDownloads: function () {
       if (state.view !== 'perms' || !state.current) { return; }

@@ -142,6 +142,8 @@ enum UserEvent {
     },
     /// 安装用的 manifest（含图标）异步拉取完成。
     InstallFetched {
+        /// 发起时的请求号，用于丢弃重叠/已取消请求的迟到回包。
+        req: String,
         result: Box<Result<PendingInstall, String>>,
     },
     /// 更新检测：既有 App 的 manifest 拉取完成。
@@ -414,6 +416,9 @@ struct Shell {
     /// `ev.publish` 的节流时间戳：`"<app_id>|<topic>" -> 上次投递时刻`。
     event_seen: HashMap<String, Instant>,
     pending: Option<PendingInstall>,
+    /// 当前这次 manifest 拉取的请求号（面板生成）：只有它的回包才认，
+    /// 否则重叠的两次拉取会串台，UI 显示 A、提交的却是 B。
+    pending_req: String,
     /// 待面板展示的一次性安全提示。
     alert: Option<String>,
     last_tray_rect: Option<tray_icon::Rect>,
@@ -1062,6 +1067,7 @@ impl Shell {
             host_denied: HashMap::new(),
             event_seen: HashMap::new(),
             pending: None,
+            pending_req: String::new(),
             alert: None,
             last_tray_rect: None,
             tray_icon_size: 32,
@@ -1099,7 +1105,7 @@ impl Shell {
                 body,
             } => self.on_app_ipc(&app_id, &window_key, &url, &body, elwt),
             UserEvent::PanelIpc { body } => self.on_panel_ipc(&body, elwt, cf),
-            UserEvent::InstallFetched { result } => self.on_install_fetched(*result),
+            UserEvent::InstallFetched { req, result } => self.on_install_fetched(req, *result),
             UserEvent::ExternalUrl { raw } => self.on_external_url(raw, elwt),
             UserEvent::UpdateFetched { app_id, result } => self.on_update_fetched(&app_id, *result),
             UserEvent::UpdateTick => self.run_update_tick(),
@@ -2182,10 +2188,19 @@ impl Shell {
                 self.core
                     .audit
                     .record("install.fetch", None, json!({ "url": url }));
+                // 新拉取一开始就作废上一份待审批：拉取失败时不能再留着旧 manifest 让人「安装」。
+                self.pending = None;
+                let req = args
+                    .get("req")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.pending_req = req.clone();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let r = fetch_pending(&url);
                     let _ = proxy.send_event(UserEvent::InstallFetched {
+                        req,
                         result: Box::new(r),
                     });
                 });
@@ -2242,6 +2257,7 @@ impl Shell {
             }
             "install.cancel" => {
                 self.pending = None;
+                self.pending_req.clear();
                 self.core.audit.record("install.cancel", None, json!({}));
                 Ok(json!({ "ok": true }))
             }
@@ -2435,7 +2451,12 @@ impl Shell {
         }
     }
 
-    fn on_install_fetched(&mut self, result: Result<PendingInstall, String>) {
+    fn on_install_fetched(&mut self, req: String, result: Result<PendingInstall, String>) {
+        // 只有「当前这次」拉取的回包能改状态：取消后迟到的、或重叠请求里被后一次顶掉的，一律丢掉。
+        if req != self.pending_req {
+            return;
+        }
+        self.pending_req.clear();
         match result {
             Ok(p) => {
                 // 已安装过同一 app_id 时，安装入口自动转为「更新审批」（§15-3）。
@@ -2445,7 +2466,12 @@ impl Shell {
                     self.apply_update(&app_id, p);
                     return;
                 }
-                let payload = manifest_payload(&p.manifest, &[], &[], &[], &[]);
+                // 预览图标用壳已经下载好的字节（data URL）：
+                // 不让带 xshellHost 特权的面板再去应用自报的 origin 发第二次请求，
+                // 也不会因为面板侧网络/证书差异而「壳里有图、预览裂图」。
+                let icon_src = preview_icon_src(&p.icon);
+                let payload =
+                    manifest_payload(&p.manifest, icon_src.as_deref(), &req, &[], &[], &[], &[]);
                 self.pending = Some(PendingInstall {
                     manifest: p.manifest,
                     icon: p.icon,
@@ -2456,12 +2482,15 @@ impl Shell {
                 ));
             }
             Err(msg) => {
+                // 失败的这次没有任何可安装的东西：旧 pending 在 install.fetch 时已清，
+                // 这里再兜一次，避免任何路径把它留下。
+                self.pending = None;
                 self.core
                     .audit
                     .record("install.error", None, json!({ "message": msg }));
+                let info = json!({ "req": req, "message": msg });
                 self.push_panel(&format!(
-                    "window.xshellPanel && window.xshellPanel.onInstallError({});",
-                    js_lit(&msg)
+                    "window.xshellPanel && window.xshellPanel.onInstallError({info});"
                 ));
             }
         }
@@ -2787,8 +2816,21 @@ impl Shell {
 
         // 新增权限类型或 hosts 变更 → 必须重新审批（§15-3）。
         self.set_update_pending(app_id, true);
+        // 已经有待审批的另一件事在手上（正在装新应用 / 正在审批别的更新）：
+        // 只打徽标，不抢占 `pending`，否则会把用户手里的那份换成这一个。
+        if self.pending.is_some() {
+            return;
+        }
         let granted = self.core.db.list_grants(app_id).unwrap_or_default();
-        let payload = manifest_payload(&p.manifest, &added, &removed, &hosts_added, &hosts_removed);
+        let payload = manifest_payload(
+            &p.manifest,
+            None,
+            "",
+            &added,
+            &removed,
+            &hosts_added,
+            &hosts_removed,
+        );
         self.pending = Some(PendingInstall {
             manifest: p.manifest,
             icon: p.icon,
@@ -6374,9 +6416,28 @@ fn fetch_pending(url: &str) -> Result<PendingInstall, String> {
     })
 }
 
+/// 安装预览图标的体积上限：超过就走远程 URL，不把几 MB 的 base64 塞进 evaluate_script。
+const MAX_PREVIEW_ICON_BYTES: usize = 512 * 1024;
+
+/// 预览用的图标来源：优先用壳已下载的字节（data URL）。
+///
+/// 返回 `None` 时由 `manifest_payload` 回退到 manifest 里的 `icon_url`。
+fn preview_icon_src(icon: &Option<(Vec<u8>, String)>) -> Option<String> {
+    let (bytes, ext) = icon.as_ref()?;
+    if bytes.is_empty() || bytes.len() > MAX_PREVIEW_ICON_BYTES {
+        return None;
+    }
+    Some(core::icon_bytes_data_url(bytes, ext))
+}
+
 /// 组装面板「安装审批」所需的 manifest 视图。
+///
+/// `icon_src` 优先用壳已经下载好的图标（data URL），`req` 是发起这次拉取的请求号：
+/// 面板靠它把回包认领到当前这次拉取上。
 fn manifest_payload(
     m: &manifest::FetchedManifest,
+    icon_src: Option<&str>,
+    req: &str,
     added: &[String],
     removed: &[String],
     added_hosts: &[String],
@@ -6395,7 +6456,8 @@ fn manifest_payload(
         "declared_perms": m.declared_perms,
         "net_hosts": m.net_hosts,
         "unknown_perms": m.unknown_perms,
-        "icon": m.icon_url,
+        "icon": icon_src.or(m.icon_url.as_deref()),
+        "req": req,
         "descs": descs,
         "added_perms": added,
         "removed_perms": removed,
@@ -6658,5 +6720,71 @@ mod tests {
             approved_perms(&json!({ "approved": ["notify", 1, null] })),
             vec!["notify".to_string()]
         );
+    }
+
+    /// 安装审批回包必须带回请求号：面板靠它丢掉重叠/迟到的拉取结果。
+    fn sample_manifest() -> manifest::FetchedManifest {
+        manifest::FetchedManifest {
+            manifest_url: "https://ui.example/manifest.webmanifest".into(),
+            id: None,
+            origin: "https://ui.example".into(),
+            start_url: "https://ui.example/".into(),
+            name: "Xiaochengxu Dev UI".into(),
+            declared_perms: vec![],
+            net_hosts: vec![],
+            unknown_perms: vec![],
+            icon_url: Some("https://ui.example/icon-512.png".into()),
+            snapshot: "{}".into(),
+            hash: "h".into(),
+            min_shell_version: None,
+        }
+    }
+
+    #[test]
+    fn manifest_payload_carries_request_id_and_icon_override() {
+        let m = sample_manifest();
+        let payload = manifest_payload(
+            &m,
+            Some("data:image/png;base64,AA=="),
+            "f-req-1",
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["req"], "f-req-1");
+        // 有壳下载好的字节就用它：预览不再去应用自报的 origin 拉第二次。
+        assert_eq!(v["icon"], "data:image/png;base64,AA==");
+        assert_eq!(v["origin"], "https://ui.example");
+        assert_eq!(v["start_url"], "https://ui.example/");
+    }
+
+    #[test]
+    fn manifest_payload_falls_back_to_manifest_icon_url() {
+        let m = sample_manifest();
+        let payload = manifest_payload(&m, None, "", &[], &[], &[], &[]);
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["icon"], "https://ui.example/icon-512.png");
+    }
+
+    #[test]
+    fn icon_bytes_data_url_uses_detected_mime() {
+        assert!(core::icon_bytes_data_url(b"x", "png").starts_with("data:image/png;base64,"));
+        assert!(core::icon_bytes_data_url(b"x", "svg").starts_with("data:image/svg+xml;base64,"));
+        assert!(core::icon_bytes_data_url(b"x", "webp").starts_with("data:image/webp;base64,"));
+        // 不认识的后缀按 png 兜底，而不是拼出浏览器不认的 mime。
+        assert!(core::icon_bytes_data_url(b"x", "bmp").starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn preview_icon_prefers_local_bytes_but_skips_oversized() {
+        assert!(preview_icon_src(&None).is_none());
+        assert!(preview_icon_src(&Some((vec![], "png".into()))).is_none());
+        let small = preview_icon_src(&Some((vec![1u8; 16], "png".into()))).unwrap();
+        assert!(small.starts_with("data:image/png;base64,"));
+        // 超大图标不内联：交给 manifest 的 icon_url 兜底，别让 evaluate_script 吞几 MB。
+        let big = preview_icon_src(&Some((vec![1u8; MAX_PREVIEW_ICON_BYTES + 1], "png".into())));
+        assert!(big.is_none());
     }
 }

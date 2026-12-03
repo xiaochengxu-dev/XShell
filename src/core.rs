@@ -738,6 +738,19 @@ const BASELINE_VIEW: &[(&str, &str)] = &[
     ("kv", "私域快存（IndexedDB / OPFS，浏览器同源策略天然隔离）"),
 ];
 
+/// 把图标字节包成 data URL（壳本地页只认 data: / 本地来源，不让特权页面去拉远程图）。
+pub(crate) fn icon_bytes_data_url(bytes: &[u8], ext: &str) -> String {
+    let ext = ext.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        _ => "image/png",
+    };
+    format!("data:{mime};base64,{}", b64(bytes))
+}
+
 /// 把本地图标文件读成 data URL，供壳本地页（about:blank）展示。
 fn icon_data_url(path: &str) -> Option<String> {
     let p = Path::new(path);
@@ -750,14 +763,7 @@ fn icon_data_url(path: &str) -> Option<String> {
         .and_then(|e| e.to_str())
         .unwrap_or("png")
         .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "svg" => "image/svg+xml",
-        "webp" => "image/webp",
-        "jpg" | "jpeg" => "image/jpeg",
-        "ico" => "image/x-icon",
-        _ => "image/png",
-    };
-    Some(format!("data:{mime};base64,{}", b64(&bytes)))
+    Some(icon_bytes_data_url(&bytes, &ext))
 }
 
 #[cfg(test)]
