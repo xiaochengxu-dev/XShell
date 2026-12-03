@@ -503,3 +503,46 @@ cargo build --release
 | 8 | 断网/服务未启动时打开页面 | 明示「连不上本机服务」/「启用本机服务」，**不出现**「存储服务出错」 |
 | 9 | 改 manifest 的 artifact sha256 但保留旧 approval | `svc.start` → `EPERM`；页面引导重新 `svc.install` |
 | 10 | 浏览器（非壳）打开站点 | 明示「网盘后端由 XShell 托管的本机插件提供；请在 XShell 里打开」 |
+
+## 17. 深链与一键在线安装（`xshell://`）
+
+> 目标：站点上点「在 XShell 中安装」→ 壳弹面板、切到安装页并预填 → 用户逐项批准。
+> 契约与取舍见 [xshell-深链与在线安装.md](xshell-深链与在线安装.md)。
+
+### 17.1 自动化（`cargo test`）
+
+| 断言 | 覆盖点 |
+|---|---|
+| `protocol::tests::parses_install_link` | `xshell://install?url=<encoded manifest>` 解析 |
+| `protocol::tests::rejects_http_and_file_and_local` | `http` / `file` / 空主机 / 缺参 / 非法 action 全部拒绝 |
+| `protocol::tests::rejects_overlong_url` | 超长输入拒绝 |
+| `protocol::tests::command_line_quotes_exe_and_param` | 注册表命令行 `"<exe>" --url "%1"` 的引号 |
+| `protocol::tests::ours_detection` | 自己的旧值可覆盖；别人的 `xshell` 协议不覆盖 |
+| `protocol::tests::registers_and_unregisters_test_key` | 首次写入 / 幂等 / 换目录自愈 / 跳过他人 / 删除 |
+| `ipc::tests::round_trip_delivers_url` | 命名管道往返（真的建管道、真的写读） |
+| `ipc::tests::pipe_name_is_stable_and_scoped` | 管道名按用户配置目录哈希，稳定且带前缀 |
+
+### 17.2 手动场景（真壳 + 真浏览器）
+
+前置：壳已启动过一次（`HKCU\Software\Classes\xshell` 被写入），站点已发布含深链按钮的版本。
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| 1 | 打开 `https://www.xiaochengxu.dev/apps/music-player/`，点「在 XShell 中安装」 | 浏览器询问是否打开 XShell；允许后壳弹出面板、切到安装页、地址已预填并自动拉 manifest |
+| 2 | 壳已在运行时再点一次 | 不重开进程、不弹「已在运行」；面板切到安装页 |
+| 3 | 同一次点击后 10 秒内连点 3 次 | 只处理一次（审计里出现 `install.deeplink` + `deduped`） |
+| 4 | 首页卡片点「安装」 | 唤起壳的同时地址已复制到剪贴板（协议异常时的后路） |
+| 5 | 删掉 `HKCU\Software\Classes\xshell` 后重启壳 | 注册表键被自动写回 |
+| 5b | **壳已在运行时**再双击一次 `xshell.exe`（第二实例） | 键同样被写回（注册在取锁之前）；随后弹「已在运行」并退出，这是有意为之 |
+| 6 | 手动把该键的 `shell\open\command` 改成别的 exe 后重启壳 | 启动日志提示「跳过 xshell:// 注册」；键值保持不变（不劫持） |
+| 7 | 命令 `xshell.exe --url "xshell://install?url=http%3A%2F%2Fevil.example%2F"` | 不弹安装页；审计记 `install.deeplink` + `rejected` |
+| 8 | 未装壳的机器上点按钮 | 浏览器无反应/提示；点「复制安装地址」仍可手填安装 |
+| 9 | 在壳内打开 `https://www.xiaochengxu.dev/apps/ui/` 再点按钮 | 提示「已在 XShell 里」而不是递归唤起 |
+| 10 | 点 `xshell://install?url=<不在线的地址>` | 面板正常打开并预填；拉取失败的错误显示在安装页（与手输地址一致） |
+
+### 17.3 注册表核对
+
+```powershell
+reg query "HKCU\Software\Classes\xshell" /s
+# 期望：默认值 "URL:XShell 安装链接"、URL Protocol = 空、shell\open\command = "<exe>" --url "%1"
+```

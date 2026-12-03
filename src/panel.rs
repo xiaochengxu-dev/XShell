@@ -1643,6 +1643,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     },
     refresh: function () { if (state.view === 'list') { refresh(); } },
     startInstall: function () { renderInstall(); },
+    // 深链（站点上的「在 XShell 中安装」/ `--url`）：壳已校验过，这里只负责预填 + 自动拉取。
+    // 注意仍然是「预填」：权限要用户逐项批准，深链不是授权通道。
+    onExternalInstall: function (url) {
+      renderInstall();
+      var el = document.getElementById('url');
+      if (el) {
+        el.value = url || '';
+        el.focus();
+      }
+      toastInfo('已收到安装链接，正在获取应用信息…');
+      doFetch();
+    },
     // 托盘「关于 XShell」/ 面板「更多 → 关于」：壳打开面板后推整份信息过来。
     showAbout: function (info) { renderAbout(info); },
     onManifest: function (m) {
@@ -1675,6 +1687,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   $('ver').textContent = '';
   setSide('bottom');
   refresh();
+  // 告诉壳「面板已就绪」：早到的深链链接存在壳里，这里主动取走（而不是靠壳硬推）。
+  host('panel.ready', {}).then(function (r) {
+    if (r && r.external) { window.xshellPanel.onExternalInstall(r.external); }
+  }).catch(softFail);
 })();
 </script>
 </body>

@@ -29,6 +29,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 | 插件包与签名的设计取舍（为什么这样、还缺什么） | [docs/xshell-v0.6-插件包与签名设计.md](docs/xshell-v0.6-插件包与签名设计.md) |
 | 整体设计与实施计划 | [docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md) |
 | 自更新（已实现：自动/手动检查、下载校验、确认重启、回滚） | [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) |
+| **深链 `xshell://` 与站点「点一下就装」** | [docs/xshell-深链与在线安装.md](docs/xshell-深链与在线安装.md) |
 | 每次提交的记录 | `gits/<YYYYMMDD>-<主题>/`：`summary` / `detail` / `decision-chain` / `lessons` |
 
 ## 坑

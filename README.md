@@ -358,6 +358,9 @@ python ..\xshell-test\tools\serve-dl.py 8788
   失败回退 exe 图标；SVG/WebP 暂不支持。
 - **无边框主窗口的尺寸拖拽**：v0.2 增补 `win.chrome {action:"start_resize", direction}`（8 方向，走 tao `drag_resize_window`），
   网页侧用 8 个透明边缘热区触发；浮层窗口仍是固定尺寸（`win.set` 只能改位置/可见性）。
+- **深链协议 `xshell://`**：每次启动会幂等写入 `HKCU\Software\Classes\xshell`（免管理员），
+  卸载 = 删掉这个键；若该协议已被别的程序占用，壳**不会**覆盖（启动日志会给提示），
+  站点上的按钮此时退化为「复制安装地址」。深链只预填安装页，权限仍要用户逐项批准。
 - **无代码签名**：公开的 exe 未做 Authenticode 签名，首次运行会看到 SmartScreen「未知发布者」提示；
   发布资产提供 `SHA256SUMS.txt`（LF，`sha256sum -c SHA256SUMS.txt` 可直接校验）。
 - **第三方许可清单**：`THIRD-PARTY-NOTICES.txt` 由 `tools/third-party-notices.ps1` 在发布时生成，

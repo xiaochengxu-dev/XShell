@@ -17,6 +17,7 @@ mod core;
 mod db;
 mod hotkey;
 mod icon;
+mod ipc;
 mod layout;
 mod manifest;
 mod media;
@@ -26,6 +27,7 @@ mod overlay;
 mod panel;
 mod paths;
 mod pkg;
+mod protocol;
 mod service;
 mod sign;
 mod svcinstall;
@@ -188,6 +190,10 @@ enum UserEvent {
         window_key: String,
         call_id: String,
         result: Box<Result<Value, CapError>>,
+    },
+    /// 外部拉起：浏览器 / 脚本通过 `xshell://` 或 `--url` 送进来的安装链接。
+    ExternalUrl {
+        raw: String,
     },
     /// 自更新定时检查（启动后一次 + 每 24h）。
     SelfUpdateTick,
@@ -427,6 +433,15 @@ struct Shell {
     hidden_at: Option<Instant>,
     /// 面板最近一次显示的时刻（过滤排队中的失焦事件）。
     shown_at: Option<Instant>,
+    /// 面板是否已经报告过「加载完成」（`panel.ready`）。
+    ///
+    /// 深链事件可能比面板首次加载更早到：这时只记 [`Self::pending_external`]，
+    /// 等面板 ready 时主动取走，避免 `push_panel` 打在一个还不存在的 JS 环境上。
+    panel_ready: bool,
+    /// 等待面板取走的安装链接（见 `panel_ready`）。
+    pending_external: Option<String>,
+    /// 最近一次处理的外部链接（去重 + 限流用）：(原始参数, 时刻)。
+    last_external: Option<(String, Instant)>,
 }
 
 fn main() {
@@ -435,10 +450,35 @@ fn main() {
     // 否则「用 .old 启动 + --version」这类场合永远走不到回滚。
     update::recover();
 
+    // 外部拉起（浏览器点 `xshell://`、或脚本 `--url`）：先取出来，锁之后再决定是
+    // 「自己处理」还是「交给已在运行的实例」。绝不能进 `handle_cli()`——那会直接退出。
+    let external = extract_external_arg();
+
     // `--version` / `--help` 必须在单实例锁与 Data Root 选择之前返回：
     // 否则「只想看一眼版本」会抢锁、甚至弹出「XShell 已在运行」。
     if handle_cli() {
         return;
+    }
+
+    // 深链协议：**在取单实例锁之前**登记。
+    //
+    // 放在这里而不是 `Shell::new`：第二实例（浏览器点深链时总会先拉起一个新进程）在拿到
+    // 锁之后就直接退出，永远走不到建壳——那样用户第一次点站点按钮时协议还是没登记，
+    // 浏览器只会把 `xshell://…` 当搜索词。缺键 / exe 换目录 / 值被清理工具删掉，都在这里自愈。
+    // 失败不致命：站点按钮会退化成「复制安装地址」。
+    if let Ok(exe) = std::env::current_exe() {
+        match protocol::register(&exe) {
+            protocol::Outcome::Written => {
+                eprintln!("已登记 xshell:// 协议 → {}", exe.display());
+            }
+            protocol::Outcome::Skipped(why) => {
+                eprintln!("跳过 xshell:// 注册：{why}");
+            }
+            protocol::Outcome::Failed(why) => {
+                eprintln!("xshell:// 注册失败：{why}（站点按钮将退化为复制安装地址）");
+            }
+            protocol::Outcome::Unchanged => {}
+        }
     }
 
     // 开机拉起（自启项命令行为 `"exe" --autostart`）：全程不弹模态框，
@@ -449,10 +489,23 @@ fn main() {
     let _instance_lock = match acquire_single_instance() {
         Some(lock) => lock,
         None => {
+            // 已有实例在跑：带链接就交给它（深链的常态路径），成功则静默退出，
+            // 不再弹「已在运行」——用户点的是「安装」，不是想再看一次提示。
+            if let Some(raw) = external.as_deref()
+                && ipc::send(raw)
+            {
+                return;
+            }
             if !at_login {
+                let text = if external.is_some() {
+                    "XShell 已在运行，但没能把安装链接交给它（可能还在启动）。\n\
+                     请从任务栏托盘图标打开面板，再手动「安装应用」。"
+                } else {
+                    "XShell 已在运行。请从任务栏托盘图标打开面板。"
+                };
                 rfd::MessageDialog::new()
                     .set_title("XShell")
-                    .set_description("XShell 已在运行。请从任务栏托盘图标打开面板。")
+                    .set_description(text)
                     .set_level(rfd::MessageLevel::Info)
                     .show();
             }
@@ -487,6 +540,13 @@ fn main() {
     let event_loop = el_builder.build();
     let proxy = event_loop.create_proxy();
 
+    // 单实例之间的链接转交：管道监听线程。第二个实例由 `ipc::send` 把 URL 写进来，
+    // 这里再投递给事件循环（面板 / 安装在事件循环线程上做，不能跨线程碰 UI）。
+    let ipc_proxy = proxy.clone();
+    ipc::spawn_server(move |raw| {
+        let _ = ipc_proxy.send_event(UserEvent::ExternalUrl { raw });
+    });
+
     // 钩子是无捕获函数指针，用一次性全局转发接到事件循环。
     let hotkey_proxy = proxy.clone();
     hotkey::set_fire_handler(move |id| {
@@ -509,6 +569,11 @@ fn main() {
     let mut core_opt = Some(core);
     let mut shell: Option<Shell> = None;
     let mut init_failed = false;
+
+    // 首实例自己带链接（浏览器直接拉起了壳）：投给自己，等 Shell 建好后由事件循环处理。
+    if let Some(raw) = external {
+        let _ = proxy.send_event(UserEvent::ExternalUrl { raw });
+    }
 
     event_loop.run(move |ev, elwt, cf| {
         *cf = ControlFlow::Wait;
@@ -610,6 +675,22 @@ fn handle_cli() -> bool {
         return true;
     }
     false
+}
+
+/// 从命令行取出外部安装链接。
+///
+/// 两种写法都认：
+/// - 协议注册写进去的 `--url "xshell://install?url=..."`；
+/// - 用户/脚本手填的裸链接 `xshell.exe xshell://install?url=...`（有人会照着手动登记协议）。
+///
+/// 返回值保持**原始文本**，校验留给 [`protocol::parse_arg`]（审计里要记原始输入）。
+fn extract_external_arg() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == protocol::URL_FLAG) {
+        return args.get(i + 1).cloned();
+    }
+    args.into_iter()
+        .find(|a| a.to_ascii_lowercase().starts_with("xshell://"))
 }
 
 /// CLI 用的 Data Root：`XSHELL_DATA_ROOT` 优先（测试/脚本用），否则读
@@ -994,6 +1075,9 @@ impl Shell {
             resize: None,
             hidden_at: None,
             shown_at: None,
+            panel_ready: false,
+            pending_external: None,
+            last_external: None,
         })
     }
 
@@ -1016,6 +1100,7 @@ impl Shell {
             } => self.on_app_ipc(&app_id, &window_key, &url, &body, elwt),
             UserEvent::PanelIpc { body } => self.on_panel_ipc(&body, elwt, cf),
             UserEvent::InstallFetched { result } => self.on_install_fetched(*result),
+            UserEvent::ExternalUrl { raw } => self.on_external_url(raw, elwt),
             UserEvent::UpdateFetched { app_id, result } => self.on_update_fetched(&app_id, *result),
             UserEvent::UpdateTick => self.run_update_tick(),
             UserEvent::NavBlocked { app_id, url } => self.on_nav_blocked(&app_id, &url),
@@ -2290,7 +2375,63 @@ impl Shell {
                 *cf = ControlFlow::Exit;
                 Ok(json!({ "ok": true }))
             }
+            "panel.ready" => {
+                // 面板首次加载完成：壳在这里把「早到的外部链接」交给它。
+                // 用面板主动拉、而不是壳硬推，是因为推送可能打在还不存在的 JS 环境上。
+                self.panel_ready = true;
+                Ok(json!({ "external": self.pending_external.take() }))
+            }
             _ => Err(CapError::new("EUNSUPPORTED", format!("未知命令: {cmd}"))),
+        }
+    }
+
+    /// 外部拉起（`xshell://install?...` / `--url`）：校验 → 去重限流 → 打开面板的安装页并预填。
+    ///
+    /// 这里**只预填**，不安装：权限审批一步都不能省，深链不是授权通道。
+    fn on_external_url(&mut self, raw: String, elwt: &EventLoopWindowTarget<UserEvent>) {
+        let now = Instant::now();
+        if let Some((last, at)) = &self.last_external {
+            let since = now.duration_since(*at);
+            // 同一链接 10s 内只处理一次：站点按钮被连点 / 脚本循环都不该刷出一串安装页。
+            if *last == raw && since < Duration::from_secs(10) {
+                self.core
+                    .audit
+                    .record("install.deeplink", None, json!({ "deduped": true }));
+                return;
+            }
+            // 任何页面都能唤起面板，所以再加一道全局限流（1 次/秒），避免被刷成弹窗炸弹。
+            if since < Duration::from_millis(1000) {
+                self.core
+                    .audit
+                    .record("install.deeplink", None, json!({ "throttled": true }));
+                return;
+            }
+        }
+        self.last_external = Some((raw.clone(), now));
+
+        let url = match protocol::parse_arg(&raw) {
+            Ok(u) => u,
+            Err(e) => {
+                self.core
+                    .audit
+                    .record("install.deeplink", None, json!({ "rejected": e }));
+                eprintln!("外部安装链接被拒绝：{e}");
+                return;
+            }
+        };
+        self.core
+            .audit
+            .record("install.deeplink", None, json!({ "url": url }));
+
+        self.show_panel(elwt);
+        if self.panel_ready {
+            self.push_panel(&format!(
+                "window.xshellPanel && window.xshellPanel.onExternalInstall({});",
+                js_lit(&url)
+            ));
+        } else {
+            // 面板还没加载完：先存着，`panel.ready` 时由面板自己取走。
+            self.pending_external = Some(url);
         }
     }
 

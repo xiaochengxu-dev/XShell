@@ -75,6 +75,7 @@ pub fn help_text() -> String {
          选项:\n  \
          (无)              启动托盘与面板（已在运行时会提示）\n  \
          --autostart       开机登录拉起：静默启动，失败不弹框\n  \
+         --url <链接>      外部拉起 xshell://install?url=…（站点按钮用）；已在运行时会转交给现有实例\n  \
          --version, -V     打印版本与构建信息\n  \
          --help, -h        打印本帮助\n  \
          --check-update    检查是否有新版本（有则打印清单要点）\n  \
