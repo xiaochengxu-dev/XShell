@@ -6,7 +6,7 @@
 ## 0. 准备
 
 ```powershell
-pwsh test-pwa/serve.ps1     # 起本地测试台 http://127.0.0.1:8787/
+powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1     # 起本地测试台 http://127.0.0.1:8787/
 cargo run                   # 起壳（首次会要求选择 Data Root）
 ```
 
@@ -157,7 +157,7 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVe
 ### 11.1 准备
 
 ```powershell
-pwsh test-pwa/serve.ps1            # 本地测试台 http://127.0.0.1:8787/
+powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1            # 本地测试台 http://127.0.0.1:8787/
 cargo run                          # 起壳
 ```
 
@@ -263,7 +263,7 @@ cargo run                            # 壳
 安装后打开应用 → 点顶部「v0.3 探针：打开 v03.html」。
 
 > 用 8788 自己的服务安装，是为了让页面与 `/dl/*` 同源：`net.fetch` / `net.download` 无需再批准主机。
-> 另开 `pwsh test-pwa/serve.ps1` 可测「运行时主机批准」（v03 里请求 `127.0.0.1:8787`）。
+> 另开 `powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1` 可测「运行时主机批准」（v03 里请求 `127.0.0.1:8787`）。
 
 ### 12.2 正向
 

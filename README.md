@@ -262,7 +262,7 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe   # exe 资
 用于手工验证桥能力与反例：
 
 ```powershell
-pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
+powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
 ```
 
 在壳中安装 `http://127.0.0.1:8787/`，批准 `fs.dir.request`、`notify` 后即可逐项点击测试台按钮：
@@ -296,7 +296,7 @@ pwsh test-pwa/serve.ps1      # 需要 python，监听 http://127.0.0.1:8787/
    用它在分支上先验「构建 + 门禁」这一段，不会把分支名当 tag 发出去。
 7. 发布资产：`xshell.exe` + `SHA256SUMS.txt` + `THIRD-PARTY-NOTICES.txt` + `LICENSE`。
 
-> 想不等 15 分钟立刻同步站点：`pwsh xshell-web/tools/publish-xshell.ps1`（默认取 latest release，
+> 想不等 15 分钟立刻同步站点：`powershell -NoProfile -ExecutionPolicy Bypass -File xshell-web/tools/publish-xshell.ps1`（默认取 latest release，
 > 校验后上传），或在服务器上 `systemctl start xshell-sync.service`。
 
 `.github/workflows/ci.yml` 在每次 push / PR 上跑 `fmt --check`、clippy、单测、release 构建、
