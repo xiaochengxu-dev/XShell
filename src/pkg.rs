@@ -552,6 +552,8 @@ pub fn pack(
     out_dir: &Path,
     scope: Option<&str>,
     version: Option<&str>,
+    with_exe: Option<&Path>,
+    service_artifact: Option<&str>,
 ) -> Result<String, String> {
     let meta_text = fs::read_to_string(src.join("plugin.json"))
         .map_err(|e| format!("读不到 plugin.json：{e}"))?;
@@ -605,6 +607,33 @@ pub fn pack(
     walk(src, src, &mut files)?;
     if files.len() > MAX_FILES {
         return Err(format!("文件数超过上限 {}", MAX_FILES));
+    }
+    // 随包程序：把引擎拷进包内，并把 service.artifact 写进 plugin.json（只改包内副本）
+    if let Some(exe) = with_exe {
+        let art = service_artifact
+            .unwrap_or("svc/engine.exe")
+            .replace('\\', "/");
+        check_rel_path(&art)?;
+        if !art.starts_with("svc/") || !art.ends_with(".exe") {
+            return Err("--service-artifact 必须是 svc/<name>.exe".into());
+        }
+        let exe_bytes = fs::read(exe).map_err(|e| format!("读引擎程序失败：{e}"))?;
+        let meta_idx = files
+            .iter()
+            .position(|f| f.0 == "plugin.json")
+            .ok_or("缺 plugin.json")?;
+        let mut meta: serde_json::Value = serde_json::from_slice(&files[meta_idx].1)
+            .map_err(|e| format!("plugin.json 不是合法 JSON：{e}"))?;
+        let svc = meta
+            .get_mut("service")
+            .ok_or("plugin.json 里没有 service 块：这个插件不带本机程序")?
+            .as_object_mut()
+            .ok_or("service 必须是对象")?;
+        svc.insert("artifact".into(), serde_json::Value::String(art.clone()));
+        files[meta_idx].1 =
+            (serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())? + "\n").into_bytes();
+        files.retain(|f| f.0 != art);
+        files.push((art.clone(), exe_bytes));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
@@ -667,7 +696,16 @@ pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
             let out = flag_value(&args[2..], "--out").unwrap_or_else(|| "dist".to_string());
             let scope = flag_value(&args[2..], "--scope");
             let version = flag_value(&args[2..], "--version");
-            pack(src, Path::new(&out), scope.as_deref(), version.as_deref())
+            let with_exe = flag_value(&args[2..], "--with-exe");
+            let art = flag_value(&args[2..], "--service-artifact");
+            pack(
+                src,
+                Path::new(&out),
+                scope.as_deref(),
+                version.as_deref(),
+                with_exe.as_deref().map(Path::new),
+                art.as_deref(),
+            )
         }
         "verify" => {
             let p = args.get(1).ok_or_else(usage)?;
