@@ -507,12 +507,12 @@ while ($true) {
         sup.start("app-cwd", &spec).expect("start with cwd");
         std::thread::sleep(std::time::Duration::from_millis(400));
         let got = std::fs::read_to_string(&out).unwrap();
-        assert!(
-            got.trim()
-                .eq_ignore_ascii_case(dir.to_string_lossy().as_ref()),
-            "child cwd was {got}, want {}",
-            dir.display()
-        );
+        // 路径比较必须先 canonicalize：CI runner 的 temp_dir() 是 8.3 短名（RUNNER~1），
+        // 子进程报的是长名，直接比字符串会假红。
+        let got_path = std::fs::canonicalize(got.trim())
+            .unwrap_or_else(|_| std::path::PathBuf::from(got.trim()));
+        let want_path = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        assert_eq!(got_path, want_path, "child cwd was {got}");
         sup.stop("app-cwd", "cwd");
         let _ = std::fs::remove_dir_all(&dir);
     }
