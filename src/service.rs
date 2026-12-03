@@ -73,6 +73,8 @@ impl Spec {
 struct Running {
     port: u16,
     child: Child,
+    /// 启动这份实例时的 spec 指纹：变了要重启，没变就复用（多窗口同时 start 不会互相踢）。
+    spec_hash: String,
     /// Job 句柄（壳退出时 OS 负责杀子进程）。
     #[cfg(windows)]
     job: isize,
@@ -148,7 +150,15 @@ impl Supervisor {
 
     /// 启动并等健康检查；**会阻塞到健康或超时**，调用方必须放到工作线程。
     /// 端口由壳动态分配；绑定冲突（子进程很快退出）会自动换端口重试，最多 3 次。
+    ///
+    /// **幂等**：同一份 spec 已经在本 App 下跑着就直接复用（返回现有端口）。
+    /// 否则多窗口/多入口各调一次 start，会把别人正在用的实例换掉——端口变了，
+    /// 正在进行的请求就断了。
     pub fn start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
+        let want = spec.hash();
+        if let Some(port) = self.reuse(app, &spec.id, &want) {
+            return Ok(port);
+        }
         self.stop(app, &spec.id);
         let mut last = String::new();
         for _ in 0..3 {
@@ -162,6 +172,23 @@ impl Supervisor {
         } else {
             last
         })
+    }
+
+    /// 已运行且 spec 未变 → 现有端口；进程已死或 spec 变了 → None（调用方走重启）。
+    fn reuse(&self, app: &str, id: &str, want: &str) -> Option<u16> {
+        let mut map = self.inner.lock().ok()?;
+        let key = (app.to_string(), id.to_string());
+        let dead = match map.get_mut(&key) {
+            Some(r) => matches!(r.child.try_wait(), Ok(Some(_))),
+            None => return None,
+        };
+        if dead {
+            map.remove(&key);
+            return None;
+        }
+        map.get(&key)
+            .filter(|r| r.spec_hash == want)
+            .map(|r| r.port)
     }
 
     fn try_start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
@@ -207,6 +234,7 @@ impl Supervisor {
             Running {
                 port,
                 child,
+                spec_hash: spec.hash(),
                 #[cfg(windows)]
                 job,
             },
@@ -350,12 +378,10 @@ mod tests {
         th.join().unwrap();
     }
 
-    /// 多插件/多服务隔离：同一个 App 可以跑多个服务，不同 App 可以用同一个 service id。
-    /// 用 PowerShell 起一个最小 HTTP 服务当 stub（raw TcpListener，不需要管理员）。
+    /// 最小 HTTP stub（raw TcpListener，不需要管理员）。
     #[cfg(windows)]
-    #[test]
-    fn runs_multiple_services_and_isolates_stop() {
-        let script = std::env::temp_dir().join("xshell-svc-stub.ps1");
+    fn stub_script(tag: &str) -> std::path::PathBuf {
+        let script = std::env::temp_dir().join(format!("xshell-svc-stub-{tag}.ps1"));
         std::fs::write(
             &script,
             r#"
@@ -375,6 +401,14 @@ while ($true) {
 "#,
         )
         .unwrap();
+        script
+    }
+
+    /// 多插件/多服务隔离：同一个 App 可以跑多个服务，不同 App 可以用同一个 service id。
+    #[cfg(windows)]
+    #[test]
+    fn runs_multiple_services_and_isolates_stop() {
+        let script = stub_script("multi");
         let spec = service_spec(&script, "s1");
         let sup = Supervisor::new();
 
@@ -398,6 +432,30 @@ while ($true) {
         assert_eq!(sup.status("app-b", "s1"), Some(p3));
         assert!(sup.stop("app-a", "s2"));
         assert!(sup.stop("app-b", "s1"));
+        let _ = std::fs::remove_file(&script);
+    }
+
+    /// 幂等：同一份 spec 重复 start 复用同一实例（端口不变）；只有 spec 变了才重启。
+    #[cfg(windows)]
+    #[test]
+    fn start_reuses_running_instance_when_spec_unchanged() {
+        let script = stub_script("idem");
+        let spec = service_spec(&script, "s1");
+        let sup = Supervisor::new();
+
+        let p1 = sup.start("app-a", &spec).unwrap();
+        let p2 = sup.start("app-a", &spec).unwrap();
+        assert_eq!(p1, p2, "同一 spec 必须复用实例，换端口会打断正在播放的请求");
+        assert_eq!(sup.status("app-a", "s1"), Some(p1));
+
+        // spec 变了（多一个参数）→ 必须重启，端口通常会变
+        let mut changed = spec.clone();
+        changed.args.push("--changed".into());
+        let p3 = sup.start("app-a", &changed).unwrap();
+        assert_ne!(p1, p3, "spec 变了必须重启");
+        assert_eq!(sup.status("app-a", "s1"), Some(p3));
+
+        assert!(sup.stop("app-a", "s1"));
         let _ = std::fs::remove_file(&script);
     }
 
