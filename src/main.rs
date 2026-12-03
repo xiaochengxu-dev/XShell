@@ -179,6 +179,13 @@ enum UserEvent {
         call_id: String,
         result: Box<Result<Value, CapError>>,
     },
+    /// 插件目录拉取 + 验签完成（P2 `pkg.catalog` 的异步回包）。
+    PkgCatalog {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        result: Box<Result<Value, CapError>>,
+    },
     /// 全局快捷键触发（R10）：`id` 是 `RegisterHotKey` 的 id。
     Hotkey(i32),
     /// `net.fetch` 完成（v0.3）。
@@ -963,6 +970,12 @@ impl Shell {
                 call_id,
                 result,
             } => self.on_pkg_installed(&app_id, &window_key, &call_id, *result),
+            UserEvent::PkgCatalog {
+                app_id,
+                window_key,
+                call_id,
+                result,
+            } => self.on_pkg_catalog(&app_id, &window_key, &call_id, *result),
             UserEvent::Hotkey(id) => self.on_hotkey(id),
             UserEvent::NetFetched {
                 app_id,
@@ -2573,6 +2586,7 @@ impl Shell {
             "pkg.list" => self.pkg_list(app_id).map(Some),
             "pkg.read" => self.pkg_read(app_id, args).map(Some),
             "pkg.install" => self.pkg_install(app_id, window_key, args, call_id),
+            "pkg.catalog" => self.pkg_catalog(app_id, window_key, args, call_id),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -3297,6 +3311,70 @@ impl Shell {
             ),
             Err(e) => self.core.audit.record(
                 "pkg.install",
+                Some(app_id),
+                json!({ "ok": false, "code": e.code, "message": e.msg }),
+            ),
+        }
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    /// `pkg.catalog`：拉取插件目录并验证 detached 签名（`<url>.sig`）。
+    fn pkg_catalog(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        self.core.check_perm(app_id, "pkg.catalog")?;
+        let url = str_arg(args, "url")?;
+        if !url.starts_with("https://") {
+            return Err(CapError::new("EINVAL", "目录地址必须是 https"));
+        }
+        let data_root = self.core.data_root.root.clone();
+        let proxy = self.proxy.clone();
+        let th_app = app_id.to_string();
+        let th_key = window_key.to_string();
+        let th_call = call_id.to_string();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Value, CapError> {
+                let body =
+                    pkg::fetch_bytes(&url, 2 * 1024 * 1024).map_err(|e| CapError::new("EIO", e))?;
+                let sig = pkg::fetch_bytes(&format!("{url}.sig"), 4096)
+                    .map_err(|e| CapError::new("EIO", format!("目录签名取不到：{e}")))?;
+                let sig_text = String::from_utf8(sig)
+                    .map_err(|_| CapError::new("EINVAL", "目录签名不是文本"))?;
+                let key_id = sign::verify_catalog(&body, &sig_text, &data_root)
+                    .map_err(|e| CapError::new("EPERM", e))?;
+                let catalog: Value = serde_json::from_slice(&body)
+                    .map_err(|e| CapError::new("EINVAL", format!("目录不是合法 JSON：{e}")))?;
+                Ok(json!({ "keyId": key_id, "catalog": catalog }))
+            })();
+            let _ = proxy.send_event(UserEvent::PkgCatalog {
+                app_id: th_app,
+                window_key: th_key,
+                call_id: th_call,
+                result: Box::new(result),
+            });
+        });
+        Ok(None)
+    }
+
+    fn on_pkg_catalog(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        result: Result<Value, CapError>,
+    ) {
+        match &result {
+            Ok(v) => self.core.audit.record(
+                "pkg.catalog",
+                Some(app_id),
+                json!({ "ok": true, "keyId": v.get("keyId") }),
+            ),
+            Err(e) => self.core.audit.record(
+                "pkg.catalog",
                 Some(app_id),
                 json!({ "ok": false, "code": e.code, "message": e.msg }),
             ),
@@ -5724,6 +5802,7 @@ fn is_shell_cap(cap: &str) -> bool {
             | "pkg.list"
             | "pkg.read"
             | "pkg.install"
+            | "pkg.catalog"
     )
 }
 
@@ -6052,6 +6131,7 @@ mod tests {
             "pkg.list",
             "pkg.read",
             "pkg.install",
+            "pkg.catalog",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }

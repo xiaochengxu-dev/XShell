@@ -215,6 +215,41 @@ pub fn trust_remove(data_root: &Path, key_id: &str) -> Result<String, String> {
     Ok(format!("已取消信任 {key_id}"))
 }
 
+/// 给 catalog 签名：写入 `keyId`、对文件字节签名、产出 `<file>.sig`。
+pub fn sign_catalog_file(path: &Path, key_path: &Path) -> Result<String, String> {
+    let (key_id, sk) = load_signing_key(key_path)?;
+    let text = fs::read_to_string(path).map_err(|e| format!("读目录失败：{e}"))?;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("目录不是合法 JSON：{e}"))?;
+    v["keyId"] = serde_json::Value::String(key_id.clone());
+    let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    fs::write(path, &bytes).map_err(|e| format!("写目录失败：{e}"))?;
+    let sig = B64.encode(sk.sign(&bytes).to_bytes());
+    let sig_path = path.with_extension("json.sig");
+    fs::write(&sig_path, &sig).map_err(|e| format!("写签名失败：{e}"))?;
+    Ok(format!(
+        "已签名目录：{}\n  keyId {key_id}\n  签名  {}",
+        path.display(),
+        sig_path.display()
+    ))
+}
+
+/// 校验 catalog 签名：`keyId` 从 JSON 顶层取，`sig` 是 detached 签名（base64）。
+pub fn verify_catalog(
+    catalog_bytes: &[u8],
+    sig_b64: &str,
+    data_root: &Path,
+) -> Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(catalog_bytes).map_err(|e| format!("目录不是合法 JSON：{e}"))?;
+    let key_id = v
+        .get("keyId")
+        .and_then(|x| x.as_str())
+        .ok_or("目录没有 keyId：先用 plugin sign-catalog 签名")?;
+    verify_signature(catalog_bytes, sig_b64.trim(), key_id, data_root)?;
+    Ok(key_id.to_string())
+}
+
 /// 用信任存验签：`sig_b64` 是 `plugin.lock.json` 原始字节的签名。
 pub fn verify_signature(
     lock_bytes: &[u8],
@@ -481,6 +516,25 @@ mod tests {
         assert!(!key_id_ok(""));
         assert!(!key_id_ok("a b"));
         assert!(!key_id_ok(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn catalog_sign_and_verify_roundtrip() {
+        let dir = tmp("catalog");
+        let _ = keygen(&dir, "kc").unwrap();
+        trust_import(&dir, &dir.join("kc.pub.json")).unwrap();
+        let cat = dir.join("catalog.json");
+        fs::write(&cat, br#"{"schemaVersion":2,"plugins":[]}"#).unwrap();
+        sign_catalog_file(&cat, &dir.join("kc.key.json")).unwrap();
+
+        let bytes = fs::read(&cat).unwrap();
+        let sig = fs::read_to_string(dir.join("catalog.json.sig")).unwrap();
+        assert!(verify_catalog(&bytes, &sig, &dir).is_ok());
+        // 改动一个字节即失败
+        let mut bad = bytes.clone();
+        bad.extend_from_slice(b" ");
+        assert!(verify_catalog(&bad, &sig, &dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

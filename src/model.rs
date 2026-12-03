@@ -282,6 +282,11 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.5",
         perm: Some("pkg.install"),
     },
+    CapDescriptor {
+        name: "pkg.catalog",
+        since: "0.5",
+        perm: Some("pkg.read"),
+    },
 ];
 
 /// 一个权限族：面板「权限详情」按域分组展示用的标签。

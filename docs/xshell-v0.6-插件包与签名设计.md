@@ -269,3 +269,22 @@ host.call("pkg.install", { url: "https://…/foo.xplugin" })
 
 至此 P0/P1/P2 的落地项：包格式与安装器、共享插件只读通道、随包程序、签名与信任存、
 回滚与降级闸、`pkg.install`、catalog 发现、撤销列表。仍待做：catalog 自身签名、自动更新检查、`v0.5.0` 发版。
+
+---
+
+## 15. catalog 自身签名 + 更新检查
+
+目录也签名，防止"指向被换掉的包列表"：
+
+```
+catalog.json        含顶层 "keyId"（sign-catalog 写入）
+catalog.json.sig    detached Ed25519 签名（base64，对 catalog.json 原始字节）
+```
+
+- 发布侧：`xshell plugin sign-catalog <catalog.json> --key <私钥>`（写回格式化 JSON + 生成 `.sig`）
+- 消费侧：新能力 **`pkg.catalog`**（权限 `pkg.read`）——壳拉 `url` 与 `url.sig`（各 ≤2MiB/4KiB），
+  用信任存验签，回 `{ keyId, catalog }`；验签失败 → `EPERM`
+- 应用侧：有 `pkg.catalog` 就走它（目录已验签），旧壳退回 `net.fetch`（提示"目录未验签，安装时仍强制校验包签名"）
+
+**更新检查**在应用侧完成：`pkg.list`（插件列表）+ catalog 版本比对 → 条目显示
+「已装 vX / 更新到 vY / 已装」，更新走同一个 `pkg.install`（壳侧仍有降级闸与撤销检查）。

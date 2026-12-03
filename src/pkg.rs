@@ -505,6 +505,40 @@ pub fn fetch_to(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 取一个 https 响应体（带上限；catalog 用）。
+pub fn fetch_bytes(url: &str, max: u64) -> Result<Vec<u8>, String> {
+    let u = url::Url::parse(url).map_err(|e| format!("URL 非法：{e}"))?;
+    if u.scheme() != "https" {
+        return Err("只接受 https".into());
+    }
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .user_agent(concat!("XShell/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    );
+    let res = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("请求失败：{e}"))?;
+    let mut reader = res.into_body().into_reader();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("读响应失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() as u64 + n as u64 > max {
+            return Err(format!("响应超过 {max} 字节上限"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
 /// CLI 入口：`xshell plugin <子命令> ...`
 pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
@@ -538,6 +572,12 @@ pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
             let p = args.get(1).ok_or_else(usage)?;
             let key = flag_value(&args[2..], "--key").ok_or("sign 需要 --key <私钥.json>")?;
             sign::sign_package(Path::new(p), Path::new(&key))
+        }
+        "sign-catalog" => {
+            let p = args.get(1).ok_or_else(usage)?;
+            let key =
+                flag_value(&args[2..], "--key").ok_or("sign-catalog 需要 --key <私钥.json>")?;
+            sign::sign_catalog_file(Path::new(p), Path::new(&key))
         }
         "trust" => match args.get(1).map(|s| s.as_str()) {
             Some("import") => {
