@@ -26,7 +26,10 @@ mod overlay;
 mod panel;
 mod paths;
 mod service;
+mod svcinstall;
 mod svcproxy;
+#[cfg(windows)]
+mod svcproxy_webview;
 mod util;
 
 use std::collections::{HashMap, HashSet};
@@ -150,12 +153,12 @@ enum UserEvent {
         /// `None` = 用户取消。
         path: Option<String>,
     },
-    /// 用户选完扩展 exe 并确认了启动参数（v0.4 `svc.install` 的异步回包）。
+    /// 插件下载 + 确认结果（v0.5 `svc.install` 的异步回包）。
     SvcPicked {
         app_id: String,
         call_id: String,
-        /// `None` = 取消；`Some` 才表示已确认。
-        exe: Option<String>,
+        /// `Err` = 下载/校验失败；`Ok(exe)` = 已确认。
+        picked: Result<String, String>,
     },
     /// 扩展启动完成（v0.4 `svc.start` 的异步回包）。
     SvcStarted {
@@ -269,14 +272,13 @@ struct PendingPick {
     label: String,
 }
 
-/// 一次进行中的 `svc.install`（选 exe + 确认命令行；同一 App 同时只允许一个）。
+/// 一次进行中的 `svc.install`（下载 + 确认；同一 App 同时只允许一个）。
 struct PendingSvc {
     app_id: String,
     window_key: String,
     call_id: String,
-    id: String,
-    args: Vec<String>,
-    health: String,
+    /// bridge 0.5：启动参数、artifact 与健康检查都来自这份声明。
+    decl: manifest::SvcDecl,
 }
 
 /// 一次进行中的下载（v0.3）：只保留取消句柄与占用键。
@@ -913,8 +915,8 @@ impl Shell {
             UserEvent::SvcPicked {
                 app_id,
                 call_id,
-                exe,
-            } => self.on_svc_picked(&app_id, &call_id, exe),
+                picked,
+            } => self.on_svc_picked(&app_id, &call_id, picked),
             UserEvent::SvcStarted {
                 app_id,
                 window_key,
@@ -2522,6 +2524,7 @@ impl Shell {
             "net.download.list" => self.net_download_list(app_id).map(Some),
             "net.hosts.request" => self.net_host_request(app_id, window_key, args, call_id),
             "net.types.request" => self.net_type_request(app_id, window_key, args, call_id),
+            "svc.list" => self.svc_list(app_id).map(Some),
             "svc.install" => self.svc_install(app_id, window_key, args, call_id),
             "svc.start" => self.svc_start(app_id, window_key, args, call_id),
             "svc.stop" => self.svc_stop(app_id, args).map(Some),
@@ -2793,8 +2796,83 @@ impl Shell {
 
     // ---------- v0.4：应用自带扩展（壳只做开关 + 转发） ----------
 
-    /// `svc.install`：选 exe → 展示最终命令行 → 确认后记住 spec hash。
-    /// 安装/删除/配置/更新都由应用自己的插件系统负责，壳只记「用户确认过这套启动参数」。
+    // ---------- v0.5：manifest 声明的本机服务（下载/校验/声明式启停） ----------
+
+    /// 读该 App manifest 里的服务声明（唯一来源；数据库不另存一份）。
+    fn svc_decls(&self, app_id: &str) -> Result<Vec<manifest::SvcDecl>, CapError> {
+        let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
+        let rec = self
+            .core
+            .db
+            .get_app(app_id)
+            .map_err(eio)?
+            .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
+        manifest::parse_declarations(&rec.manifest_snapshot, &rec.origin)
+            .map_err(|e| CapError::new("EINVAL", format!("manifest 的 x_shell.svc 非法：{e}")))
+    }
+
+    fn svc_decl(&self, app_id: &str, id: &str) -> Result<manifest::SvcDecl, CapError> {
+        self.svc_decls(app_id)?
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| CapError::new("ENOENT", format!("manifest 没有声明服务 {id}")))
+    }
+
+    /// 插件落点固定为 `<app_dir>/svc/<id>/<id>.exe`（不看 URL 文件名，避免路径花样）。
+    fn svc_exe_path(&self, app_id: &str, decl: &manifest::SvcDecl) -> std::path::PathBuf {
+        self.core
+            .data_root
+            .app_dir(app_id)
+            .join("svc")
+            .join(&decl.id)
+            .join(format!("{}.exe", decl.id))
+    }
+
+    fn svc_spec(&self, decl: &manifest::SvcDecl, exe: String) -> service::Spec {
+        service::Spec {
+            id: decl.id.clone(),
+            exe,
+            args: decl.args.clone(),
+            health: decl.health.clone(),
+            artifact_sha256: Some(decl.artifact_sha256.clone()),
+        }
+    }
+
+    fn svc_approval_matches(
+        &self,
+        app_id: &str,
+        decl: &manifest::SvcDecl,
+        exe: String,
+    ) -> Result<bool, CapError> {
+        let spec = self.svc_spec(decl, exe);
+        let approved = self
+            .core
+            .db
+            .get_svc_approval(app_id, &decl.id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        Ok(approved.as_deref() == Some(spec.hash().as_str()))
+    }
+
+    /// `svc.list`：页面据此显示「安装 / 启动 / 运行中」。
+    fn svc_list(&mut self, app_id: &str) -> Result<Value, CapError> {
+        let mut services = Vec::new();
+        for decl in self.svc_decls(app_id)? {
+            let exe = self.svc_exe_path(app_id, &decl);
+            let exe_s = exe.to_string_lossy().to_string();
+            let installed = exe.is_file() && self.svc_approval_matches(app_id, &decl, exe_s)?;
+            let running = self.svc.status(app_id, &decl.id).is_some();
+            services.push(json!({
+                "id": decl.id,
+                "name": decl.name,
+                "installed": installed,
+                "running": running,
+                "sha256": decl.artifact_sha256,
+            }));
+        }
+        Ok(json!({ "services": services }))
+    }
+
+    /// `svc.install`：按 manifest 声明下载 artifact → 校验 → 原生确认 → 记 spec hash。
     fn svc_install(
         &mut self,
         app_id: &str,
@@ -2802,59 +2880,81 @@ impl Shell {
         args: &Value,
         call_id: &str,
     ) -> Result<Option<Value>, CapError> {
+        if args.get("exe").is_some() || args.get("args").is_some() || args.get("health").is_some() {
+            return Err(CapError::new(
+                "EINVAL",
+                "bridge 0.5 起由 manifest 的 x_shell.svc 声明服务；页面只传 { id }",
+            ));
+        }
         let id = svc_id(args)?;
-        let cmd_args = svc_args(args)?;
-        let health = svc_health(args)?;
-        if let Some(p) = &self.pending_svc {
-            if p.app_id == app_id {
-                return Err(CapError::new("EBUSY", "已有进行中的扩展安装确认"));
-            }
+        let decl = self.svc_decl(app_id, &id)?;
+        let dest = self.svc_exe_path(app_id, &decl);
+        let exe = dest.to_string_lossy().to_string();
+        if dest.is_file() && self.svc_approval_matches(app_id, &decl, exe)? {
+            return Ok(Some(json!({
+                "cancelled": false,
+                "id": id,
+                "installed": true,
+                "sha256": decl.artifact_sha256,
+            })));
+        }
+        if let Some(p) = &self.pending_svc
+            && p.app_id == app_id
+        {
+            return Err(CapError::new("EBUSY", "已有进行中的插件安装"));
         }
         let th_app = app_id.to_string();
         let th_call = call_id.to_string();
         let proxy = self.proxy.clone();
-        let args_for_thread = cmd_args.clone();
+        let decl_for_thread = decl.clone();
+        let dest_for_thread = dest.clone();
         std::thread::spawn(move || {
-            let exe = rfd::FileDialog::new()
-                .set_title("选择扩展程序（exe）")
-                .add_filter("可执行文件", &["exe"])
-                .pick_file()
-                .map(|p| p.to_string_lossy().to_string());
-            let picked = match exe {
-                Some(exe) => {
+            let picked = match svcinstall::download(
+                &decl_for_thread.artifact_url,
+                &dest_for_thread,
+                &decl_for_thread.artifact_sha256,
+                decl_for_thread.artifact_size,
+            ) {
+                Err(e) => Err(e),
+                Ok(()) => {
                     let line = format!(
-                        "将运行：\n{}\n\n参数：{}\n\n只在你亲自选择并确认后才会启动；壳会记住这套参数。",
-                        exe,
-                        args_for_thread.join(" ")
+                        "将下载并运行本机服务：\n{}\n\n保存到：{}\nSHA256：{}\n\n服务：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。",
+                        decl_for_thread.name,
+                        dest_for_thread.display(),
+                        decl_for_thread.artifact_sha256,
+                        decl_for_thread.name,
+                        decl_for_thread.id,
+                        decl_for_thread.args.join(" "),
                     );
                     let ok = rfd::MessageDialog::new()
-                        .set_title("确认扩展启动参数")
+                        .set_title("确认安装本机服务")
                         .set_description(line)
                         .set_buttons(rfd::MessageButtons::YesNo)
                         .show()
                         == rfd::MessageDialogResult::Yes;
-                    if ok { Some(exe) } else { None }
+                    if ok {
+                        Ok(dest_for_thread.to_string_lossy().to_string())
+                    } else {
+                        Err(String::new()) // 空串 = 用户取消
+                    }
                 }
-                None => None,
             };
             let _ = proxy.send_event(UserEvent::SvcPicked {
                 app_id: th_app,
                 call_id: th_call,
-                exe: picked,
+                picked,
             });
         });
         self.pending_svc = Some(PendingSvc {
             app_id: app_id.to_string(),
             window_key: window_key.to_string(),
             call_id: call_id.to_string(),
-            id,
-            args: cmd_args,
-            health,
+            decl,
         });
         Ok(None)
     }
 
-    fn on_svc_picked(&mut self, app_id: &str, call_id: &str, exe: Option<String>) {
+    fn on_svc_picked(&mut self, app_id: &str, call_id: &str, picked: Result<String, String>) {
         let Some(p) = self.pending_svc.take() else {
             return;
         };
@@ -2866,30 +2966,35 @@ impl Shell {
             .sessions
             .values()
             .any(|s| s.app_id == app_id && s.window_key == p.window_key);
-        let result: Result<Value, CapError> = match exe {
-            None => Ok(json!({ "cancelled": true })),
-            Some(_) if !alive => Ok(json!({ "cancelled": true })),
-            Some(exe) => {
-                let spec = service::Spec {
-                    id: p.id.clone(),
-                    exe: exe.clone(),
-                    args: p.args.clone(),
-                    health: p.health.clone(),
-                };
+        let result: Result<Value, CapError> = match picked {
+            Err(msg) if msg.is_empty() => Ok(json!({ "cancelled": true })),
+            Err(msg) => Err(CapError::new("EIO", msg)),
+            Ok(_) if !alive => Ok(json!({ "cancelled": true })),
+            Ok(exe) => {
+                let spec = self.svc_spec(&p.decl, exe);
                 match self
                     .core
                     .db
-                    .upsert_svc_approval(app_id, &p.id, &spec.hash())
+                    .upsert_svc_approval(app_id, &p.decl.id, &spec.hash())
                 {
                     Ok(()) => {
-                        // 更新场景：旧实例先停，下一次 start 会用新 exe。
-                        self.svc.stop(app_id, &p.id);
+                        self.svc.stop(app_id, &p.decl.id);
                         self.core.audit.record(
                             "svc.install",
                             Some(app_id),
-                            json!({ "id": p.id, "exe": exe }),
+                            json!({
+                                "id": p.decl.id,
+                                "artifact": p.decl.artifact_url,
+                                "sha256": p.decl.artifact_sha256,
+                                "ok": true,
+                            }),
                         );
-                        Ok(json!({ "cancelled": false, "id": p.id, "exe": exe, "installed": true }))
+                        Ok(json!({
+                            "cancelled": false,
+                            "id": p.decl.id,
+                            "installed": true,
+                            "sha256": p.decl.artifact_sha256,
+                        }))
                     }
                     Err(e) => Err(CapError::new("EIO", e.to_string())),
                 }
@@ -2898,7 +3003,7 @@ impl Shell {
         self.resolve_window(app_id, &p.window_key, call_id, &result);
     }
 
-    /// `svc.start`：校验 spec hash → 后台启动并等健康检查 → 返回逻辑地址。
+    /// `svc.start`：校验 hash → 解析 `{appdata}` → 起进程并等健康检查。
     fn svc_start(
         &mut self,
         app_id: &str,
@@ -2906,30 +3011,33 @@ impl Shell {
         args: &Value,
         call_id: &str,
     ) -> Result<Option<Value>, CapError> {
-        let id = svc_id(args)?;
-        let exe = str_arg(args, "exe")?;
-        let cmd_args = svc_args(args)?;
-        let health = svc_health(args)?;
-        if !std::path::Path::new(&exe).is_file() {
-            return Err(CapError::new("ENOENT", "扩展 exe 不存在，请重新安装"));
-        }
-        let spec = service::Spec {
-            id: id.clone(),
-            exe,
-            args: cmd_args,
-            health,
-        };
-        let approved = self
-            .core
-            .db
-            .get_svc_approval(app_id, &id)
-            .map_err(|e| CapError::new("EIO", e.to_string()))?;
-        if approved.as_deref() != Some(spec.hash().as_str()) {
+        if args.get("exe").is_some() || args.get("args").is_some() || args.get("health").is_some() {
             return Err(CapError::new(
-                "EPERM",
-                "扩展启动参数未确认或已变化，请重新安装确认",
+                "EINVAL",
+                "bridge 0.5 起由 manifest 的 x_shell.svc 声明服务；页面只传 { id }",
             ));
         }
+        let id = svc_id(args)?;
+        let decl = self.svc_decl(app_id, &id)?;
+        let dest = self.svc_exe_path(app_id, &decl);
+        if !dest.is_file() {
+            return Err(CapError::new("ENOENT", "插件未安装，请先 svc.install"));
+        }
+        let exe = dest.to_string_lossy().to_string();
+        if !self.svc_approval_matches(app_id, &decl, exe.clone())? {
+            return Err(CapError::new(
+                "EPERM",
+                "manifest 与已确认的插件版本不一致，请重新 svc.install",
+            ));
+        }
+        let appdata = self.core.data_root.app_data_dir(app_id);
+        let mut spec = self.svc_spec(&decl, exe);
+        // `{appdata}` 在启动时展开；hash 用的是未展开的原始 args。
+        spec.args = spec
+            .args
+            .iter()
+            .map(|a| a.replace("{appdata}", &appdata.to_string_lossy()))
+            .collect();
         let svc = self.svc.clone();
         let proxy = self.proxy.clone();
         let app = app_id.to_string();
@@ -2954,6 +3062,41 @@ impl Shell {
             });
         });
         Ok(None)
+    }
+
+    /// 应用窗口打开时，拉起 manifest 声明且已批准的 `start_on_open` 服务。
+    fn autostart_services(&mut self, app_id: &str) {
+        let Ok(decls) = self.svc_decls(app_id) else {
+            return;
+        };
+        let appdata = self.core.data_root.app_data_dir(app_id);
+        for decl in decls.into_iter().filter(|d| d.start_on_open) {
+            if self.svc.status(app_id, &decl.id).is_some() {
+                continue;
+            }
+            let dest = self.svc_exe_path(app_id, &decl);
+            if !dest.is_file() {
+                continue;
+            }
+            let exe = dest.to_string_lossy().to_string();
+            if !matches!(
+                self.svc_approval_matches(app_id, &decl, exe.clone()),
+                Ok(true)
+            ) {
+                continue;
+            }
+            let mut spec = self.svc_spec(&decl, exe);
+            spec.args = spec
+                .args
+                .iter()
+                .map(|a| a.replace("{appdata}", &appdata.to_string_lossy()))
+                .collect();
+            let svc = self.svc.clone();
+            let app = app_id.to_string();
+            std::thread::spawn(move || {
+                let _ = svc.start(&app, &spec);
+            });
+        }
     }
 
     fn on_svc_started(
@@ -5097,6 +5240,19 @@ impl Shell {
             })
             .build(&window)?;
 
+        // bridge 0.5：把 https://svc.localhost/<id>/… 接到该 App 的扩展实例上（页面可直连）。
+        #[cfg(windows)]
+        if let Err(err) = svcproxy_webview::attach(&webview, app_id.to_string(), self.svc.clone()) {
+            self.core.audit.record(
+                "svc.proxy",
+                Some(app_id),
+                json!({ "ok": false, "error": err }),
+            );
+        }
+
+        // bridge 0.5：已批准且声明 start_on_open 的服务随窗口打开拉起。
+        self.autostart_services(app_id);
+
         let size = window.inner_size();
         let pos = window
             .outer_position()
@@ -5286,6 +5442,7 @@ fn is_shell_cap(cap: &str) -> bool {
             | "svc.stop"
             | "svc.status"
             | "svc.forget"
+            | "svc.list"
     )
 }
 
@@ -5405,42 +5562,6 @@ fn svc_id(args: &Value) -> Result<String, CapError> {
         ));
     }
     Ok(id)
-}
-
-/// 启动参数：字符串数组，必须含 `{port}`（壳负责把随机端口填进去）。
-fn svc_args(args: &Value) -> Result<Vec<String>, CapError> {
-    let arr = args
-        .get("args")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| CapError::new("EINVAL", "args 必须是字符串数组"))?;
-    let mut out = Vec::new();
-    for v in arr {
-        out.push(
-            v.as_str()
-                .ok_or_else(|| CapError::new("EINVAL", "args 必须是字符串数组"))?
-                .to_string(),
-        );
-    }
-    if out.is_empty() {
-        return Err(CapError::new("EINVAL", "args 不能为空"));
-    }
-    if !out.iter().any(|a| a.contains("{port}")) {
-        return Err(CapError::new("EINVAL", "args 必须包含 {port} 占位符"));
-    }
-    Ok(out)
-}
-
-/// 健康检查路径（必须是以 / 开头的同端口路径）。
-fn svc_health(args: &Value) -> Result<String, CapError> {
-    let h = args
-        .get("health")
-        .and_then(|v| v.as_str())
-        .unwrap_or("/")
-        .to_string();
-    if !h.starts_with('/') {
-        return Err(CapError::new("EINVAL", "health 必须以 / 开头"));
-    }
-    Ok(h)
 }
 
 /// 从命令参数提取用户批准的权限清单。

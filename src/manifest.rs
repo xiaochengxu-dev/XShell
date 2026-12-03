@@ -113,8 +113,6 @@ pub struct FetchedManifest {
     /// 声明中出现的、壳并不认识或本版不支持的权限（用于提示）。
     pub unknown_perms: Vec<String>,
     pub icon_url: Option<String>,
-    /// `x_shell.svc` 声明（已校验；artifact 已解析成同 origin 绝对 URL）。
-    pub svc: Vec<SvcDecl>,
     /// manifest 原文快照。
     pub snapshot: String,
     pub hash: String,
@@ -354,8 +352,9 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
     // 出网白名单：只允许静态域名（可 `*.` 前缀），IP / 通配在中间 / 端口一律拒。
     let net_hosts = parse_net_hosts(raw.x_shell.as_ref())?;
 
-    // bridge 0.5：应用声明的本机服务（artifact 必须同 origin）。
-    let svc = parse_svc_decls(raw.x_shell.as_ref(), &origin)?;
+    // bridge 0.5：应用声明的本机服务（artifact 必须同 origin）。坏声明在安装时就失败，
+    // 不在运行期才发现；声明本体保存于 snapshot，安装/启动时由 `parse_declarations` 再读。
+    let _svc = parse_svc_decls(raw.x_shell.as_ref(), &origin)?;
 
     let icon_url = pick_icon(&raw, &murl);
     let snapshot = manifest_text.clone();
@@ -371,7 +370,6 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
         net_hosts,
         unknown_perms: unknown,
         icon_url,
-        svc,
         snapshot,
         hash,
         min_shell_version: raw.x_shell.and_then(|x| x.min_shell_version),

@@ -57,11 +57,6 @@ pub fn parse_url(raw: &str) -> Option<(String, String)> {
     Some((id.to_string(), target))
 }
 
-/// 请求体是否在契约上限内。
-pub fn body_allowed(len: usize) -> bool {
-    len <= MAX_REQUEST_BODY
-}
-
 /// 一次转发请求（body 已由调用方读好并检查过上限）。
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -484,8 +479,6 @@ mod tests {
 
     #[test]
     fn body_limit_is_contract_constant() {
-        assert!(body_allowed(MAX_REQUEST_BODY));
-        assert!(!body_allowed(MAX_REQUEST_BODY + 1));
         assert_eq!(MAX_REQUEST_BODY, 8 * 1024 * 1024);
     }
 }

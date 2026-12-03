@@ -801,7 +801,6 @@ mod tests {
             net_hosts: vec![],
             unknown_perms: vec![],
             icon_url: None,
-            svc: vec![],
             snapshot: SNAPSHOT.to_string(),
             hash: sha256_hex(SNAPSHOT.as_bytes()),
             min_shell_version: None,

@@ -34,13 +34,15 @@ pub const HOST: &str = "svc.localhost";
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTH_STEP: Duration = Duration::from_millis(250);
 
-/// 一次启动需要的全部信息；由应用每次 `svc.start` 带回。
+/// 一次启动需要的全部信息；bridge 0.5 起由 manifest 的 `x_shell.svc` 声明派生。
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub id: String,
     pub exe: String,
     pub args: Vec<String>,
     pub health: String,
+    /// 声明里的 artifact sha256：换插件版本必须重新确认。
+    pub artifact_sha256: Option<String>,
 }
 
 impl Spec {
@@ -60,6 +62,10 @@ impl Spec {
             feed("\u{1e}");
         }
         feed(&self.health);
+        if let Some(sha) = &self.artifact_sha256 {
+            feed("\u{1f}");
+            feed(sha);
+        }
         format!("{h:08x}")
     }
 }
@@ -305,10 +311,14 @@ mod tests {
             exe: "C:/a.exe".into(),
             args: vec!["web".into(), "-p".into(), "{port}".into()],
             health: "/h".into(),
+            artifact_sha256: None,
         };
         let mut b = a.clone();
         b.args[0] = "serve".into();
         assert_ne!(a.hash(), b.hash());
+        let mut c = a.clone();
+        c.artifact_sha256 = Some("ab".repeat(32));
+        assert_ne!(a.hash(), c.hash(), "换插件版本必须改变 hash");
         assert_eq!(a.hash(), a.clone().hash());
     }
 
@@ -405,6 +415,7 @@ while ($true) {
                 "{port}".into(),
             ],
             health: "/health".into(),
+            artifact_sha256: None,
         }
     }
 }
