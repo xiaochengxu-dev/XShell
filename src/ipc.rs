@@ -53,11 +53,15 @@ pub fn pipe_name() -> String {
 ///
 /// 返回 `true` = 已经送达（调用方应静默退出）；`false` = 超时（调用方回退到旧提示）。
 pub fn send(url: &str) -> bool {
-    send_within(url, SEND_TIMEOUT)
+    send_to(&pipe_name(), url, SEND_TIMEOUT)
 }
 
-fn send_within(url: &str, timeout: Duration) -> bool {
-    let name = wide(&pipe_name());
+/// 指定管道名的发送（测试用；生产走 [`send`]）。
+///
+/// 测试必须用**独立的管道名**：单测进程里如果连的是真实管道路径，会跟用户正在跑的壳
+/// 抢同一条管道（那台机器上的壳会把测试 URL 当外部链接处理掉）。
+fn send_to(pipe: &str, url: &str, timeout: Duration) -> bool {
+    let name = wide(pipe);
     let deadline = Instant::now() + timeout;
     let payload = url.as_bytes();
     if payload.len() > MAX_MESSAGE {
@@ -101,9 +105,13 @@ fn send_within(url: &str, timeout: Duration) -> bool {
 /// 作为**第一个实例**启动监听线程。每收到一条消息调用一次 `on_url`。
 ///
 /// 线程随进程退出，不需要 join；创建管道失败（极少见）就静默返回。
-pub fn spawn_server(mut on_url: impl FnMut(String) + Send + 'static) {
+pub fn spawn_server(on_url: impl FnMut(String) + Send + 'static) {
+    spawn_server_at(&pipe_name(), on_url);
+}
+
+fn spawn_server_at(pipe: &str, mut on_url: impl FnMut(String) + Send + 'static) {
+    let name = wide(pipe);
     std::thread::spawn(move || {
-        let name = wide(&pipe_name());
         loop {
             let handle = unsafe {
                 CreateNamedPipeW(
@@ -176,7 +184,18 @@ fn read_message(handle: HANDLE) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
+
+    /// 测试专用管道名：**绝不能**用真实名字，否则会连到用户正在跑的那个壳。
+    fn test_pipe() -> String {
+        static N: AtomicU32 = AtomicU32::new(0);
+        format!(
+            r"\\.\pipe\xshell-invoke-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        )
+    }
 
     #[test]
     fn pipe_name_is_stable_and_scoped() {
@@ -189,13 +208,16 @@ mod tests {
 
     #[test]
     fn round_trip_delivers_url() {
+        let pipe = test_pipe();
         let (tx, rx) = mpsc::channel();
-        spawn_server(move |url| {
+        spawn_server_at(&pipe, move |url| {
             let _ = tx.send(url);
         });
-        // 服务端线程要先把管道建出来；重试窗口由 send 自己负责。
         let url = "xshell://install?url=https%3A%2F%2Fexample.com%2Fmanifest.webmanifest";
-        assert!(send_within(url, Duration::from_secs(5)), "应当送达");
+        assert!(
+            send_to(&pipe, url, Duration::from_secs(5)),
+            "应当送达测试管道"
+        );
         let got = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("服务端应收到消息");
@@ -205,6 +227,6 @@ mod tests {
     #[test]
     fn oversized_message_is_refused_locally() {
         let big = "a".repeat(MAX_MESSAGE + 1);
-        assert!(!send_within(&big, Duration::from_millis(10)));
+        assert!(!send_to(&test_pipe(), &big, Duration::from_millis(10)));
     }
 }
