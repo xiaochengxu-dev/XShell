@@ -28,12 +28,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 | **写 / 改 / 发插件**（包格式、签名信任、安装回滚、catalog 发布、排错） | [docs/插件开发指南.md](docs/插件开发指南.md) |
 | 插件包与签名的设计取舍（为什么这样、还缺什么） | [docs/xshell-v0.6-插件包与签名设计.md](docs/xshell-v0.6-插件包与签名设计.md) |
 | 整体设计与实施计划 | [docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md) |
-| 自更新（方案待定） | [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) |
+| 自更新（已实现：自动/手动检查、下载校验、确认重启、回滚） | [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) |
 | 每次提交的记录 | `gits/<YYYYMMDD>-<主题>/`：`summary` / `detail` / `decision-chain` / `lessons` |
 
 ## 坑
 
 - **版本号源头是 `Cargo.toml`**；`check-exe.ps1` 会核对 exe 的 ProductVersion 与它一致，防止「tag 对了、资源没编进去」。
+- **0.4.1 / 0.5.0 没有自更新客户端**：只能手动下载；从 **0.5.1** 起才有「自动检查 + 手动检查 + 确认重启」
+  （托盘「检查更新…」/ `--check-update`）。发版后别指望老版本自己升上来。
+- **升级替换用「改名」而不是删除**：Windows 允许给运行中的 exe 改名，所以 `.old` 方案不用等旧进程退出；
+  动这块逻辑前先看 `docs/xshell-自更新设计.md` §10–§11 与 `src/update.rs` 的单测。
 - 本机只装了 Windows PowerShell 5.1（没有 `pwsh`）：文档里的 `pwsh` 命令要换成
   `powershell -NoProfile -ExecutionPolicy Bypass -File`。
 - `target/`、`.screenshots/`、`.trae-html-share-packages/` 已在 `.gitignore`，别硬加进来。

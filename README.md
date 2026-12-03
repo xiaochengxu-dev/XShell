@@ -280,6 +280,15 @@ python ..\xshell-test\tools\serve-dl.py 8788
 
 ---
 
+## 自更新（v0.5.1+）
+
+- **自动**：启动 3 分钟后查一次 <https://xshell.xiaochengxu.dev/latest.json>，之后每 24h；**只查清单，不下载**。
+- **手动**：托盘右键 →「检查更新…」；或 `xshell.exe --check-update`（打印结果，脚本可用）。
+- **升级**：确认下载 → 只下 `versionedUrl`（≤64 MiB）→ 校验 size + sha256 → 再确认「立即重启升级」
+  → 新版本自改名 `.old`、拷贝自身、拉起新进程；启动时 `update::recover()` 自愈回滚。
+- **首次必须手动一次**：`v0.4.1` / `v0.5.0` 没有更新客户端，要先去站点下一次；从 `v0.5.1` 起才会自动收到更新。
+- 边界与取舍见 [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) §10–§11。
+
 ## 发布流程
 
 **打 tag 就是发版**，之后不用再手动跑任何东西：
