@@ -294,7 +294,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1      # �
      （二进制不跨公网搬，下载/校验/落盘都在香港）；
    - **兜底**：香港的 systemd timer 每 15 分钟自己拉一次 GitHub Release 的
      `xshell.exe` + `SHA256SUMS.txt`，校验后原子替换 `/xshell.exe` 并重写 `latest.json`
-     （脚本在 `xshell-web/tools/hk/`）。
+     （脚本与 systemd 单元在私有仓 `ops/servers/hk/xshell/`）。
    两条路都是幂等的，页面上的版本 / SHA256 与下载文件永远是同一份字节。
 6. 手动 `workflow_dispatch` **只构建并上传产物，不发布**：ref 不是 tag，发布那一步会跳过——
    用它在分支上先验「构建 + 门禁」这一段，不会把分支名当 tag 发出去。

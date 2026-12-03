@@ -1,7 +1,7 @@
 # XShell 自更新设计（草案）
 
 > 状态：**方案待定**，尚未实现。落地前按 AGENTS.md 的规矩先定文档、再改代码。
-> 关联：站点发布已全自动（`xshell-web/tools/hk/xshell-sync-release.py`），
+> 关联：站点发布已全自动（`ops/servers/hk/xshell/sync/xshell-sync-release.py`），
 > `https://xshell.xiaochengxu.dev/latest.json` 恒等于最新 Release 资产。
 
 ## 1. 目标 / 非目标
