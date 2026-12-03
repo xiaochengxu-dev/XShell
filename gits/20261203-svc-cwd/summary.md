@@ -38,3 +38,19 @@ cwd 不进 spec hash（壳派生值，用户无可确认语义）。附单测 `s
 
 所有声明了 `service` 的插件/应用（音匣 go-music-dl、网盘等）。服务若曾因 CWD 不可写而失败，升级后自动恢复。
 cwd 变化对服务是「从不可写变可写」，不会破坏已有数据（旧数据在旧 CWD，通常不存在或无效）。
+
+## 发布结果（v0.5.6）
+
+```
+tag v0.5.6 ��� GitHub Release(v0.5.6, 4 个资产) ��� webhook(release 事件) ��� 香港同步
+   ��� /xshell.exe 302 /dl/xshell-0.5.6.exe（4,526,080 B，不可变）
+   ��� /latest.json version=0.5.6 sha256=24eca700da6f…
+```
+
+| 项 | 值 |
+|---|---|
+| 首次尝试 | tag 推上去后单测假红（CI 的 8.3 短路径，见 lessons §6），Release 未创建 |
+| 重试 | 修测试 + 重新打 tag（无 Release 资产，安全移动）→ CI `success` |
+| 站点同步 | 首次 release 事件只来了 `created/edited/released`（无 `published`）→ webhook 未入队，香港 timer 兜底同步；已修 webhook 认 `released`（`webhook` 仓 `defeca9`），重投事件验证 `enqueue → done ok 49s` |
+| 本机 | 已换成本次本地构建（ProductVersion 0.5.6），旧 exe 备份在 `target/release/xshell.exe.bak-*` |
+
