@@ -1,16 +1,16 @@
-//! `.xplugin` 包：固定结构 + 文件清单 sha256 + 原子落位（bridge 0.5 起）。
+//! `.xplugin` 包：固定结构 + 文件清单 sha256 + Ed25519 签名 + 原子落位。
 //!
-//! 只做四件事：**校验**（结构/白名单/哈希）、**落位**（原子替换）、**列出**、**移除**。
-//! 不做签名（P1 再加）、不做网络下载（由调用方先拿到本地路径）。
+//! 只做五件事：**校验**（结构/白名单/哈希/签名）、**落位**（原子替换 + 保留上一版）、
+//! **列出**、**回滚**、**移除**。
 //!
 //! 包结构（严格）：
 //! ```text
 //! foo-1.2.0.xplugin
-//! ├─ plugin.lock.json   元数据 + 每个文件的 sha256（唯一真相）
+//! ├─ plugin.lock.json   元数据 + 每文件 sha256 + keyId（签名对象）
 //! ├─ plugin.json
 //! ├─ main.js
 //! ├─ svc/<name>.exe     可选：随包携带的本机服务（只许在 svc/ 下）
-//! └─ SIGNATURE          可选：P1 的 detached 签名（本版忽略）
+//! └─ SIGNATURE          可选：锁文件的 detached Ed25519 签名（base64）
 //! ```
 
 use std::collections::HashSet;
@@ -20,6 +20,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+use crate::sign;
 
 /// 单包上限（含随包 exe）。
 pub const MAX_PKG_BYTES: u64 = 64 * 1024 * 1024;
@@ -41,6 +43,9 @@ pub struct Lock {
     pub api: Option<u32>,
     #[serde(default)]
     pub min_shell: Option<String>,
+    /// 签名者 keyId（`plugin sign` 写入）。
+    #[serde(default, rename = "keyId")]
+    pub key_id: Option<String>,
     #[serde(default)]
     pub files: Vec<LockFile>,
 }
@@ -53,12 +58,13 @@ pub struct LockFile {
     pub size: Option<u64>,
 }
 
-/// 校验结果：安装/列出都用它。
 pub struct Verified {
     pub lock: Lock,
     pub total_bytes: u64,
-    /// 已确认落地的文件（相对路径, 绝对路径, sha256）
     pub files: Vec<(String, PathBuf, String)>,
+    /// 验签通过的发布者 keyId；`None` = 未签名（仅 `--dev` 且 app scope）。
+    pub signed_key: Option<String>,
+    pub lock_bytes: Vec<u8>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -73,7 +79,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// 包内相对路径的硬规则：相对、无 `..`、无盘符、后缀白名单、exe 只在 svc/。
+/// 包内相对路径的硬规则：相对、无 `..`、后缀白名单、exe 只在 svc/。
 fn check_rel_path(rel: &str) -> Result<(), String> {
     if rel.is_empty() {
         return Err("文件路径为空".into());
@@ -87,8 +93,7 @@ fn check_rel_path(rel: &str) -> Result<(), String> {
     }
     for c in p.components() {
         match c {
-            Component::Normal(_) => {}
-            Component::CurDir => {}
+            Component::Normal(_) | Component::CurDir => {}
             _ => return Err(format!("不允许的路径片段（.. / 根 / 前缀）：{rel}")),
         }
     }
@@ -124,8 +129,13 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// 解压 + 逐文件校验到 `stage` 目录；成功返回清单。
-fn extract_verified(pkg: &Path, stage: &Path) -> Result<Verified, String> {
+/// 解压 + 逐文件校验 + 验签到 `stage`；成功返回清单。
+fn extract_verified(
+    pkg: &Path,
+    stage: &Path,
+    data_root: &Path,
+    dev: bool,
+) -> Result<Verified, String> {
     let meta = fs::metadata(pkg).map_err(|e| format!("读不到包：{e}"))?;
     if !meta.is_file() {
         return Err("不是一个文件".into());
@@ -140,7 +150,8 @@ fn extract_verified(pkg: &Path, stage: &Path) -> Result<Verified, String> {
         return Err(format!("条目过多（>{}）", MAX_FILES + 8));
     }
 
-    let mut lock_text = None;
+    let mut lock_bytes: Option<Vec<u8>> = None;
+    let mut sig_b64: Option<String> = None;
     let mut entries: Vec<String> = Vec::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| format!("读条目失败：{e}"))?;
@@ -151,18 +162,21 @@ fn extract_verified(pkg: &Path, stage: &Path) -> Result<Verified, String> {
             .name()
             .map_err(|e| format!("读条目名失败：{e}"))?
             .to_string();
-        if name == "plugin.lock.json" {
-            let mut s = String::new();
-            f.read_to_string(&mut s)
-                .map_err(|_| "lock 不是 UTF-8".to_string())?;
-            lock_text = Some(s);
-            continue;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("读 {name} 失败：{e}"))?;
+        match name.as_str() {
+            "plugin.lock.json" => lock_bytes = Some(buf),
+            "SIGNATURE" => {
+                sig_b64 = Some(String::from_utf8(buf).map_err(|_| "SIGNATURE 不是文本")?);
+            }
+            _ => entries.push(name),
         }
-        entries.push(name);
     }
 
-    let lock_text = lock_text.ok_or("缺 plugin.lock.json（包必须带清单）")?;
-    let lock: Lock = serde_json::from_str(&lock_text).map_err(|e| format!("lock 解析失败：{e}"))?;
+    let lock_bytes = lock_bytes.ok_or("缺 plugin.lock.json（包必须带清单）")?;
+    let lock: Lock =
+        serde_json::from_slice(&lock_bytes).map_err(|e| format!("lock 解析失败：{e}"))?;
 
     if lock.format != 1 {
         return Err(format!("不支持的包格式版本 {}（本版只认 1）", lock.format));
@@ -170,10 +184,9 @@ fn extract_verified(pkg: &Path, stage: &Path) -> Result<Verified, String> {
     if !valid_id(&lock.id) {
         return Err(format!("id 不合法：{}", lock.id));
     }
-    if let Some(scope) = &lock.scope {
-        if scope != "app" && scope != "shared" {
-            return Err(format!("scope 只能是 app / shared：{scope}"));
-        }
+    let scope = lock.scope.clone().unwrap_or_else(|| "app".into());
+    if scope != "app" && scope != "shared" {
+        return Err(format!("scope 只能是 app / shared：{scope}"));
     }
     if let Some(api) = lock.api {
         if api != 1 {
@@ -194,6 +207,29 @@ fn extract_verified(pkg: &Path, stage: &Path) -> Result<Verified, String> {
     if lock.files.len() > MAX_FILES {
         return Err(format!("文件数超过上限 {}", MAX_FILES));
     }
+
+    // 签名：有就必须验过；没有就要 --dev，且不能是 shared
+    let signed_key = match &sig_b64 {
+        Some(sig) => {
+            let key_id = lock
+                .key_id
+                .clone()
+                .ok_or("包里有 SIGNATURE，但 lock 没有 keyId")?;
+            sign::verify_signature(&lock_bytes, sig.trim(), &key_id, data_root)?;
+            Some(key_id)
+        }
+        None => {
+            if !dev {
+                return Err(
+                    "包未签名：先 xshell plugin sign 签名，或加 --dev 只装本机自测包".into(),
+                );
+            }
+            if scope == "shared" {
+                return Err("未签名的包不能装成 shared：共享插件必须签名".into());
+            }
+            None
+        }
+    };
 
     // 清单必须与包内条目一一对应（多出来的就是夹带）
     let listed: HashSet<&str> = lock.files.iter().map(|f| f.path.as_str()).collect();
@@ -248,35 +284,52 @@ fn extract_verified(pkg: &Path, stage: &Path) -> Result<Verified, String> {
         lock,
         total_bytes: total,
         files: out,
+        signed_key,
+        lock_bytes,
     })
 }
 
-/// 校验（不落位）。返回人类可读的摘要。
-pub fn verify(pkg: &Path) -> Result<(Verified, String), String> {
-    let stage = std::env::temp_dir().join(format!("xshell-pkg-verify-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
-    let v = extract_verified(pkg, &stage)?;
-    let msg = format!(
-        "包校验通过\n  id      {}\n  version {}\n  scope   {}\n  文件    {} 个，共 {} 字节\n  签名    未校验（本版只做结构与 sha256）",
+fn summary(v: &Verified) -> String {
+    format!(
+        "  id      {}\n  version {}\n  scope   {}\n  文件    {} 个，共 {} 字节\n  签名    {}",
         v.lock.id,
         v.lock.version,
         v.lock.scope.as_deref().unwrap_or("app"),
         v.files.len(),
-        v.total_bytes
-    );
-    let _ = fs::remove_dir_all(&stage);
-    Ok((v, msg))
+        v.total_bytes,
+        match &v.signed_key {
+            Some(k) => format!("已验签（发布者 {k}）"),
+            None => "未签名（--dev 本机自测）".to_string(),
+        }
+    )
 }
 
-/// 安装到 `<data_root>/plugins/<id>/`（shared）或指定 app 目录（app scope）。
-pub fn install(pkg: &Path, data_root: &Path, app_data: Option<&Path>) -> Result<String, String> {
+/// 校验（不落位）。
+pub fn verify(pkg: &Path, data_root: &Path) -> Result<String, String> {
+    let stage = std::env::temp_dir().join(format!("xshell-pkg-verify-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    let v = extract_verified(pkg, &stage, data_root, false);
+    let _ = fs::remove_dir_all(&stage);
+    let v = v?;
+    Ok(format!("包校验通过\n{}", summary(&v)))
+}
+
+/// 安装：`shared` → `<data_root>/plugins/<id>/`；`app` → 该应用私有目录。
+/// 旧版本挪到 `<data_root>/plugins/.prev/<id>/`，可用 `plugin rollback` 回退。
+pub fn install(
+    pkg: &Path,
+    data_root: &Path,
+    app_data: Option<&Path>,
+    dev: bool,
+    allow_downgrade: bool,
+) -> Result<String, String> {
     let stage_root = data_root
         .join("tmp")
         .join(format!("pkg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage_root);
-    let v = extract_verified(pkg, &stage_root)?;
+    let v = extract_verified(pkg, &stage_root, data_root, dev)?;
     let id = v.lock.id.clone();
-    let scope = v.lock.scope.clone().unwrap_or_else(|| "shared".into());
+    let scope = v.lock.scope.clone().unwrap_or_else(|| "app".into());
 
     let dest = match scope.as_str() {
         "app" => {
@@ -286,46 +339,84 @@ pub fn install(pkg: &Path, data_root: &Path, app_data: Option<&Path>) -> Result<
         _ => data_root.join("plugins").join(&id),
     };
 
-    // 原子替换：旧的先挪走，失败了也能看出来
-    let old = if dest.exists() {
-        let bak = data_root
-            .join("tmp")
-            .join(format!("pkg-old-{}-{}", id, std::process::id()));
-        let _ = fs::remove_dir_all(&bak);
-        fs::rename(&dest, &bak).map_err(|e| format!("移走旧版本失败：{e}"))?;
-        Some(bak)
-    } else {
-        None
-    };
+    // 降级保护：默认不允许把已装的新版本换回旧版本
+    if dest.is_dir() && !allow_downgrade {
+        let old_text = fs::read_to_string(dest.join("plugin.json")).unwrap_or_default();
+        let old_ver = serde_json::from_str::<serde_json::Value>(&old_text)
+            .ok()
+            .and_then(|m| m.get("version").and_then(|x| x.as_str()).map(String::from))
+            .unwrap_or_default();
+        if !old_ver.is_empty() && !crate::manifest::version_ge(&v.lock.version, &old_ver) {
+            return Err(format!(
+                "已装的是 v{old_ver}，这个包是 v{}（更旧）。要降级请加 --allow-downgrade",
+                v.lock.version
+            ));
+        }
+    }
+
+    if dest.exists() {
+        let prev = data_root.join("plugins").join(".prev").join(&id);
+        if let Some(p) = prev.parent() {
+            fs::create_dir_all(p).map_err(|e| format!("建备份目录失败：{e}"))?;
+        }
+        let _ = fs::remove_dir_all(&prev);
+        fs::rename(&dest, &prev).map_err(|e| format!("保留旧版本失败：{e}"))?;
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
     }
-    match fs::rename(&stage_root, &dest) {
-        Ok(()) => {}
-        Err(e) => {
-            // 回滚旧版本，别把用户晾在"装了一半"
-            if let Some(bak) = &old {
-                let _ = fs::rename(bak, &dest);
-            }
-            return Err(format!("落位失败：{e}"));
+    if let Err(e) = fs::rename(&stage_root, &dest) {
+        // 回滚旧版本，别把用户晾在"装了一半"
+        let prev = data_root.join("plugins").join(".prev").join(&id);
+        if prev.exists() {
+            let _ = fs::rename(&prev, &dest);
         }
-    }
-    if let Some(bak) = old {
-        let _ = fs::remove_dir_all(bak);
+        return Err(format!("落位失败：{e}"));
     }
 
     Ok(format!(
-        "已安装 {} v{}（{}）\n  落位 {}\n  文件 {} 个，共 {} 字节",
+        "已安装 {} v{}（{}）\n  落位 {}\n{}\n  （上一版保留在 plugins/.prev/{}，可 plugin rollback）",
         id,
         v.lock.version,
         scope,
         dest.display(),
-        v.files.len(),
-        v.total_bytes
+        summary(&v),
+        id
     ))
 }
 
-/// 列出已安装的共享插件（`<data_root>/plugins/*`）。
+/// 回滚到上一版（上一版来自最近一次 install 的备份）。
+pub fn rollback(data_root: &Path, id: &str) -> Result<String, String> {
+    if !valid_id(id) {
+        return Err(format!("id 不合法：{id}"));
+    }
+    let dest = data_root.join("plugins").join(id);
+    let prev = data_root.join("plugins").join(".prev").join(id);
+    if !prev.is_dir() {
+        return Err(format!("没有可回滚的上一版：{}", prev.display()));
+    }
+    let trashed = data_root
+        .join("tmp")
+        .join(format!("rollback-{}-{}", id, std::process::id()));
+    let _ = fs::remove_dir_all(&trashed);
+    if dest.exists() {
+        fs::rename(&dest, &trashed).map_err(|e| format!("移走当前版本失败：{e}"))?;
+    }
+    match fs::rename(&prev, &dest) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&trashed);
+            Ok(format!("已回滚 {id}（当前版本已丢弃）"))
+        }
+        Err(e) => {
+            if trashed.exists() {
+                let _ = fs::rename(&trashed, &dest);
+            }
+            Err(format!("回滚失败：{e}"))
+        }
+    }
+}
+
+/// 列出已安装的共享插件。
 pub fn list(data_root: &Path) -> Result<String, String> {
     let dir = data_root.join("plugins");
     let mut rows = Vec::new();
@@ -354,7 +445,6 @@ pub fn list(data_root: &Path) -> Result<String, String> {
     }
 }
 
-/// 移除共享插件（只删 `<data_root>/plugins/<id>/`）。
 pub fn remove(data_root: &Path, id: &str) -> Result<String, String> {
     if !valid_id(id) {
         return Err(format!("id 不合法：{id}"));
@@ -367,42 +457,97 @@ pub fn remove(data_root: &Path, id: &str) -> Result<String, String> {
     Ok(format!("已移除共享插件 {id}（{}）", dir.display()))
 }
 
-/// CLI 入口：`xshell plugin <verify|install|list|remove> ...`
+/// CLI 入口：`xshell plugin <子命令> ...`
 pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         return Err(usage());
     };
     match cmd {
         "verify" => {
-            let p = args.get(1).ok_or(usage())?;
-            verify(Path::new(p)).map(|(_, msg)| msg)
+            let p = args.get(1).ok_or_else(usage)?;
+            verify(Path::new(p), data_root)
         }
         "install" => {
-            let p = args.get(1).ok_or(usage())?;
-            let mut app: Option<&str> = None;
-            let mut i = 2;
-            while i < args.len() {
-                if args[i] == "--app" {
-                    app = args.get(i + 1).map(|s| s.as_str());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            let p = args.get(1).ok_or_else(usage)?;
+            let (app, dev, allow_downgrade) = parse_install_flags(&args[2..]);
             let app_data = app.map(|id| data_root.join("apps").join(id).join("data"));
-            install(Path::new(p), data_root, app_data.as_deref())
+            install(
+                Path::new(p),
+                data_root,
+                app_data.as_deref(),
+                dev,
+                allow_downgrade,
+            )
         }
         "list" => list(data_root),
-        "remove" => {
-            let id = args.get(1).ok_or(usage())?;
-            remove(data_root, id)
+        "remove" => remove(data_root, args.get(1).ok_or_else(usage)?),
+        "rollback" => rollback(data_root, args.get(1).ok_or_else(usage)?),
+        "keygen" => {
+            let (out, id) = parse_keygen_flags(&args[1..]);
+            sign::keygen(Path::new(&out), &id)
         }
+        "sign" => {
+            let p = args.get(1).ok_or_else(usage)?;
+            let key = flag_value(&args[2..], "--key").ok_or("sign 需要 --key <私钥.json>")?;
+            sign::sign_package(Path::new(p), Path::new(&key))
+        }
+        "trust" => match args.get(1).map(|s| s.as_str()) {
+            Some("import") => {
+                let p = args.get(2).ok_or("trust import 需要公钥文件")?;
+                sign::trust_import(data_root, Path::new(p))
+            }
+            Some("list") => sign::trust_list(data_root),
+            Some("remove") => sign::trust_remove(data_root, args.get(2).ok_or("缺 keyId")?),
+            _ => Err("用法：xshell plugin trust import <pub.json> | list | remove <keyId>".into()),
+        },
         _ => Err(usage()),
     }
 }
 
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_install_flags(args: &[String]) -> (Option<&str>, bool, bool) {
+    let mut app = None;
+    let mut dev = false;
+    let mut allow_downgrade = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--app" => {
+                app = args.get(i + 1).map(|s| s.as_str());
+                i += 2;
+            }
+            "--dev" => {
+                dev = true;
+                i += 1;
+            }
+            "--allow-downgrade" => {
+                allow_downgrade = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (app, dev, allow_downgrade)
+}
+
+fn parse_keygen_flags(args: &[String]) -> (String, String) {
+    let out = flag_value(args, "--out").unwrap_or_else(|| ".".to_string());
+    let id = flag_value(args, "--id").unwrap_or_else(|| "local".to_string());
+    (out, id)
+}
+
 fn usage() -> String {
-    "用法：\n  xshell plugin verify <包.xplugin>\n  xshell plugin install <包.xplugin> [--app <app_id>]\n  xshell plugin list\n  xshell plugin remove <id>".into()
+    "用法：\n  xshell plugin verify <包.xplugin>\n  xshell plugin install <包.xplugin> [--app <app_id>] [--dev] [--allow-downgrade]\n  xshell plugin list\n  xshell plugin remove <id>\n  xshell plugin rollback <id>\n  xshell plugin keygen [--id <keyId>] [--out <目录>]\n  xshell plugin sign <包.xplugin> --key <私钥.json>\n  xshell plugin trust import <公钥.json> | list | remove <keyId>".into()
 }
 
 #[cfg(test)]
@@ -417,7 +562,7 @@ mod tests {
         assert!(check_rel_path("../evil.js").is_err());
         assert!(check_rel_path("/abs/main.js").is_err());
         assert!(check_rel_path("a\\b.js").is_err());
-        assert!(check_rel_path("engine.exe").is_err()); // exe 不在 svc/ 下
+        assert!(check_rel_path("engine.exe").is_err());
         assert!(check_rel_path("run.ps1").is_err());
     }
 

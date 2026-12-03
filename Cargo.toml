@@ -53,6 +53,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.3"
 
 [profile.release]
 opt-level = "z"

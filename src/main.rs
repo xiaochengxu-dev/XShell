@@ -27,6 +27,7 @@ mod panel;
 mod paths;
 mod pkg;
 mod service;
+mod sign;
 mod svcinstall;
 mod svcproxy;
 #[cfg(windows)]

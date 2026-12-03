@@ -1,6 +1,6 @@
 # XShell v0.6 · 插件包、发现与签名（与 bridge 0.5 对齐）
 
-> 状态：**P0 已实现（2026-12-03）**，P1/P2 未做。最后核对：2026-12-03。
+> 状态：**P0/P1 已实现（2026-12-03）**，P2（catalog 发现/App 一键装/撤销列表）未做。最后核对：2026-12-03。
 > 上位：`docs/xshell-v0.5-本机服务直连.md`（已实现：声明式 artifact 下载 + svc.localhost 直连）。
 > 本篇只解决上一版没覆盖的三件事：**插件包、签名信任、可发现**。
 
@@ -187,6 +187,25 @@ xshell.exe trust import publisher.crt --yes | list | revoke <keyId>
 | 随包程序 | manifest `svc[].artifact.source:"package"` + `package` + `path`（`svc/<name>.exe`）；`svc_install` 不下载，改为校验该文件 sha256；**仍然一次确认框**（展示路径/哈希/完整命令行） |
 | **共享插件自声明服务** | `<data_root>/plugins/<id>/plugin.json` 的 `service` 块（`{id, artifact:"svc/engine.exe", args, health}`）→ 壳扫到后与 manifest 声明合并（**manifest 优先**），sha256 现场计算写进 approval；文件一变就要重新确认 |
 
-未做（P1/P2）：Ed25519 签名与信任链、catalog 发现、撤销列表、自动更新/回滚、App 内一键安装（`pkg.install` 能力）。
+未做（P2）：catalog 发现、撤销列表（`revoked.keys/packages`）、App 内一键安装（`pkg.install` 能力）、自动更新。
 
-包格式补充：`.exe` 允许出现在 `svc/` 下（随包程序），其余位置一律拒绝；`SIGNATURE` 文件位置预留给 P1，本版忽略。
+包格式补充：`.exe` 允许出现在 `svc/` 下（随包程序），其余位置一律拒绝。
+
+---
+
+## 12. P1 已落地：签名与信任（2026-12-03）
+
+`src/sign.rs`（Ed25519，`ed25519-dalek`）+ `src/pkg.rs` 集成，168 项单测通过。
+
+| 项 | 实现 |
+|---|---|
+| 密钥 | `xshell plugin keygen [--id k] [--out dir]` → `<id>.key.json`（私钥，自己保管）/ `<id>.pub.json`（公钥） |
+| 信任存 | `<data_root>/trust/keys.json`；`plugin trust import <pub.json>` / `list` / `remove <keyId>` |
+| 签名 | `plugin sign <包> --key <私钥>`：把 `keyId` 写进 lock，对 **lock 原始字节**签名，写入 `SIGNATURE`（base64） |
+| 验签 | `verify` / `install` 必验；未签名 → 必须 `--dev`，且**不得 shared** |
+| 回滚 | 安装保留上一版到 `plugins/.prev/<id>/`；`plugin rollback <id>` 一键回退 |
+| 降级闸 | 默认拒绝把已装的新版本换成更旧的版本；确需降级用 `--allow-downgrade` |
+
+实测（真机 CLI）：keygen → trust import → 未签名包被拒 → sign → verify 通过 → install（shared）→ 再装（保留上一版）→ rollback 成功 → 未签名 `--dev` 装 shared 被拒。
+
+**还没有的**：撤销列表（被撤销的 key 现在只能本地 `trust remove`）、root/发布者证书层级（现在是一层 keyId+公钥，够自用与单机多发布者）、catalog 签名。
