@@ -659,6 +659,86 @@ pub fn fetch_bytes(url: &str) -> Option<(Vec<u8>, String)> {
     Some((bytes, ext.to_string()))
 }
 
+/// 共享插件自声明的本机服务（`plugin.json` 的 `service` 块）。
+///
+/// 与 manifest 声明等价，区别只有一个：artifact 来自**包内**（`svc/<name>.exe`），
+/// 由壳在读取时计算 sha256 并写进 approval——文件一变就必须重新确认。
+/// 这样非官方插件不必把自己的程序 id 写进公开的应用 manifest。
+#[derive(Debug, Deserialize)]
+struct RawPluginService {
+    id: Option<String>,
+    name: Option<String>,
+    /// 包内相对路径，必须形如 `svc/<name>.exe`。
+    artifact: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    health: Option<String>,
+}
+
+pub fn parse_plugin_service(
+    plugin_json: &str,
+    package_id: &str,
+    exe_sha256: &str,
+) -> Result<Option<SvcDecl>, String> {
+    let raw: PluginManifestProbe =
+        serde_json::from_str(plugin_json).map_err(|e| format!("plugin.json 不是合法 JSON：{e}"))?;
+    let Some(svc) = raw.service else {
+        return Ok(None);
+    };
+    let id = svc.id.clone().unwrap_or_default();
+    if !valid_svc_id(&id) {
+        return Err(format!("service.id 非法：{id}"));
+    }
+    let path = svc.artifact.clone().unwrap_or_default();
+    if path.contains('\\')
+        || path.contains("..")
+        || path.starts_with('/')
+        || !path.starts_with("svc/")
+        || !path.ends_with(".exe")
+    {
+        return Err(format!("service.artifact 必须是 svc/<name>.exe：{path}"));
+    }
+    if svc.args.is_empty() {
+        return Err(format!("service.{id} 的 args 不能为空"));
+    }
+    let mut has_port = false;
+    for a in &svc.args {
+        if a.is_empty() || a.len() > MAX_SVC_ARG {
+            return Err(format!("service.{id} 的 args 有空项或过长"));
+        }
+        if a.contains("{port}") {
+            has_port = true;
+        }
+        check_placeholders(a).map_err(|e| format!("service.{id} 的 args：{e}"))?;
+    }
+    if !has_port {
+        return Err(format!("service.{id} 的 args 必须包含 {{port}}"));
+    }
+    let health = svc.health.clone().unwrap_or_default();
+    if !valid_health(&health) {
+        return Err(format!("service.{id} 的 health 不合法"));
+    }
+    let name = svc.name.clone().unwrap_or_else(|| id.clone());
+    Ok(Some(SvcDecl {
+        id,
+        name,
+        artifact_url: String::new(),
+        artifact_package: Some(package_id.to_string()),
+        artifact_path: Some(path),
+        artifact_sha256: exe_sha256.to_ascii_lowercase(),
+        artifact_size: None,
+        args: svc.args,
+        health,
+        start_on_open: true,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginManifestProbe {
+    #[serde(default)]
+    service: Option<RawPluginService>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,6 +977,56 @@ mod tests {
             let snapshot = svc_json(&case);
             assert!(
                 parse_declarations(&snapshot, "https://netdisk.xiaochengxu.dev").is_err(),
+                "应拒绝: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_service_block_is_parsed_as_package_artifact() {
+        let js = r#"{"id":"gomusicdl","service":{"id":"gomusicdl-engine","artifact":"svc/engine.exe",
+            "args":["web","-p","{port}","--base-path","/music"],"health":"/music/health"}}"#;
+        let sha = "b".repeat(64);
+        let d = parse_plugin_service(js, "gomusicdl", &sha)
+            .unwrap()
+            .expect("应解析出服务");
+        assert_eq!(d.id, "gomusicdl-engine");
+        assert_eq!(d.artifact_package.as_deref(), Some("gomusicdl"));
+        assert_eq!(d.artifact_path.as_deref(), Some("svc/engine.exe"));
+        assert_eq!(d.artifact_sha256, sha);
+        assert!(d.artifact_url.is_empty());
+    }
+
+    #[test]
+    fn plugin_service_is_optional() {
+        let js = r#"{"id":"x","name":"X"}"#;
+        assert!(
+            parse_plugin_service(js, "x", &"c".repeat(64))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plugin_service_rejects_bad_shapes() {
+        let sha = "d".repeat(64);
+        let cases = [
+            // artifact 不在 svc/ 下
+            r#"{"service":{"id":"e","artifact":"engine.exe","args":["-p","{port}"],"health":"/h"}}"#,
+            // artifact 带 ..
+            r#"{"service":{"id":"e","artifact":"svc/../e.exe","args":["-p","{port}"],"health":"/h"}}"#,
+            // 缺 {port}
+            r#"{"service":{"id":"e","artifact":"svc/e.exe","args":["-p"],"health":"/h"}}"#,
+            // 未知占位符
+            r#"{"service":{"id":"e","artifact":"svc/e.exe","args":["-p","{port}","{home}"],"health":"/h"}}"#,
+            // id 非法
+            r#"{"service":{"id":"E","artifact":"svc/e.exe","args":["-p","{port}"],"health":"/h"}}"#,
+            // health 不以 / 开头
+            r#"{"service":{"id":"e","artifact":"svc/e.exe","args":["-p","{port}"],"health":"h"}}"#,
+        ];
+        for case in cases {
+            assert!(
+                parse_plugin_service(case, "pkg", &sha).is_err(),
                 "应拒绝: {case}"
             );
         }

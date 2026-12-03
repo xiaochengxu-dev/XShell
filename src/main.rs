@@ -2835,8 +2835,50 @@ impl Shell {
             .get_app(app_id)
             .map_err(eio)?
             .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
-        manifest::parse_declarations(&rec.manifest_snapshot, &rec.origin)
-            .map_err(|e| CapError::new("EINVAL", format!("manifest 的 x_shell.svc 非法：{e}")))
+        let mut out = manifest::parse_declarations(&rec.manifest_snapshot, &rec.origin)
+            .map_err(|e| CapError::new("EINVAL", format!("manifest 的 x_shell.svc 非法：{e}")))?;
+        // 共享插件自声明的服务（包内程序）：manifest 优先，同 id 不重复
+        for d in self.shared_plugin_services() {
+            if !out.iter().any(|x| x.id == d.id) {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 扫描 `<data_root>/plugins/*/plugin.json` 里声明的本机服务（artifact 为包内 `svc/*.exe`）。
+    /// 读文件时算一次 sha256 写进声明：文件一变，approval 就不匹配，必须重新确认。
+    fn shared_plugin_services(&self) -> Vec<manifest::SvcDecl> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.core.data_root.plugins_dir()) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let pkg = e.file_name().to_string_lossy().to_string();
+            if !valid_pkg_id(&pkg) || !e.path().is_dir() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path().join("plugin.json")) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(art) = meta
+                .get("service")
+                .and_then(|s| s.get("artifact"))
+                .and_then(|a| a.as_str())
+            else {
+                continue;
+            };
+            let Ok(sha) = svcinstall::file_sha256(&e.path().join(art)) else {
+                continue; // 程序没落位（包不完整）→ 不声明
+            };
+            if let Ok(Some(d)) = manifest::parse_plugin_service(&text, &pkg, &sha) {
+                out.push(d);
+            }
+        }
+        out
     }
 
     fn svc_decl(&self, app_id: &str, id: &str) -> Result<manifest::SvcDecl, CapError> {

@@ -185,6 +185,7 @@ xshell.exe trust import publisher.crt --yes | list | revoke <keyId>
 | 安装 | `xshell plugin install <包> [--app <id>]`：解压到 `tmp/` → 校验 → 原子替换（旧的挪开，失败回滚） |
 | 其它子命令 | `plugin verify` / `plugin list` / `plugin remove`；`XSHELL_DATA_ROOT` 可指定根（测试/脚本用） |
 | 随包程序 | manifest `svc[].artifact.source:"package"` + `package` + `path`（`svc/<name>.exe`）；`svc_install` 不下载，改为校验该文件 sha256；**仍然一次确认框**（展示路径/哈希/完整命令行） |
+| **共享插件自声明服务** | `<data_root>/plugins/<id>/plugin.json` 的 `service` 块（`{id, artifact:"svc/engine.exe", args, health}`）→ 壳扫到后与 manifest 声明合并（**manifest 优先**），sha256 现场计算写进 approval；文件一变就要重新确认 |
 
 未做（P1/P2）：Ed25519 签名与信任链、catalog 发现、撤销列表、自动更新/回滚、App 内一键安装（`pkg.install` 能力）。
 
