@@ -30,3 +30,12 @@ Explorer（含 `Run` 键）给子进程的 CWD 是 `C:\Windows\System32`；从�
 起了个测试引擎进程，目录被占 → 改名失败。杀掉进程 + 清掉残留 `.prev` 后安装成功。
 
 **规则**：调试服务时别把 cwd 指到会被打包/替换的目录；调试完随手 kill。
+
+## 6. 路径断言在 CI 会假红：8.3 短名 vs 长名
+
+单测里 `std::env::temp_dir()` 在本机返回长名，在 GitHub runner 上返回 `C:\Users\RUNNER~1\AppData\Local\Temp`；
+子进程（PowerShell `Get-Location`）报的是长名。直接 `assert_eq!` 字符串 → v0.5.6 首次发布流水线单测假红，
+构建/发布步骤全被跳过。修法：两边都 `fs::canonicalize` 再比。
+
+**规则**：单测里比较任何由「系统给的路径」派生出来的字符串（temp_dir、cwd、exe 路径），先 canonicalize。
+
