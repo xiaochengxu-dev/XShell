@@ -52,7 +52,7 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 | 反例：路径越界 | `fs.read { rel:"../../shell.db" }` | `EINVAL`，且 `shell.db` 未被改动 |
 | 反例：盘符路径 | `fs.read { rel:"C:/Windows/win.ini" }` | `EINVAL` |
 | 反例：未知能力 | `net.request` | `EUNSUPPORTED` |
-| 反例：未授权能力 | 未批准 `fs.dir.request` 时调用它 | `EPERM`，且 `shared/demo` 不被创建 |
+| 反例：未授权能力 | 未批准 `fs.dir.request` 的安装里点「能力门禁」的 `fs.dir.request` 按钮 | `EPERM`，且 `shared/demo` 不被创建；已批准时按钮显示「创建成功（预期）」 |
 | 反例：跨源导航 | 测试台点「跳到另一 origin」 | 导航被取消，页面停留在注册 origin；面板出现安全提示；审计记录 `nav.blocked` |
 | 反例：iframe 注入 | 测试台点「iframe 内桥注入」 | 日志显示「iframe 内无桥」 |
 | 反例：伪造 origin | 在普通浏览器打开 `http://localhost:8787/evil.html`；或若壳未拦截时跨源调用 | 调用被拒（`EPERM` / `EAUTH`） |

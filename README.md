@@ -269,7 +269,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File test-pwa/serve.ps1      # �
 
 - 正向：`sys.info` / `fs.dirs` / 自有目录读写 / 申请 `shared/demo` / Notification；
 - 反例：伪造 `grant_id` → `EPERM`；`../../shell.db` → `EINVAL`；未知能力 → `EUNSUPPORTED`；
-  未授权能力 → `EPERM`；跨源导航 → 被拦截；iframe 内桥注入 → 无桥。
+  未授权能力 → `EPERM`（只在未批准 `fs.dir.request` 的安装里成立，已批准时按预期成功）；
+  跨源导航 → 被拦截；iframe 内桥注入 → 无桥。
+
+改完测试台页面记得把 `sw.js` 的 `CACHE` 名改掉（`xshell-test-v2` → `v3`），否则已安装实例
+会继续用缓存里的旧页，看起来像「改了没生效」。
 
 验收清单与逐条预期见 [docs/verification.md](docs/verification.md)。
 

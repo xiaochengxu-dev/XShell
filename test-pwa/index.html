@@ -62,6 +62,7 @@
   <h2>能力门禁</h2>
   <div class="grid">
     <button data-act="notify">Notification（需 notify 权限）</button>
+    <button data-act="bad.perm">fs.dir.request（未批准时应 EPERM）</button>
   </div>
 
   <h2>申请型共享目录（需 fs.dir.request 权限）</h2>
@@ -76,7 +77,6 @@
     <button data-act="bad.forged_dir" class="danger">伪造 grant_id → EPERM</button>
     <button data-act="bad.escape" class="danger">路径越界 ../../shell.db → EINVAL</button>
     <button data-act="bad.unknown_cap" class="danger">未知能力 net.request → EUNSUPPORTED</button>
-    <button data-act="bad.perm" class="danger">未授权能力探测</button>
     <button data-act="bad.nav" class="danger">跳到另一 origin → 应被拦截</button>
     <button data-act="bad.iframe" class="danger">iframe 内桥注入 → 应无桥</button>
   </div>
@@ -197,12 +197,13 @@
       return (state.shared ? Promise.resolve(state.shared) : call('fs.dir.request', { slug: 'demo', mode: 'rw' })
         .then(function (d) { state.shared = d.grant_id; return d.grant_id; })
       ).then(function (dir) {
-        return call('fs.list', { dir: dir, rel: '' });
+        // rel 省略 = 授权根（契约 §8.4）；显式传 "" 会被判 EINVAL，别写成 rel: ''。
+        return call('fs.list', { dir: dir });
       }).then(function (d) { line('l-ok', JSON.stringify(d, null, 2)); });
     },
 
     'bad.forged_dir': function () {
-      return expectReject('fs.list', { dir: 'not-a-real-grant-id', rel: '' }, 'EPERM');
+      return expectReject('fs.list', { dir: 'not-a-real-grant-id' }, 'EPERM');
     },
     'bad.escape': function () {
       return ensureOwn().then(function (dir) {
@@ -213,8 +214,27 @@
       return expectReject('net.request', { url: 'https://example.com' }, 'EUNSUPPORTED');
     },
     'bad.perm': function () {
-      // fs.dir.request 若未在安装时批准，应返回 EPERM（已批准则为正常成功，属预期）。
-      return expectReject('fs.dir.request', { slug: 'probe-' + Date.now(), mode: 'rw' }, null);
+      // 这条「反例」只在安装时未批准 fs.dir.request 的壳里成立；已批准时创建成功才是正确行为。
+      // 所以先看 sys.info 的 granted_perms，按当前状态判定预期，避免把正常成功误报成 ✗。
+      title('fs.dir.request（权限门禁探针）');
+      return call('sys.info').then(function (info) {
+        var approved = (info.granted_perms || []).indexOf('fs.dir.request') >= 0;
+        // 固定 slug：重复点只回收同一个授权，不在 fs.dirs 里堆 probe-*。
+        var args = { slug: 'probe-perm', mode: 'rw' };
+        if (!approved) {
+          return call('fs.dir.request', args).then(function (d) {
+            line('l-err', '✗ 未批准却创建成功：' + JSON.stringify(d));
+          }, function (e) {
+            var ok = e.code === 'EPERM';
+            line(ok ? 'l-ok' : 'l-err', (ok ? '✓ 已拒绝' : '△ 被拒但错误码不同') +
+              '  code=' + e.code + ' msg=' + e.message);
+          });
+        }
+        return call('fs.dir.request', args).then(function (d) {
+          line('l-ok', '✓ 已批准，创建成功（预期）：' + JSON.stringify(d));
+          line('l-dim', '该反例只适用于未批准的安装；probe-perm 授权可在面板里撤销');
+        });
+      });
     },
     'notify': function () {
       title('系统通知');
