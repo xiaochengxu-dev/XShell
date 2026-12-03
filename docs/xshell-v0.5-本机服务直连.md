@@ -115,7 +115,13 @@ spec hash = FNV-1a(exe 相对路径 + `\x1f` + args + `\x1e` + health + `\x1f` +
 | `{port}` | 壳 `bind 127.0.0.1:0` 分配（沿用 0.4） |
 | `{appdata}` | `<data_root>/apps/<app_id>/data`（0700，壳创建） |
 | 程序落点 | `<data_root>/apps/<app_id>/svc/<id>/<文件名>` |
+| 子进程工作目录 | `<appdata>/svc/<service id>`（壳创建，**保证可写**） |
 | 端口暴露面 | 仅壳内部；不回给页面、不写日志/审计/配置 |
+
+> **工作目录必须由壳给**：壳自己开机自启（`Run` 键 + `--autostart`）时 CWD 是 `C:\Windows\System32`，
+> 服务若在此建 `data/` 会直接失败退出（`mkdir data: Access is denied`）。所以 `try_start` 统一
+> `current_dir(<appdata>/svc/<id>)`，服务的相对路径写入都落在该目录；**cwd 不进 spec hash**
+> （它是壳派生值，用户没有可确认的语义）。
 
 ---
 

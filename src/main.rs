@@ -3370,6 +3370,7 @@ impl Shell {
             args: decl.args.clone(),
             health: decl.health.clone(),
             artifact_sha256: Some(decl.artifact_sha256.clone()),
+            cwd: None,
         }
     }
 
@@ -3593,6 +3594,8 @@ impl Shell {
                     .replace("{origin}", &origin)
             })
             .collect();
+        // 子进程从可写的 appdata 目录启动；壳自启时 cwd 是 System32，服务写 data/ 会失败。
+        spec.cwd = Some(appdata.join("svc").join(&decl.id));
         let svc = self.svc.clone();
         let proxy = self.proxy.clone();
         let app = app_id.to_string();
@@ -3650,6 +3653,8 @@ impl Shell {
                         .replace("{origin}", &origin)
                 })
                 .collect();
+            // autostart 与 svc.start 用同一个可写 cwd，避免登录自启时落到 System32。
+            spec.cwd = Some(appdata.join("svc").join(&decl.id));
             let svc = self.svc.clone();
             let app = app_id.to_string();
             std::thread::spawn(move || {

@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,6 +44,9 @@ pub struct Spec {
     pub health: String,
     /// 声明里的 artifact sha256：换插件版本必须重新确认。
     pub artifact_sha256: Option<String>,
+    /// 子进程工作目录。壳自启时 cwd 是 System32，服务在 cwd 下建 `data/` 会直接失败；
+    /// 由调用方给一个可写目录（通常是 `<appdata>/svc/<id>`）。
+    pub cwd: Option<PathBuf>,
 }
 
 impl Spec {
@@ -194,6 +198,13 @@ impl Supervisor {
     fn try_start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
         let port = pick_port()?;
         let mut cmd = Command::new(&spec.exe);
+        // 壳自启时工作目录是 System32；服务用相对路径写 data/ 会直接退出。
+        // 先建好可写的 cwd，再让子进程从这里启动。
+        if let Some(dir) = spec.cwd.as_deref() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("创建服务数据目录失败（{}）：{e}", dir.display()))?;
+            cmd.current_dir(dir);
+        }
         cmd.args(substitute(&spec.args, port))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -340,6 +351,7 @@ mod tests {
             args: vec!["web".into(), "-p".into(), "{port}".into()],
             health: "/h".into(),
             artifact_sha256: None,
+            cwd: None,
         };
         let mut b = a.clone();
         b.args[0] = "serve".into();
@@ -459,6 +471,52 @@ while ($true) {
         let _ = std::fs::remove_file(&script);
     }
 
+    /// 子进程必须从 spec.cwd 启动：壳自启时的 System32 不可写，服务会在 cwd 下建 data/。
+    #[cfg(windows)]
+    #[test]
+    fn start_runs_child_in_spec_cwd() {
+        let dir = std::env::temp_dir().join(format!("xshell-svc-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("cwd.txt");
+        let script = dir.join("stub.ps1");
+        std::fs::write(
+            &script,
+            r#"
+param([int]$Port, [string]$Out)
+(Get-Location).Path | Set-Content -Encoding ASCII -Path $Out
+$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+$l.Start()
+while ($true) {
+  $c = $l.AcceptTcpClient()
+  $s = $c.GetStream()
+  $b = New-Object byte[] 1024
+  [void]$s.Read($b, 0, 1024)
+  $r = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+  $s.Write($r, 0, $r.Length)
+  $s.Close()
+  $c.Close()
+}
+"#,
+        )
+        .unwrap();
+        let mut spec = service_spec(&script, "cwd");
+        spec.args.push(out.to_string_lossy().to_string());
+        spec.cwd = Some(dir.clone());
+        let sup = Supervisor::new();
+        sup.start("app-cwd", &spec).expect("start with cwd");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let got = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            got.trim()
+                .eq_ignore_ascii_case(dir.to_string_lossy().as_ref()),
+            "child cwd was {got}, want {}",
+            dir.display()
+        );
+        sup.stop("app-cwd", "cwd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(windows)]
     fn service_spec(script: &std::path::Path, id: &str) -> Spec {
         Spec {
@@ -474,6 +532,7 @@ while ($true) {
             ],
             health: "/health".into(),
             artifact_sha256: None,
+            cwd: None,
         }
     }
 }
