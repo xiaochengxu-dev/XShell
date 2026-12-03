@@ -90,6 +90,17 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 - 审计日志（`<DataRoot>/audit/shell-YYYYMMDD.jsonl`）
 - 开机自启（设计文档 §17.2-3）：托盘 / 面板「开机自动启动」开关，只写 `HKCU\...\Run`
 
+**v0.4 – v0.5.3（已实现，细节以各文档为准）**：
+
+| 能力 | 状态 | 真源 |
+|---|---|---|
+| 应用扩展 `svc.*`（壳只做开关 + 转发） | ✅ 0.4 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
+| 本机服务直连（bridge 0.5：`svc.localhost` 页面可达 + 声明式安装） | ✅ 0.5 | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
+| 定时 manifest 更新检查 + 面板「应用扩展」 | ✅ 0.4.1 | [docs/verification.md](docs/verification.md) §15 |
+| 插件包 `.xplugin`、Ed25519 签名、撤销列表、`pkg.*`、插件目录 | ✅ 0.5（P0–P2） | [docs/插件开发指南.md](docs/插件开发指南.md)、[docs/xshell-v0.6-插件包与签名设计.md](docs/xshell-v0.6-插件包与签名设计.md) |
+| 壳自更新（检查 / 下载校验 / 确认重启 / `.old` 回滚） | ✅ 0.5.1–0.5.2 | [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) |
+| 深链 `xshell://` 一键在线安装（站点按钮 → 面板预填 → 审批） | ✅ 0.5.3 | [docs/xshell-深链与在线安装.md](docs/xshell-深链与在线安装.md) |
+
 ---
 
 ## 架构
@@ -361,6 +372,9 @@ python ..\xshell-test\tools\serve-dl.py 8788
 - **深链协议 `xshell://`**：每次启动会幂等写入 `HKCU\Software\Classes\xshell`（免管理员），
   卸载 = 删掉这个键；若该协议已被别的程序占用，壳**不会**覆盖（启动日志会给提示），
   站点上的按钮此时退化为「复制安装地址」。深链只预填安装页，权限仍要用户逐项批准。
+  注册表指向**当前在跑的那个 exe**：换了构建（例如临时跑 `target\release` 的开发构建）它会跟着改，
+  启动一次正式版即自愈。
+- **自更新只从 0.5.1 起有**：0.4.1 / 0.5.0 没有更新客户端，那些用户只能手动下载新版。
 - **无代码签名**：公开的 exe 未做 Authenticode 签名，首次运行会看到 SmartScreen「未知发布者」提示；
   发布资产提供 `SHA256SUMS.txt`（LF，`sha256sum -c SHA256SUMS.txt` 可直接校验）。
 - **第三方许可清单**：`THIRD-PARTY-NOTICES.txt` 由 `tools/third-party-notices.ps1` 在发布时生成，

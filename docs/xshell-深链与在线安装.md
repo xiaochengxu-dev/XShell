@@ -1,6 +1,6 @@
 # XShell 深链与在线安装（`xshell://`）· 计划与设计
 
-> 状态：**已实现（未发版，2026-12-03）**｜代码：`src/protocol.rs` + `src/ipc.rs` + `main.rs`/`panel.rs` 接线；
+> 状态：**已实现并发布（v0.5.3，2026-12-03）**｜代码：`src/protocol.rs` + `src/ipc.rs` + `main.rs`/`panel.rs` 接线；
 > 站点侧：`www/tools/gen-app-pages.py`、`www/assets/{detail,site}.js`、`www/tools/check-catalog-manifest.py`。
 > 读者：壳侧实现者、站点（www）维护者、评审者。
 > 关联：`docs/xshell-自更新设计.md`（`latest.json`，已实现）、站点仓 `xiaochengxu-dev/www` 的
@@ -14,7 +14,7 @@
 |---|---|---|
 | 没有自更新 | **已有**：`latest.json` + sha256 + `.old` 回滚 | `src/update.rs`、`docs/xshell-自更新设计.md` |
 | 没有商店 | **应用目录已上线**：`www.xiaochengxu.dev/catalog.json` + 详情页 + 复制安装地址 | `www/catalog.json`、`www/tools/gen-app-pages.py` |
-| 没有深链 | **仍然没有** | `origin/main` 全仓无协议注册；第二实例弹「已在运行」后退出 |
+| 没有深链 | 当时确实没有（第二实例弹「已在运行」后退出）→ **本版本补齐**（见 §8，v0.5.3 已发布） | `src/protocol.rs` / `src/ipc.rs` |
 
 所以本计划只做**剩下那一件**：把站点上的「复制地址 → 切到壳 → 粘贴」压成「点一下就装」。
 其余（目录、版本、商店）明确不做，理由见 §1。
@@ -231,5 +231,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 浏览器只会把 `xshell://…` 当搜索词（两个浏览器表现一致）。
 
 **真机验收**：见 [verification.md](verification.md) §17（自动断言 + 10 条手动场景 + 注册表核对）。
+
+**发布（2026-12-03）**：`v0.5.3` → Release → 香港同步；线上 `latest.json` = 0.5.3、
+`/xshell.exe` 302 → `/dl/xshell-0.5.3.exe`（4,515,328 B）。已实测：注册表写入、
+浏览器唤起（Chrome/Edge 都会先问一次）、第二实例管道转交（审计里
+`install.deeplink` 与 `install.fetch` 同毫秒落地）。剩余手动场景（去重 / 限流 / 被占用不覆盖等）
+按 §17.2 逐条走一遍即可。
 
 **本次未做**：版本号未动（发版时统一升）；已装应用点安装 → 直接打开；`xshell://app/<id>` 应用内深链。

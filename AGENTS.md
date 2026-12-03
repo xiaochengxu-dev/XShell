@@ -43,3 +43,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
   `powershell -NoProfile -ExecutionPolicy Bypass -File`。
 - `target/`、`.screenshots/`、`.trae-html-share-packages/` 已在 `.gitignore`，别硬加进来。
 - 改了能力边界（新增权限、新出口）**先改契约文档再改代码**——壳和应用的兼容性靠那份契约，不靠实现。
+- **深链 `xshell://` 只预填、不安装**：协议入口把 URL 交给面板安装页，权限审批一步都不能省。
+  `HKCU\Software\Classes\xshell` 由每次启动幂等写入（在取单实例锁**之前**，第二实例也会自愈）；
+  被别的程序占用时不覆盖。
+- **单测不要碰真实管道**：`ipc` 的测试必须用 `xshell-invoke-test-<pid>-<n>`，
+  用生产名字会连到本机正在跑的壳（2026-12-03 真撞过：测试 URL 被真壳当外部链接处理掉）。
+- **发布顺序：先 `www`，再 `webhook`**：`projects/www.sh` 第 2 步要跑站点仓的
+  `tools/check-catalog-manifest.py`；webhook 先推、站点仓还没有该脚本，下一次 www 发布会直接 `wh_die`。

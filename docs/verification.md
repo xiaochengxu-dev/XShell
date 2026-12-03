@@ -526,6 +526,11 @@ cargo build --release
 
 前置：壳已启动过一次（`HKCU\Software\Classes\xshell` 被写入），站点已发布含深链按钮的版本。
 
+> **已验证（2026-12-03，v0.5.3 真机）**：#1（注册表写入 + 浏览器唤起 + 面板预填）、
+> #2（已在运行时不重开进程）、#10（预填后拉取失败走安装页错误）。依据：审计里
+> `install.deeplink` 与 `install.fetch` 同毫秒记录；`reg query` 输出与 `--version` 的 0.5.3 一致。
+> 其余条目待逐条走。
+
 | # | 步骤 | 期望 |
 |---|---|---|
 | 1 | 打开 `https://www.xiaochengxu.dev/apps/music-player/`，点「在 XShell 中安装」 | 浏览器询问是否打开 XShell；允许后壳弹出面板、切到安装页、地址已预填并自动拉 manifest |
