@@ -431,13 +431,15 @@ struct Shell {
 
 fn main() {
     // ---- 命令行优先 ----
+    // 上次升级残留：先自愈（从 .old 跑就改回正式名；目标缺失就回滚），再处理 CLI——
+    // 否则「用 .old 启动 + --version」这类场合永远走不到回滚。
+    update::recover();
+
     // `--version` / `--help` 必须在单实例锁与 Data Root 选择之前返回：
     // 否则「只想看一眼版本」会抢锁、甚至弹出「XShell 已在运行」。
     if handle_cli() {
         return;
     }
-    // 上次升级残留：目标缺失则回滚、否则清 .old
-    update::recover();
 
     // 开机拉起（自启项命令行为 `"exe" --autostart`）：全程不弹模态框，
     // 出问题就安静退出，避免登录瞬间被一个「XShell 已在运行」对话框挡住。

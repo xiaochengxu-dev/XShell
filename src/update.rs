@@ -248,16 +248,15 @@ pub fn recover() {
 }
 
 fn recover_at(target: &Path) {
-    let old = target.with_extension("old");
-    // 我们可能正从 .old 跑（上次替换失败）→ 改回去
-    if target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|n| n.ends_with(".old"))
-        .unwrap_or(false)
-    {
+    // 正在从 `.old` 运行（上次替换失败，用户手动点了旧文件）：把自己改回正式名字。
+    if target.extension().and_then(|s| s.to_str()) == Some("old") {
+        let real = target.with_extension("exe");
+        if !real.exists() {
+            let _ = fs::rename(target, &real);
+        }
         return;
     }
+    let old = target.with_extension("old");
     if target.exists() {
         let _ = fs::remove_file(&old);
     } else if old.exists() {
@@ -386,6 +385,13 @@ mod tests {
         fs::write(&old, b"old").unwrap();
         recover_at(&target);
         assert!(target.exists());
+        assert!(!old.exists());
+
+        // 正在从 .old 跑：把自己改回正式名字
+        fs::remove_file(&target).unwrap();
+        fs::write(&old, b"old").unwrap();
+        recover_at(&old);
+        assert!(target.exists(), "从 .old 启动后应改回 xshell.exe");
         assert!(!old.exists());
         let _ = fs::remove_dir_all(&dir);
     }
