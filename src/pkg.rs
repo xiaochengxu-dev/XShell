@@ -545,12 +545,130 @@ pub fn fetch_bytes(url: &str, max: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// 把插件目录打成 `.xplugin`（未签名；随后用 `plugin sign` 签）。
+/// 生成的 `plugin.lock.json` 就是唯一真相：逐文件 sha256 + size。
+pub fn pack(
+    src: &Path,
+    out_dir: &Path,
+    scope: Option<&str>,
+    version: Option<&str>,
+) -> Result<String, String> {
+    let meta_text = fs::read_to_string(src.join("plugin.json"))
+        .map_err(|e| format!("读不到 plugin.json：{e}"))?;
+    let meta: serde_json::Value =
+        serde_json::from_str(&meta_text).map_err(|e| format!("plugin.json 不是合法 JSON：{e}"))?;
+    let id = meta
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("plugin.json 缺 id")?
+        .to_string();
+    if !valid_id(&id) {
+        return Err(format!("id 不合法：{id}"));
+    }
+    let ver = version
+        .map(|s| s.to_string())
+        .or_else(|| {
+            meta.get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or("plugin.json 缺 version（或用 --version 指定）")?;
+    let api = meta.get("api").and_then(|v| v.as_u64()).unwrap_or(1);
+    if api != 1 {
+        return Err(format!("api 必须是 1（当前 {api}）"));
+    }
+    let scope_s = scope.unwrap_or("app").to_string();
+    if scope_s != "app" && scope_s != "shared" {
+        return Err(format!("scope 只能是 app / shared：{scope_s}"));
+    }
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+        for e in fs::read_dir(dir).map_err(|e| format!("读目录失败：{e}"))? {
+            let e = e.map_err(|e| e.to_string())?;
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, out)?;
+                continue;
+            }
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|_| "路径解析失败".to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            check_rel_path(&rel)?;
+            let data = fs::read(&p).map_err(|e| format!("读 {rel} 失败：{e}"))?;
+            out.push((rel, data));
+        }
+        Ok(())
+    }
+    walk(src, src, &mut files)?;
+    if files.len() > MAX_FILES {
+        return Err(format!("文件数超过上限 {}", MAX_FILES));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    if !names.contains(&"plugin.json") || !names.contains(&"main.js") {
+        return Err("插件目录必须包含 plugin.json 与 main.js".into());
+    }
+
+    let lock = serde_json::json!({
+        "format": 1,
+        "id": id,
+        "version": ver,
+        "scope": scope_s,
+        "api": 1,
+        "files": files.iter().map(|(rel, data)| serde_json::json!({
+            "path": rel,
+            "sha256": sha256_hex(data),
+            "size": data.len(),
+        })).collect::<Vec<_>>(),
+    });
+    let lock_text = serde_json::to_string_pretty(&lock).map_err(|e| e.to_string())? + "\n";
+
+    fs::create_dir_all(out_dir).map_err(|e| format!("建输出目录失败：{e}"))?;
+    let out = out_dir.join(format!(
+        "{id}-{}.xplugin",
+        lock["version"].as_str().unwrap_or("0")
+    ));
+    let f = fs::File::create(&out).map_err(|e| format!("建包失败：{e}"))?;
+    let mut zw = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file("plugin.lock.json", opts)
+        .map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut zw, lock_text.as_bytes()).map_err(|e| e.to_string())?;
+    for (rel, data) in &files {
+        zw.start_file(rel.as_str(), opts)
+            .map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut zw, data).map_err(|e| e.to_string())?;
+    }
+    zw.finish().map_err(|e| format!("收尾失败：{e}"))?;
+
+    Ok(format!(
+        "已打包：{}\n  id      {id}\n  version {}\n  scope   {scope_s}\n  文件    {} 个，共 {} 字节\n\n下一步：\n  xshell plugin sign \"{}\" --key <私钥.json>\n  xshell plugin verify \"{}\"",
+        out.display(),
+        lock["version"].as_str().unwrap_or("?"),
+        files.len(),
+        files.iter().map(|f| f.1.len()).sum::<usize>(),
+        out.display(),
+        out.display()
+    ))
+}
+
 /// CLI 入口：`xshell plugin <子命令> ...`
 pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         return Err(usage());
     };
     match cmd {
+        "pack" => {
+            let src = Path::new(args.get(1).ok_or_else(usage)?);
+            let out = flag_value(&args[2..], "--out").unwrap_or_else(|| "dist".to_string());
+            let scope = flag_value(&args[2..], "--scope");
+            let version = flag_value(&args[2..], "--version");
+            pack(src, Path::new(&out), scope.as_deref(), version.as_deref())
+        }
         "verify" => {
             let p = args.get(1).ok_or_else(usage)?;
             verify(Path::new(p), data_root)
