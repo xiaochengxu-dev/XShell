@@ -457,6 +457,46 @@ pub fn remove(data_root: &Path, id: &str) -> Result<String, String> {
     Ok(format!("已移除共享插件 {id}（{}）", dir.display()))
 }
 
+/// 把 `url`（https）下载到 `dest`，带体积上限与超时。供 `pkg.install` 用。
+pub fn fetch_to(url: &str, dest: &Path) -> Result<(), String> {
+    let u = url::Url::parse(url).map_err(|e| format!("URL 非法：{e}"))?;
+    if u.scheme() != "https" {
+        return Err("只接受 https 的包地址".into());
+    }
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(std::time::Duration::from_secs(180)))
+            .user_agent(concat!("XShell/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    );
+    let res = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("下载失败：{e}"))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    let mut out = fs::File::create(dest).map_err(|e| format!("写临时文件失败：{e}"))?;
+    let mut reader = res.into_body().into_reader();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读响应失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_PKG_BYTES {
+            let _ = fs::remove_file(dest);
+            return Err(format!("包超过 {} MiB 上限", MAX_PKG_BYTES / 1024 / 1024));
+        }
+        std::io::Write::write_all(&mut out, &buf[..n]).map_err(|e| format!("写文件失败：{e}"))?;
+    }
+    Ok(())
+}
+
 /// CLI 入口：`xshell plugin <子命令> ...`
 pub fn cli(args: &[String], data_root: &Path) -> Result<String, String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {

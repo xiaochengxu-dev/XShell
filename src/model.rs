@@ -61,6 +61,10 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
         "pkg.read",
         "只读访问壳统一落位的共享插件（<data_root>/plugins/<id>/ 下的清单与代码；写盘与校验只由壳做）",
     ),
+    (
+        "pkg.install",
+        "从 https 链接安装经过签名的插件包（壳负责下载、验签、sha256 与原子落位；默认不启用）",
+    ),
 ];
 
 /// 一个能力描述：名称、引入的桥版本、所需权限（`None` 表示会话内即可用）。
@@ -273,6 +277,11 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.5",
         perm: Some("pkg.read"),
     },
+    CapDescriptor {
+        name: "pkg.install",
+        since: "0.5",
+        perm: Some("pkg.install"),
+    },
 ];
 
 /// 一个权限族：面板「权限详情」按域分组展示用的标签。
@@ -333,7 +342,7 @@ pub fn family_of(perm: &str) -> &'static str {
         "hotkey.global" => "input",
         "kv" | "notify" | "clipboard" => "system",
         "svc.local" => "svc",
-        "pkg.read" => "plugin",
+        "pkg.read" | "pkg.install" => "plugin",
         _ => FAMILY_OTHER,
     }
 }

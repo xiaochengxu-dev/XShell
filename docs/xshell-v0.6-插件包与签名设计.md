@@ -209,3 +209,38 @@ xshell.exe trust import publisher.crt --yes | list | revoke <keyId>
 实测（真机 CLI）：keygen → trust import → 未签名包被拒 → sign → verify 通过 → install（shared）→ 再装（保留上一版）→ rollback 成功 → 未签名 `--dev` 装 shared 被拒。
 
 **还没有的**：撤销列表（被撤销的 key 现在只能本地 `trust remove`）、root/发布者证书层级（现在是一层 keyId+公钥，够自用与单机多发布者）、catalog 签名。
+
+---
+
+## 13. P2 已落地：`pkg.install`（应用内一键装）
+
+应用不再需要弹出命令行让用户自己跑 `xshell plugin <…>`：
+
+```jsonc
+// 页面 → 壳
+host.call("pkg.install", { url: "https://…/foo.xplugin" })
+// 壳 → 页面（异步回包）
+{ "installed": true, "message": "已安装 foo v1.2.0（shared）…" }
+```
+
+约束（都在壳侧强制，应用绕不过去）：
+
+| 约束 | 说明 |
+|---|---|
+| 权限 | 需要 manifest 声明并获批 `pkg.install`（「插件」权限族） |
+| 只收 https | `http://` 直接 `EINVAL` |
+| 体积 | ≤ 64 MiB（边下边数） |
+| 必须验签 | 复用 P1 的签名校验；未知 keyId → 拒绝 |
+| 不改用户意图 | 只安装、**不启用**；启用仍要用户在应用里点，`svc.install` 仍单独确认 |
+| 审计 | `pkg.install` 记录成功/失败与错误码 |
+
+应用侧配套（music-player）：设置 →「音源」顶部有「插件市场」：`发现插件`（拉 catalog，按 `apps`/origin 过滤）
+与 `从链接安装`（粘贴 `.xplugin` 的 https 地址）。catalog 条目形如：
+
+```jsonc
+{ "plugins": [{ "id": "x", "name": "X", "version": "1.0.0", "scope": "shared",
+  "apps": { "any": true },           // 或 { "origins": ["https://music-player.xiaochengxu.dev"] }
+  "package": { "url": "https://…/x-1.0.0.xplugin", "sha256": "…", "size": 1234 } }] }
+```
+
+还缺的（下一步）：catalog 自身签名、撤销列表、安装后自动跳到「启用」引导。

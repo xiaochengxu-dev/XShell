@@ -172,6 +172,13 @@ enum UserEvent {
         call_id: String,
         result: Box<Result<Value, CapError>>,
     },
+    /// 插件包安装完成（P2 `pkg.install` 的异步回包）。
+    PkgInstalled {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        result: Box<Result<Value, CapError>>,
+    },
     /// 全局快捷键触发（R10）：`id` 是 `RegisterHotKey` 的 id。
     Hotkey(i32),
     /// `net.fetch` 完成（v0.3）。
@@ -950,6 +957,12 @@ impl Shell {
                 call_id,
                 result,
             } => self.on_svc_started(&app_id, &window_key, &call_id, *result),
+            UserEvent::PkgInstalled {
+                app_id,
+                window_key,
+                call_id,
+                result,
+            } => self.on_pkg_installed(&app_id, &window_key, &call_id, *result),
             UserEvent::Hotkey(id) => self.on_hotkey(id),
             UserEvent::NetFetched {
                 app_id,
@@ -2559,6 +2572,7 @@ impl Shell {
             "svc.forget" => self.svc_forget(app_id, args).map(Some),
             "pkg.list" => self.pkg_list(app_id).map(Some),
             "pkg.read" => self.pkg_read(app_id, args).map(Some),
+            "pkg.install" => self.pkg_install(app_id, window_key, args, call_id),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -3223,6 +3237,66 @@ impl Shell {
                 .record("svc.start", Some(app_id), json!({ "ok": true })),
             Err(e) => self.core.audit.record(
                 "svc.start",
+                Some(app_id),
+                json!({ "ok": false, "code": e.code, "message": e.msg }),
+            ),
+        }
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    /// `pkg.install`：从 https 链接下载插件包 → 验签/校验 → 原子落位（默认不启用）。
+    fn pkg_install(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        self.core.check_perm(app_id, "pkg.install")?;
+        let url = str_arg(args, "url")?;
+        if !url.starts_with("https://") {
+            return Err(CapError::new("EINVAL", "只接受 https 的包地址"));
+        }
+        let data_root = self.core.data_root.root.clone();
+        let app_data = self.core.data_root.app_data_dir(app_id);
+        let proxy = self.proxy.clone();
+        let th_app = app_id.to_string();
+        let th_key = window_key.to_string();
+        let th_call = call_id.to_string();
+        std::thread::spawn(move || {
+            let tmp = data_root
+                .join("tmp")
+                .join(format!("pkg-fetch-{}.xplugin", std::process::id()));
+            let result = pkg::fetch_to(&url, &tmp)
+                .and_then(|()| pkg::install(&tmp, &data_root, Some(&app_data), false, false))
+                .map(|msg| json!({ "installed": true, "message": msg }))
+                .map_err(|e| CapError::new("EIO", e));
+            let _ = std::fs::remove_file(&tmp);
+            let _ = proxy.send_event(UserEvent::PkgInstalled {
+                app_id: th_app,
+                window_key: th_key,
+                call_id: th_call,
+                result: Box::new(result),
+            });
+        });
+        Ok(None)
+    }
+
+    fn on_pkg_installed(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        result: Result<Value, CapError>,
+    ) {
+        match &result {
+            Ok(v) => self.core.audit.record(
+                "pkg.install",
+                Some(app_id),
+                json!({ "ok": true, "message": v.get("message") }),
+            ),
+            Err(e) => self.core.audit.record(
+                "pkg.install",
                 Some(app_id),
                 json!({ "ok": false, "code": e.code, "message": e.msg }),
             ),
@@ -5649,6 +5723,7 @@ fn is_shell_cap(cap: &str) -> bool {
             | "svc.list"
             | "pkg.list"
             | "pkg.read"
+            | "pkg.install"
     )
 }
 
@@ -5976,6 +6051,7 @@ mod tests {
             "svc.list",
             "pkg.list",
             "pkg.read",
+            "pkg.install",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }
