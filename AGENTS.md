@@ -50,3 +50,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
   用生产名字会连到本机正在跑的壳（2026-12-03 真撞过：测试 URL 被真壳当外部链接处理掉）。
 - **发布顺序：先 `www`，再 `webhook`**：`projects/www.sh` 第 2 步要跑站点仓的
   `tools/check-catalog-manifest.py`；webhook 先推、站点仓还没有该脚本，下一次 www 发布会直接 `wh_die`。
+- **图标只有一份源**：`src/icon.rs`（几何 + 配色 + 单测）。改图标 = 改它 →
+  `cargo run --example gen_icon` 重出 `assets/xshell.ico` 与 `assets/xshell-{192,256,512,maskable-512}.png`
+  + `xshell.svg` → 再把 PNG/SVG 拷到 `xshell-web/assets/` 与 `xshell-test/site/`（那边把 manifest 的 `?v=`
+  递增，否则已装应用不换图标）。面板页头 / 关于页品牌标都由 `panel_html()` 注入 `icon::svg_markup()`，
+  不要手抄第二份 SVG。口径跟着「匣」家族走：32 网格 / 圆角 7 / 底 `#FF7A45` / 墨 `#14161A` / 笔画 3.2 / 满画布。
+- **一个 tag 只发一次**：发布流水线在发布前比对已发布资产的 sha，同 tag 换字节会被拒。
+  2026-12-04 踩过：Actions 降级时删 tag 重推，恢复后两次事件各构建一遍（exe 内嵌构建时间），
+  同一版本出了两个哈希；处置与教训见 `gits/20261204-release-guard/`。
