@@ -140,7 +140,7 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 | `src/bridge.rs` | 注入脚本（主框架判据、不可写入口）与信封解析 |
 | `src/panel.rs` | 壳本地页：应用网格、安装审批、更新审批、权限详情、主题 / 拖拽改尺寸 |
 | `src/layout.rs` | 面板摆放（四边任务栏 / 工作区收敛 / 拖拽改尺寸）与无边框客户区修正 |
-| `src/icon.rs` | 程序内绘制的托盘 / 品牌图标（圆角蓝底 + `>_`，超采样抗锯齿） |
+| `src/icon.rs` | 程序内绘制的托盘 / 品牌图标（圆角品牌橙底 + 深墨 `>_`，超采样抗锯齿；ico / 站点 PNG / 面板 SVG 都从这里出） |
 | `src/manifest.rs` | manifest 拉取/解析（含 `<link rel="manifest">` 发现）、版本门槛、体积上限 |
 | `src/db.rs` | SQLite 持久层（含级联删除） |
 | `src/paths.rs` | Data Root / 配置目录布局 |
@@ -255,7 +255,8 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe   # exe 资
 - **自适应摆放**：读取托盘所在显示器的工作区与任务栏所在边（上 / 下 / 左 / 右），
   面板始终贴任务栏内侧弹出，并收敛到工作区内；自动隐藏任务栏时按「离托盘最近的屏幕边」判断。
   高 DPI、窄屏下会按可用空间收缩，内容区滚动。
-- **图标**：圆角蓝底 + 白色终端提示符 `>_`（不再用字母 X，避免被误读为关闭 / 错误）。
+- **图标**：圆角品牌橙底 `#FF7A45` + 深墨终端提示符 `>_`（不再用字母 X，避免被误读为关闭 / 错误），
+  与「匣」家族（墨匣 / 音匣 / 云匣 / XUI）同一套几何（32 网格、圆角 7、笔画 3.2、满画布）。
 - **可调整大小**：拖面板上 / 下 / 左 / 右边缘或四角改尺寸；贴任务栏的一侧作为锚定边，
   松开后尺寸写入 `config.json`。默认 400×580（逻辑像素），最小 320×360，也可在
   「更多 → 面板尺寸」选择紧凑 / 标准 / 宽敞。
@@ -309,6 +310,8 @@ python ..\xshell-test\tools\serve-dl.py 8788
    `cargo test --locked --all-targets`；
 3. `git tag v0.5.2` → `git push --tags`；
    （打 tag 前先退出正在运行的 XShell：`target/release/xshell.exe` 被占用时构建会拒绝覆盖）
+   **一个 tag 只能发一次**：重跑同一 tag 会被发布门禁拒掉（exe 内嵌构建时间，两次构建哈希不同，
+   见 `docs/xshell-自更新设计.md` §10–§11 与 2026-12-04 的 `gits/20261204-release-guard`）。
 4. `.github/workflows/release.yml`（**只有 tag 才发版**）：tag 与 `Cargo.toml` 版本一致 →
    格式 / clippy / 单测 → 构建 → 资源门禁（图标 / 版本信息 / 清单 / ProductVersion）→
    `--version` 自检（版本 + commit + bridge + repo）→ `SHA256SUMS.txt`（LF + 无 BOM，

@@ -114,6 +114,41 @@ jobs:
         shell: pwsh
         run: ./tools/third-party-notices.ps1 -OutFile target/release/THIRD-PARTY-NOTICES.txt -Strict
 
+      # 同一个 tag 只能对应一份字节。
+      # 2026-12-04 真事：Actions 降级期间 tag 的两次 push 事件都积压了，恢复后各跑一遍；
+      # exe 里嵌了构建时间，两次构建哈希不同，后一次把前一次覆盖，站点与 GitHub 各持一份。
+      # 这里在发布前挡掉：已发布且字节不同就失败，把「重发」变成显式发新 tag。
+      - name: 防重复发布（同一 tag 只允许同一份字节）
+        id: guard
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $local = ((Get-Content target/release/SHA256SUMS.txt -Raw).Trim() -split '\s+')[-1]
+          $json = gh release view $tag -R '${{ github.repository }}' --json assets 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            # 404 = 还没发过，正常往下走；其它错误不能当成「没有」去覆盖发布。
+            if ("$json" -match 'release not found|Not Found|HTTP 404') {
+              Write-Host "Release $tag 尚不存在，正常发布。"
+              "skip=false" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+            throw "查询已有 Release 失败：$json"
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'published'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download $tag -R '${{ github.repository }}' -D $dir -p SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw "下载已发布资产的 SHA256SUMS.txt 失败。" }
+          $published = ((Get-Content (Join-Path $dir 'SHA256SUMS.txt') -Raw).Trim() -split '\s+')[-1]
+          if ($published -eq $local) {
+            Write-Host "该 tag 已发布同一份字节（$local），本次重复事件跳过上传。"
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            throw "tag $tag 已发布 $published，本次构建是 $local。同一个版本不允许出现两份字节——请发新 tag（或先把构建做成可复现的）。"
+          }
+
       # 手动 dispatch：只在分支上留产物，方便先验证「构建 + 门禁」这一段。
       - name: 上传产物（手动 dispatch 用，不发版）
         if: github.ref_type != 'tag'
@@ -129,7 +164,7 @@ jobs:
           retention-days: 14
 
       - name: 发布到 GitHub Releases
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && steps.guard.outputs.skip != 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5（node24）
         with:
           name: XShell ${{ github.ref_name }}
