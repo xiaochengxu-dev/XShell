@@ -38,6 +38,8 @@ pub fn rgba(size: u32) -> Vec<u8> {
 }
 
 /// 同上的 maskable 变体：不切圆角（平台自己裁），图形仍在 40% 安全圈内。
+/// 只有 `examples/gen_icon.rs` 用它出站点图，不进 exe 资源，所以 bin 里是死代码。
+#[allow(dead_code)]
 pub fn rgba_maskable(size: u32) -> Vec<u8> {
     render(size, false)
 }
