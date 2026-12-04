@@ -36,6 +36,10 @@ tag v0.5.8 → GitHub Release(v0.5.8) → webhook(release 事件) → 香港同�
   `gen_icon` 重跑产物字节不变。
 - 线上：Release 资产 sha = 站点 `latest.json` sha；三站图标已核到同一字节
   （xshell-test `icon-512=5BFAF632680B`、`icon-192=DADB5B4568CB`，www/plugins `icon=1D00FC193E12`）。
+- **回下载复核**：从站点拉 `/dl/xshell-0.5.8.exe`（4,503,040B，sha `f774cdc4…` 与 `SHA256SUMS` /
+  `latest.json` 三处一致）；用 `[System.Drawing.Icon]::ExtractAssociatedIcon()` 取它的 32×32 图标，
+  底色像素 `(255,122,69)` = `#FF7A45`、图形是深墨 `>_` —— 用户装到的那份安装包确实带新图标，
+  不只是仓库里的 `.ico` 换了。
 
 ## 注意
 
