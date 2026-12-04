@@ -55,6 +55,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
   + `xshell.svg` → 再把 PNG/SVG 拷到 `xshell-web/assets/` 与 `xshell-test/site/`（那边把 manifest 的 `?v=`
   递增，否则已装应用不换图标）。面板页头 / 关于页品牌标都由 `panel_html()` 注入 `icon::svg_markup()`，
   不要手抄第二份 SVG。口径跟着「匣」家族走：32 网格 / 圆角 7 / 底 `#FF7A45` / 墨 `#14161A` / 笔画 3.2 / 满画布。
+  **`svg_markup()` 必须带 `xmlns`**：导出的 `xshell.svg` 在测试台是当独立图片用的（`<img src>`、
+  manifest icons），没有命名空间就是破图——内联进 HTML 时看不出问题，单测专门守着这一条。
 - **一个 tag 只发一次**：发布流水线在发布前比对已发布资产的 sha，同 tag 换字节会被拒。
   2026-12-04 踩过：Actions 降级时删 tag 重推，恢复后两次事件各构建一遍（exe 内嵌构建时间），
   同一版本出了两个哈希；处置与教训见 `gits/20261204-release-guard/`。

@@ -49,7 +49,11 @@ pub fn tray_icon(size: u32) -> tray_icon::Icon {
     tray_icon::Icon::from_rgba(rgba(size), size, size).expect("内嵌图标参数恒定合法")
 }
 
-/// 32 网格的品牌标 SVG（面板页头用）。与栅格图标共用同一组常量，不手抄第二份。
+/// 32 网格的品牌标 SVG（面板页头 / 关于页用）。与栅格图标共用同一组常量，不手抄第二份。
+///
+/// `xmlns` 不能省：这份 SVG 会被当成**独立文件**用（`xshell-test/site/icon.svg` 由
+/// `<img src>` 加载、也进 manifest 的 icons）。内联进 HTML 时有没有它都行，但独立 SVG
+/// 文档没有命名空间就解析成「未知元素」，浏览器显示成破图（2026-12-04 测试台踩过）。
 pub fn svg_markup() -> String {
     let (ax, ay) = CHEVRON[0];
     let (bx, by) = CHEVRON[1];
@@ -58,7 +62,7 @@ pub fn svg_markup() -> String {
     let (ex, ey) = UNDERLINE[1];
     format!(
         concat!(
-            r#"<svg viewBox="0 0 32 32" aria-hidden="true">"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" aria-hidden="true">"#,
             r#"<rect width="32" height="32" rx="{radius}" fill="rgb({r},{g},{b})"/>"#,
             r#"<g fill="none" stroke="rgb({ir},{ig},{ib})" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">"#,
             r#"<path d="M{ax} {ay} L{bx} {by} L{cx} {cy}"/>"#,
@@ -279,5 +283,11 @@ mod tests {
         assert!(svg.contains("rx=\"7\""), "SVG 圆角应与栅格一致");
         assert!(svg.contains("rgb(255,122,69)"), "SVG 底色应为品牌橙");
         assert!(svg.contains("M8 10.4"), "SVG 提示符应来自同一组常量");
+        // 独立 SVG 文件（测试台 `<img src>` / manifest icons）没有命名空间会被当成未知元素，
+        // 浏览器直接显示破图。
+        assert!(
+            svg.contains(r#"xmlns="http://www.w3.org/2000/svg""#),
+            "SVG 必须带 xmlns，否则作为图片文件加载会显示成破图"
+        );
     }
 }

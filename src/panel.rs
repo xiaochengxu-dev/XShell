@@ -1760,7 +1760,7 @@ mod tests {
     fn panel_html_has_brand_logo_inlined() {
         let html = panel_html();
         assert!(
-            html.contains("<svg viewBox=\"0 0 32 32\""),
+            html.contains("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\""),
             "页头品牌标应已内联"
         );
         assert!(!html.contains("<!--brand-logo-->"), "占位符不应残留");
