@@ -84,7 +84,7 @@ jobs:
           if ($out -notmatch 'repo\s+https://github\.com/') { throw "版本输出缺少 repo：$out" }
 
       - name: 上传 exe
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0（node24）
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v6.0.0（node24）
         with:
           name: xshell-exe
           path: target/release/xshell.exe
