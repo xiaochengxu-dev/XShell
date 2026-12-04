@@ -35,7 +35,7 @@ jobs:
       XSHELL_CLI_NO_DIALOG: '1'
     steps:
       - name: 检出代码
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0（node24）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.0.0（node24）
 
       # 可复现构建：`built`（--version / VERSIONINFO / 关于页）取「该提交的时间」而不是 CI 的 now()，
       # 配合 build.rs 的 msvc `/Brepro`（PE 头不写链接时间戳），同一提交重跑得到同一份字节——
