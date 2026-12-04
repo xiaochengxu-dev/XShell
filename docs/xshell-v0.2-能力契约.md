@@ -57,7 +57,7 @@ v0.1 的 9 个能力（`sys.info` / `fs.dirs` / `fs.list` / `fs.read` / `fs.writ
 | `music` 自定义协议 | （随 `media_id`） | P1 | Range/206/HEAD 的字节通道，**不走桥** |
 | `win.create` / `win.set` / `win.close` / `win.list` | `win.overlay` | P2 | 同 app 的第二个窗口（桌面歌词） |
 | `ev.publish` | 基线（`window.render`） | P2 | 壳 → 该 app 全部窗口的事件广播 |
-| `win.chrome` | `window.frameless` | P2+ | 主窗口 `minimize` / `toggle_maximize` / `restore` / `hide_to_tray` / `close` / `start_drag` / `start_resize` / `set_size`（无边框自绘标题栏、「迷你播放器=应用窗口本身」用；非契约原文，2026-12-01 增补） |
+| `win.chrome` | `window.frameless` | P2+ | 主窗口 `minimize` / `toggle_maximize` / `restore` / `state`（只读，返回当前 `maximized`） / `hide_to_tray` / `close` / `start_drag` / `start_resize` / `set_size`（无边框自绘标题栏、「迷你播放器=应用窗口本身」用；非契约原文，2026-12-01 增补；`state` 与 `win.state` 2026-12-04 增补） |
 | `hotkey.bind` / `hotkey.list` / `hotkey.unbind` | `hotkey.global` | P2 | 系统级快捷键 → 以 `ev` 事件投递 |
 
 ---
@@ -657,7 +657,7 @@ call("hotkey.unbind", { binding_id }) → { ok: true }
 | §12 上限 | 8 个/App（超出 `ETOOLARGE`） | 按契约 |
 | §10 面板命令 | 实际命令：`apps.perms`（含 `dirs` 绝对路径 / `hotkeys` / `windows`）、`apps.check_dir`、`win.list`、`win.control`、`apps.hotkeys`、`apps.bind_hotkey`、`apps.unbind_hotkey`、`apps.set_hotkey_enabled` | 契约 §10 的意图不变，名字以此为准 |
 | §12 壳保留键 | `Ctrl+Alt+L` = 切换所有浮层穿透（`SHELL_SAFETY_ID=0x0001`，不占 App 配额） | 逃生舱 |
-| **新增** `win.chrome` | 主窗口 `minimize` / `toggle_maximize` / `restore` / `hide_to_tray` / `close` / `start_drag` / `start_resize`（8 方向）/ `set_size`（`width`+`height` 逻辑像素，可选 `anchor:"east"` 保右边缘；改完夹进当前显示器并写回 `window_prefs`）；权限 `window.frameless`；只接受 `window_key="main"` | 无边框窗口的自绘标题栏、边缘 resize、以及「迷你播放器就是应用窗口」需要按档位改整窗尺寸；JS 无法最小化/改原生窗口尺寸。主窗最小内尺寸下调到 320×240 才装得下 360×560 的迷你档位（2026-12-01 增补） |
+| **新增** `win.chrome` | 主窗口 `minimize` / `toggle_maximize` / `restore` / `state`（只读） / `hide_to_tray` / `close` / `start_drag` / `start_resize`（8 方向）/ `set_size`（`width`+`height` 逻辑像素，可选 `anchor:"east"` 保右边缘；改完夹进当前显示器并写回 `window_prefs`）；`toggle_maximize` 与 `state` 的返回里带 `maximized`；**系统改最大化**（Win+↑ / 拖到屏幕边缘 / 双击原生标题栏）时壳推 `win.state` 事件 `{maximized: bool}`，页面据此画「最大化 / 还原」；权限 `window.frameless`；只接受 `window_key="main"` | 无边框窗口的自绘标题栏、边缘 resize、以及「迷你播放器就是应用窗口」需要按档位改整窗尺寸；JS 无法最小化/改原生窗口尺寸。主窗最小内尺寸下调到 320×240 才装得下 360×560 的迷你档位（2026-12-01 增补；`state` / `win.state` 2026-12-04 增补，实现见 `src/main.rs` 的 `Resized` 分支与 `toggle_maximize`/`state`） |
 | **新增** 窗口图标 | `open_app` 读安装时缓存的 manifest 图标（PNG）→ `png` 解码 → `tao::window::Icon::from_rgba`；失败回退 exe 图标 | 之前所有 App 共用 exe 图标（README 已知限制） |
 | **新增** 注入字段 | `window.__XSHELL__.chrome = { frameless, window_id, controls }`，页面据此决定是否启用自绘标题栏、控制哪个窗口 | 浮层页需要知道自己的 `window_id` 才能 `win.set` 点击穿透/位置 |
 | §4 R2 `fs.readRange` | `offset` 缺省按 0；`len` 必填且 >0；`offset>=size` 返回 `len:0` | 与契约一致 |
