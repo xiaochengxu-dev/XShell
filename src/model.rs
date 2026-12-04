@@ -55,7 +55,7 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     ),
     (
         "svc.local",
-        "在本机运行该应用声明的扩展程序（由清单声明、你确认后下载并校验 sha256；壳负责启动/停止与转发，端口由壳分配）",
+        "运行该应用的专有插件（带本机进程）：清单声明、你确认后下载并校验 sha256；壳负责启动/停止与转发，端口由壳分配",
     ),
     (
         "pkg.read",
@@ -323,11 +323,11 @@ pub const PERM_FAMILIES: &[PermFamily] = &[
     },
     PermFamily {
         id: "svc",
-        label: "本机扩展",
+        label: "插件（本机进程）",
     },
     PermFamily {
         id: "plugin",
-        label: "插件",
+        label: "插件包",
     },
 ];
 

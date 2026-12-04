@@ -94,9 +94,9 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 
 | 能力 | 状态 | 真源 |
 |---|---|---|
-| 应用扩展 `svc.*`（壳只做开关 + 转发） | ✅ 0.4 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
-| 本机服务直连（bridge 0.5：`svc.localhost` 页面可达 + 声明式安装） | ✅ 0.5 | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
-| 定时 manifest 更新检查 + 面板「应用扩展」 | ✅ 0.4.1 | [docs/verification.md](docs/verification.md) §15 |
+| 插件（带本机进程）`svc.*`（壳只做开关 + 转发） | ✅ 0.4 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
+| 插件直连 `svc.localhost`（bridge 0.5：页面可达 + 声明式安装） | ✅ 0.5 | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
+| 定时 manifest 更新检查 + 面板「插件」 | ✅ 0.4.1 | [docs/verification.md](docs/verification.md) §15 |
 | 插件包 `.xplugin`、Ed25519 签名、撤销列表、`pkg.*`、插件目录 | ✅ 0.5（P0–P2） | [docs/插件开发指南.md](docs/插件开发指南.md)、[docs/xshell-v0.6-插件包与签名设计.md](docs/xshell-v0.6-插件包与签名设计.md) |
 | 壳自更新（检查 / 下载校验 / 确认重启 / `.old` 回滚） | ✅ 0.5.1–0.5.2 | [docs/xshell-自更新设计.md](docs/xshell-自更新设计.md) |
 | 深链 `xshell://` 一键在线安装（站点按钮 → 面板预填 → 审批） | ✅ 0.5.3 | [docs/xshell-深链与在线安装.md](docs/xshell-深链与在线安装.md) |
@@ -356,7 +356,7 @@ python ..\xshell-test\tools\serve-dl.py 8788
 - 离线能力完全依赖站点自身的 Service Worker，壳不落地资源。
 - **更新检查节奏**：启动 5 分钟后一次、之后每 24h 一次（只拉 manifest，不打扰）；需要重新审批时在面板应用图标上打强调色点，
   不会自动弹窗。强制立即检查仍走右键菜单「检查更新」。
-- **本机扩展（`svc.*`）**：面板里只能「停止 / 忘记」；启动权始终在应用手里（只有它带回与用户确认一致的参数 hash 才能拉起）。
+- **插件（带本机进程，`svc.*`）**：面板里只能「停止 / 忘记」；启动权始终在应用手里（只有它带回与用户确认一致的参数 hash 才能拉起）。
 - 远程 PWA 在 WebView2 中的 SW / 存储清理粒度已按每 App 独立分区规避，但未做跨版本回归实测。
 - `sys.*` 仍为占位权限；`net.proxy` 在 v0.3 退役，由 `net.fetch` / `net.download` 取代。
 - 页面自发下载（`<a download>` / blob）在 v0.3 起一律被壳拒绝，应用需改用 `net.download`。

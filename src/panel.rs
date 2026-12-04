@@ -1033,7 +1033,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       html += '<div class="section">浮层窗口（桌面歌词等）</div><div class="card" id="winBox"></div>';
       html += '<div class="section">全局快捷键（关闭应用即失效）</div><div class="card" id="hotkeyBox"></div>';
       html += '<div class="section">网络主机与下载类型</div><div class="card" id="netBox"></div>';
-      html += '<div class="section">应用扩展（本机，端口由壳分配）</div><div class="card" id="svcBox"></div>';
+      html += '<div class="section">插件（本机进程，端口由壳分配）</div><div class="card" id="svcBox"></div>';
       html += '<div class="section">下载（进行中 / 失败；已完成可展开）</div><div class="card" id="dlBox"></div>';
       html += '<div class="section">缓存</div><div class="card" id="cacheBox"></div>';
       html += '<div class="btnrow"><button class="danger" id="revokeAll">一键全部撤销</button></div>';
@@ -1237,7 +1237,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       })(tbtns[q]);
     }
   }
-  /* 应用扩展（v0.4 svc.*）：面板只负责「看状态 / 停止 / 忘记」。
+  /* 插件（带本机进程，v0.4 svc.*）：面板只负责「看状态 / 停止 / 忘记」。
    * 启动权仍只在应用手里——只有它带回来的参数 hash 能跟用户确认过的一致。 */
   function renderServices(r) {
     var box = document.getElementById('svcBox');
@@ -1245,8 +1245,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var appId = r.app.app_id;
     var list = r.services || [];
     if (!list.length) {
-      box.innerHTML = '<div class="pdesc">这个应用没有本机扩展。' +
-        '应用自带扩展时（例如本机缓存/本地引擎），会在这里显示状态。</div>';
+      box.innerHTML = '<div class="pdesc">这个应用没有专有插件。' +
+        '应用声明了插件时（例如存储后端/本机缓存），会在这里显示状态。</div>';
       return;
     }
     var html = '';

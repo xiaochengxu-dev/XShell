@@ -836,7 +836,7 @@ impl Db {
         Ok(())
     }
 
-    /// 面板「应用扩展」用：列出该应用已确认过的扩展（service_id, spec_hash, approved_at）。
+    /// 面板「插件」用：列出该应用已确认过的插件（service_id, spec_hash, approved_at）。
     /// 面板只展示 id 与运行态，**不**展示 spec_hash（参数哈希，属调试信息）。
     pub fn list_svc_approvals(&self, app_id: &str) -> Result<Vec<(String, String, i64)>> {
         let mut stmt = self.conn.prepare(

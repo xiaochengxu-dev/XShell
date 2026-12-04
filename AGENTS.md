@@ -23,8 +23,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 |---|---|
 | 能力契约、权限模型、app 身份 | [docs/xshell-v0.2-能力契约.md](docs/xshell-v0.2-能力契约.md) |
 | 网络出口与文件下载 | [docs/xshell-v0.3-网络出口与文件下载能力设计.md](docs/xshell-v0.3-网络出口与文件下载能力设计.md) |
-| 应用扩展能力 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
-| 本机服务直连（`svc.localhost` 可直连 + 声明式安装） | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
+| 插件（带本机进程）能力 v0.4 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
+| 插件直连 `svc.localhost`（+ 声明式安装）v0.5 | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
 | **写 / 改 / 发插件**（包格式、签名信任、安装回滚、catalog 发布、排错） | [docs/插件开发指南.md](docs/插件开发指南.md) |
 | 插件包与签名的设计取舍（为什么这样、还缺什么） | [docs/xshell-v0.6-插件包与签名设计.md](docs/xshell-v0.6-插件包与签名设计.md) |
 | 整体设计与实施计划 | [docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md) |
