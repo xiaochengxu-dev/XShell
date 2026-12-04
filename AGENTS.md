@@ -57,6 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
   不要手抄第二份 SVG。口径跟着「匣」家族走：32 网格 / 圆角 7 / 底 `#FF7A45` / 墨 `#14161A` / 笔画 3.2 / 满画布。
   **`svg_markup()` 必须带 `xmlns`**：导出的 `xshell.svg` 在测试台是当独立图片用的（`<img src>`、
   manifest icons），没有命名空间就是破图——内联进 HTML 时看不出问题，单测专门守着这一条。
+  口径与居中阈值见 `.github/docs/icon-spec.md`，改完在根仓跑 `node tools/icon-check.mjs`。
 - **一个 tag 只发一次**：发布流水线在发布前比对已发布资产的 sha，同 tag 换字节会被拒。
   2026-12-04 踩过：Actions 降级时删 tag 重推，恢复后两次事件各构建一遍（exe 内嵌构建时间），
   同一版本出了两个哈希；处置与教训见 `gits/20261204-release-guard/`。
