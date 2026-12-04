@@ -60,7 +60,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   header { flex:none; padding:10px 12px 9px; border-bottom:1px solid var(--line-soft); }
   .hdrow { display:flex; align-items:center; gap:8px; min-height:32px; }
   .brand { display:flex; align-items:center; gap:9px; flex:1; min-width:0; }
-  .logo { width:22px; height:22px; border-radius:6px; flex:none; }
+  .logo { width:22px; height:22px; flex:none; display:block; }
+  .logo svg { width:100%; height:100%; display:block; }
+  .about-logo { width:44px; height:44px; flex:none; display:block; }
+  .about-logo svg { width:100%; height:100%; display:block; }
   .brandname { font-size:14px; font-weight:600; letter-spacing:.2px; }
   .hdactions { display:flex; align-items:center; gap:2px; flex:none; }
   .iconbtn {
@@ -257,17 +260,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   <header id="hd">
     <div class="hdrow" id="listHead">
       <div class="brand">
-        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
-          <defs>
-            <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0" stop-color="#407DF7"/><stop offset="1" stop-color="#1D4AD6"/>
-            </linearGradient>
-          </defs>
-          <rect x="1.4" y="1.4" width="29.2" height="29.2" rx="8" fill="url(#brandGrad)"/>
-          <path d="M9.2 10.8 L15.2 16 L9.2 21.2" fill="none" stroke="#fff" stroke-width="3.2"
-                stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M17.8 21.2 L22.8 21.2" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
-        </svg>
+        <span class="logo"><!--brand-logo--></span>
         <span class="brandname">XShell</span>
       </div>
       <div class="hdactions">
@@ -447,16 +440,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
 
   // ---------- 关于 ----------
-  // 品牌标记与页头 logo、src/icon.rs、exe 图标同一份设计稿（圆角 + 白色终端提示符）。
-  var BRAND_SVG =
-    '<svg viewBox="0 0 32 32" aria-hidden="true" style="width:44px;height:44px;flex:none">' +
-    '<defs><linearGradient id="aboutGrad" x1="0" y1="0" x2="1" y2="1">' +
-    '<stop offset="0" stop-color="#407DF7"/><stop offset="1" stop-color="#1D4AD6"/></linearGradient></defs>' +
-    '<rect x="1.4" y="1.4" width="29.2" height="29.2" rx="8" fill="url(#aboutGrad)"/>' +
-    '<path d="M9.2 10.8 L15.2 16 L9.2 21.2" fill="none" stroke="#fff" stroke-width="3.2" ' +
-    'stroke-linecap="round" stroke-linejoin="round"/>' +
-    '<path d="M17.8 21.2 L22.8 21.2" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>' +
-    '</svg>';
+  // 品牌标与页头 logo、托盘 / exe 图标同一份设计稿（`src/icon.rs` 单源，见 `panel_html()`）。
+  var BRAND_SVG = '<!--about-logo-->';
 
   function aboutRow(k, v) {
     var text = (v === undefined || v === null || v === '') ? '—' : String(v);
@@ -1754,3 +1739,35 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 </script>
 </body>
 </html>"##;
+
+/// 面板 HTML 的可用形态：把品牌标占位换成 `src/icon.rs` 产出的那一份。
+///
+/// 页头 logo、关于页、托盘图标、exe 图标是**同一个设计的四个出口**；手抄第二份 SVG 迟早和
+/// `src/icon.rs` 漂移，所以这里只留占位符，几何 / 配色全部来自图标模块。
+pub fn panel_html() -> String {
+    let svg = crate::icon::svg_markup();
+    PANEL_HTML.replace("<!--brand-logo-->", &svg).replace(
+        "<!--about-logo-->",
+        &format!(r#"<span class="about-logo">{svg}</span>"#),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_html_has_brand_logo_inlined() {
+        let html = panel_html();
+        assert!(
+            html.contains("<svg viewBox=\"0 0 32 32\""),
+            "页头品牌标应已内联"
+        );
+        assert!(!html.contains("<!--brand-logo-->"), "占位符不应残留");
+        assert!(!html.contains("<!--about-logo-->"), "关于页占位符不应残留");
+        assert!(
+            html.contains("class=\"about-logo\""),
+            "关于页品牌标应已内联"
+        );
+    }
+}

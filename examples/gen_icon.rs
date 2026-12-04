@@ -1,11 +1,15 @@
-//! 把 `src/icon.rs` 的程序内图标渲染成 `assets/xshell.ico`（9 个尺寸，供 exe 资源使用）。
+//! 把 `src/icon.rs` 的程序内图标渲染成 `assets/xshell.ico`（9 个尺寸，供 exe 资源使用），
+//! 外加产品页 / 测试台 / manifest 用的 PNG 栅格与 SVG。
 //!
 //! 为什么生成而不是手画一张：图标设计以几何参数固定在 `src/icon.rs`，并由单测守着
-//! （圆角透明 / 品牌蓝 / 白色 `>_` / 不像字母 X）。手画一张图等于把设计复制一份，
-//! 改一次设计要改两处、必然漂移。所以 .ico 由同一份代码渲染后入库，
-//! `build.rs` 只负责把它编进 exe 资源。
+//! （圆角透明 / 品牌橙 / 深墨 `>_` / 不像字母 X）。手画一张图等于把设计复制一份，
+//! 改一次设计要改两处、必然漂移。所以 .ico / PNG / SVG 全部由同一份代码渲染后入库，
+//! `build.rs` 只负责把 .ico 编进 exe 资源。
 //!
 //! 运行：`cargo run --example gen_icon`（只有改了 `src/icon.rs` 才需要重跑并提交产物）。
+//! 产物分发（两处拷贝，文件名不同而已）：`xshell-web/assets/xshell-{256,512}.png`、
+//! `xshell-test/site/icon-{192,256,512}.png` + `icon.svg`（改完记得在那边把 manifest 的
+//! `?v=` 递增，否则已装应用不会触发换图标）。
 //!
 //! 编码策略：小尺寸用 BMP（所有 Windows 版本、所有 shell 路径都稳），128/256 用 PNG
 //! （压缩后每张几 KB；全用 BMP 的话光 256 一个就是 263 KB）。
@@ -63,6 +67,24 @@ fn main() -> std::io::Result<()> {
         ico.len(),
         detail.join("  ")
     );
+
+    // 栅格 / SVG：产品页、测试台、manifest 用的那几张，也从同一份几何出。
+    for size in [192u32, 256, 512] {
+        let out = out_dir.join(format!("xshell-{size}.png"));
+        fs::write(&out, encode_png(size, &icon::rgba(size)))?;
+        println!(
+            "写入 {}（{} 字节）",
+            out.display(),
+            fs::metadata(&out)?.len()
+        );
+    }
+    let maskable = out_dir.join("xshell-maskable-512.png");
+    fs::write(&maskable, encode_png(512, &icon::rgba_maskable(512)))?;
+    println!("写入 {}（maskable）", maskable.display());
+    let svg = out_dir.join("xshell.svg");
+    fs::write(&svg, icon::svg_markup())?;
+    println!("写入 {}（panel / 测试台共用同一组常量）", svg.display());
+
     Ok(())
 }
 

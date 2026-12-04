@@ -1011,7 +1011,7 @@ impl Shell {
         let mut ctx = WebContext::new(Some(core.data_root.shell_webview_dir()));
         let ipc_proxy = proxy.clone();
         let webview = WebViewBuilder::new_with_web_context(&mut ctx)
-            .with_html(panel::PANEL_HTML)
+            .with_html(panel::panel_html())
             .with_initialization_script(bridge::shell_host_js())
             .with_theme(theme_to_web(panel_pref.theme))
             .with_browser_accelerator_keys(false)

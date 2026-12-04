@@ -3,29 +3,89 @@
 //! 设计意图：用一个「圆角方 + 终端提示符 `>_`」表达 *shell*，
 //! 而不是字母 X —— 字母 X 在系统里几乎等同于「关闭 / 错误」，容易误读。
 //!
+//! 口径与「匣」家族（墨匣 / 音匣 / 云匣 / XUI）一致：32 网格、圆角 7、
+//! 单一实色底 `#FF7A45`、深墨 `#14161A` 单色图形、笔画 3.2 + 圆头端点、
+//! 满画布（不留透明外边距）。壳靠 wordmark 区分，不靠另起一套图标材质。
+//!
+//! 这里是**唯一视觉源**：`assets/xshell.ico`、产品页 / 测试台用的 PNG、
+//! 以及面板页头的内联 SVG 都由本文件同一组常量产出
+//! （`cargo run --example gen_icon`、`svg_markup()`）。
+//!
 //! 几何按 32×32 设计稿描述，渲染时用 4× 超采样再降采样，保证 16/24/32 px 下边缘平滑。
 
 const DESIGN: f32 = 32.0;
 /// 超采样倍数：每个输出像素取 4×4 个样本。
 const SS: u32 = 4;
 
-/// 圆角方背景（设计稿坐标）。
-const BG_X0: f32 = 1.4;
-const BG_Y0: f32 = 1.4;
-const BG_X1: f32 = 30.6;
-const BG_Y1: f32 = 30.6;
-const BG_RADIUS: f32 = 8.0;
+/// 家族底色（品牌橙）与墨色。
+const BG: [u8; 3] = [0xFF, 0x7A, 0x45];
+const INK: [u8; 3] = [0x14, 0x16, 0x1A];
 
-/// 品牌渐变（上浅下深）。
-const BG_TOP: [u8; 3] = [0x40, 0x7D, 0xF7];
-const BG_BOTTOM: [u8; 3] = [0x1D, 0x4A, 0xD6];
+/// 圆角：家族口径 7/32（同墨匣 / 音匣 / 云匣 / XUI）。
+const BG_RADIUS: f32 = 7.0;
 
-/// 终端提示符笔画宽度（设计稿单位）。
+/// 终端提示符笔画宽度（设计稿单位）；家族主笔画同为 3.2。
 const STROKE: f32 = 3.2;
+
+/// `>`：三段折线，圆头 + 圆角折点。
+const CHEVRON: [(f32, f32); 3] = [(8.0, 10.4), (15.6, 16.0), (8.0, 21.6)];
+/// `_`：与 `>` 右下对齐的一段横线。
+const UNDERLINE: [(f32, f32); 2] = [(18.4, 21.6), (24.6, 21.6)];
 
 /// 渲染指定边长的 RGBA 图标（长度 = size * size * 4）。
 pub fn rgba(size: u32) -> Vec<u8> {
-    let size = size.clamp(8, 256);
+    render(size, true)
+}
+
+/// 同上的 maskable 变体：不切圆角（平台自己裁），图形仍在 40% 安全圈内。
+pub fn rgba_maskable(size: u32) -> Vec<u8> {
+    render(size, false)
+}
+
+/// 构造可直接交给 `tray-icon` 的图标。
+pub fn tray_icon(size: u32) -> tray_icon::Icon {
+    tray_icon::Icon::from_rgba(rgba(size), size, size).expect("内嵌图标参数恒定合法")
+}
+
+/// 32 网格的品牌标 SVG（面板页头用）。与栅格图标共用同一组常量，不手抄第二份。
+pub fn svg_markup() -> String {
+    let (ax, ay) = CHEVRON[0];
+    let (bx, by) = CHEVRON[1];
+    let (cx, cy) = CHEVRON[2];
+    let (dx, dy) = UNDERLINE[0];
+    let (ex, ey) = UNDERLINE[1];
+    format!(
+        concat!(
+            r#"<svg viewBox="0 0 32 32" aria-hidden="true">"#,
+            r#"<rect width="32" height="32" rx="{radius}" fill="rgb({r},{g},{b})"/>"#,
+            r#"<g fill="none" stroke="rgb({ir},{ig},{ib})" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">"#,
+            r#"<path d="M{ax} {ay} L{bx} {by} L{cx} {cy}"/>"#,
+            r#"<path d="M{dx} {dy} L{ex} {ey}"/>"#,
+            r#"</g></svg>"#,
+        ),
+        radius = BG_RADIUS,
+        r = BG[0],
+        g = BG[1],
+        b = BG[2],
+        ir = INK[0],
+        ig = INK[1],
+        ib = INK[2],
+        stroke = STROKE,
+        ax = ax,
+        ay = ay,
+        bx = bx,
+        by = by,
+        cx = cx,
+        cy = cy,
+        dx = dx,
+        dy = dy,
+        ex = ex,
+        ey = ey,
+    )
+}
+
+fn render(size: u32, rounded: bool) -> Vec<u8> {
+    let size = size.clamp(8, 512);
     let hi = size * SS;
     let scale = hi as f32 / DESIGN;
     let mut big = vec![0u8; (hi * hi * 4) as usize];
@@ -34,7 +94,7 @@ pub fn rgba(size: u32) -> Vec<u8> {
         for x in 0..hi {
             let px = (x as f32 + 0.5) / scale;
             let py = (y as f32 + 0.5) / scale;
-            if let Some((r, g, b)) = sample(px, py) {
+            if let Some((r, g, b)) = sample(px, py, rounded) {
                 let i = ((y * hi + x) * 4) as usize;
                 big[i] = r;
                 big[i + 1] = g;
@@ -47,69 +107,29 @@ pub fn rgba(size: u32) -> Vec<u8> {
     downsample(&big, hi, size)
 }
 
-/// 构造可直接交给 `tray-icon` 的图标。
-pub fn tray_icon(size: u32) -> tray_icon::Icon {
-    tray_icon::Icon::from_rgba(rgba(size), size, size).expect("内嵌图标参数恒定合法")
-}
-
 /// 返回设计稿坐标 `(px, py)` 处的颜色；透明像素返回 `None`。
-fn sample(px: f32, py: f32) -> Option<(u8, u8, u8)> {
-    if rounded_rect_sdf(px, py, BG_X0, BG_Y0, BG_X1, BG_Y1, BG_RADIUS) >= 0.0 {
+fn sample(px: f32, py: f32, rounded: bool) -> Option<(u8, u8, u8)> {
+    if rounded && rounded_rect_sdf(px, py, 0.0, 0.0, DESIGN, DESIGN, BG_RADIUS) >= 0.0 {
         return None;
     }
 
-    // 对角渐变 + 左上角柔光，避免纯色块显得死板。
-    let t = ((px / DESIGN) * 0.55 + (py / DESIGN) * 0.45).clamp(0.0, 1.0);
-    let mut c = [
-        lerp_u8(BG_TOP[0], BG_BOTTOM[0], t),
-        lerp_u8(BG_TOP[1], BG_BOTTOM[1], t),
-        lerp_u8(BG_TOP[2], BG_BOTTOM[2], t),
-    ];
-    let glow = {
-        let dx = px - 8.0;
-        let dy = py - 6.0;
-        (1.0 - (dx * dx + dy * dy).sqrt() / 30.0).clamp(0.0, 1.0) * 0.20
-    };
-    lighten(&mut c, glow);
-
-    // 内侧 1px 顶部高光：只在图标上半部出现，像一块玻璃盖。
-    let inner = rounded_rect_sdf(
-        px,
-        py,
-        BG_X0 + 0.9,
-        BG_Y0 + 0.9,
-        BG_X1 - 0.9,
-        BG_Y1 - 0.9,
-        BG_RADIUS - 0.9,
-    );
-    if (-1.0..0.0).contains(&inner) && py < DESIGN * 0.5 {
-        lighten(&mut c, 0.14);
+    if glyph_distance(px, py) <= STROKE / 2.0 {
+        return Some((INK[0], INK[1], INK[2]));
     }
 
-    // 终端提示符：`>` + `_`。
-    let half = STROKE / 2.0;
-    let d = segment_distance(px, py, 9.2, 10.8, 15.2, 16.0)
-        .min(segment_distance(px, py, 15.2, 16.0, 9.2, 21.2))
-        .min(segment_distance(px, py, 17.8, 21.2, 22.8, 21.2));
-    if d <= half {
-        return Some((0xFF, 0xFF, 0xFF));
-    }
-
-    Some((c[0], c[1], c[2]))
+    Some((BG[0], BG[1], BG[2]))
 }
 
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8
-}
-
-fn lighten(c: &mut [u8; 3], amount: f32) {
-    for v in c.iter_mut() {
-        *v = (*v as f32 + (255.0 - *v as f32) * amount)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-    }
+/// 提示符 `>_` 到设计稿坐标的距离（圆头笔画 = 到线段的距离）。
+fn glyph_distance(px: f32, py: f32) -> f32 {
+    let (ax, ay) = CHEVRON[0];
+    let (bx, by) = CHEVRON[1];
+    let (cx, cy) = CHEVRON[2];
+    let (dx, dy) = UNDERLINE[0];
+    let (ex, ey) = UNDERLINE[1];
+    segment_distance(px, py, ax, ay, bx, by)
+        .min(segment_distance(px, py, bx, by, cx, cy))
+        .min(segment_distance(px, py, dx, dy, ex, ey))
 }
 
 /// 圆角矩形的有符号距离（< 0 在内部）。
@@ -186,26 +206,33 @@ mod tests {
         assert_eq!(img.len(), 32 * 32 * 4);
         assert_eq!(pixel(&img, 32, 0, 0).3, 0, "左上角应透明");
         assert_eq!(pixel(&img, 32, 31, 31).3, 0, "右下角应透明");
-        assert_eq!(pixel(&img, 32, 16, 2).3, 255, "上边缘内应不透明");
+        assert_eq!(
+            pixel(&img, 32, 16, 2).3,
+            255,
+            "上边缘内应不透明（满画布，不留外边距）"
+        );
         assert_eq!(pixel(&img, 32, 4, 4).3, 255, "圆角内应不透明");
     }
 
     #[test]
-    fn icon_is_blue_with_white_prompt() {
+    fn icon_is_brand_orange_with_ink_prompt() {
         let img = rgba(32);
 
-        // 背景（左侧空白处）应偏蓝。
-        let (r, _g, b, a) = pixel(&img, 32, 6, 16);
+        // 背景（左上角附近空白处）应是品牌橙，不是渐变蓝。
+        let (r, g, b, a) = pixel(&img, 32, 5, 16);
         assert_eq!(a, 255);
-        assert!(b > r + 60, "背景应为品牌蓝，实际 r={r} b={b}");
+        assert!(
+            r > 230 && (100..=150).contains(&g) && b < 110,
+            "背景应为品牌橙 #FF7A45，实际 {r},{g},{b}"
+        );
 
-        // `>` 笔画与 `_` 笔画内部应是纯白（边缘会有抗锯齿过渡，另行验证）。
-        for (x, y) in [(13, 14), (20, 21)] {
+        // `>` 折点与 `_` 笔画内部应是深墨（不透明、近黑）。
+        for (x, y) in [(15, 16), (21, 21)] {
             let (r, g, b, a) = pixel(&img, 32, x, y);
             assert_eq!(a, 255);
             assert!(
-                r > 230 && g > 230 && b > 230,
-                "({x},{y}) 应为白色提示符，实际 {r},{g},{b}"
+                r < 60 && g < 60 && b < 70,
+                "({x},{y}) 应为深墨提示符，实际 {r},{g},{b}"
             );
         }
     }
@@ -213,25 +240,42 @@ mod tests {
     #[test]
     fn icon_does_not_look_like_an_x() {
         // 原图标是两条贯穿圆心的斜线（X）。新图标只在中间画一段 `>_`：
-        // 上方中轴、左下角、右上角都应是背景色，而不是对称的白色交叉。
+        // 上方中轴、左下角、右上角都应是底色，而不是对称的深色交叉。
         let img = rgba(32);
         let top_mid = pixel(&img, 32, 16, 5);
-        assert!(top_mid.2 > top_mid.0, "上半中轴不应出现白色斜线");
+        assert!(top_mid.0 > 200, "上半中轴不应出现笔画");
         let bottom_left = pixel(&img, 32, 6, 25);
-        assert!(bottom_left.0 < 120, "左下不应有白色笔画");
+        assert!(bottom_left.0 > 200, "左下不应有笔画");
         let top_right = pixel(&img, 32, 27, 6);
-        assert!(top_right.0 < 160, "右上不应有白色笔画");
+        assert!(top_right.0 > 200, "右上不应有笔画");
     }
 
     #[test]
     fn eyebrow_size_renders() {
         let img = rgba(16);
         assert_eq!(img.len(), 16 * 16 * 4);
-        // 图标边长 16 时提示符仍有可辨认的白色像素。
-        let white = img
+        // 图标边长 16 时提示符仍有可辨认的墨色像素。
+        let ink = img
             .chunks_exact(4)
-            .filter(|p| p[3] == 255 && p[0] > 230 && p[1] > 230 && p[2] > 230)
+            .filter(|p| p[3] == 255 && p[0] < 80 && p[1] < 80 && p[2] < 90)
             .count();
-        assert!(white >= 6, "16px 图标应有提示符笔画，实际白色像素 {white}");
+        assert!(ink >= 6, "16px 图标应有提示符笔画，实际墨色像素 {ink}");
+    }
+
+    #[test]
+    fn maskable_variant_is_square() {
+        // maskable：平台自己裁形状，不能自带透明圆角。
+        let img = rgba_maskable(32);
+        for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
+            assert_eq!(pixel(&img, 32, x, y).3, 255, "({x},{y}) 应不透明");
+        }
+    }
+
+    #[test]
+    fn svg_markup_shares_the_same_geometry() {
+        let svg = svg_markup();
+        assert!(svg.contains("rx=\"7\""), "SVG 圆角应与栅格一致");
+        assert!(svg.contains("rgb(255,122,69)"), "SVG 底色应为品牌橙");
+        assert!(svg.contains("M8 10.4"), "SVG 提示符应来自同一组常量");
     }
 }
