@@ -7,7 +7,7 @@
 > 上游需求：`D:\xiaochengxu-dev\music-player\docs\XShell-v0.2-能力扩展需求文档.md`（R1–R9 出处）
 > 基线契约：`docs/xshell-v0-设计与实施计划.md` §8.4（bridge 0.1）
 > 测试台已迁至独立仓 `xiaochengxu-dev/xshell-test`（线上 <https://xshell-test.xiaochengxu.dev/>）；
-> 本文出现的 `test-pwa/` 路径均指该仓的 `site/`（页面）与 `tools/`（本地服务）。
+> 本文出现的 `test-pwa/` 是旧名，现指该仓的 `site/`（页面）与 `tools/`（本地服务）。
 
 ---
 
@@ -611,7 +611,7 @@ call("hotkey.unbind", { binding_id }) → { ok: true }
 **回归**
 
 - [ ] `cargo test --all-targets` 全绿（含 `capability.rs` 现有 610 行用例）
-- [ ] `test-pwa/` 正向 + 反例流程与 `docs/verification.md` 一致
+- [ ] `xshell-test` 验收控制台的正向 + 反例流程与 `docs/verification.md` 一致
 - [ ] `cargo fmt --check` / `clippy --all-targets` / release 构建 / `tools/check-exe.ps1` 全绿
 
 ---
@@ -679,4 +679,4 @@ call("hotkey.unbind", { binding_id }) → { ok: true }
 | `src/hotkey.rs`（新） | accelerator 解析/归一化/拒绝集（单测）、`RegisterHotKey`+`MOD_NOREPEAT`、`WM_HOTKEY` 钩子、注册表与冲突检测 |
 | `src/main.rs` | `UserEvent`（`AppIpc{app_id,window_key}` / `DirPicked` / `Hotkey`）、`AppHost` 式多窗口（`overlays`）、能力分发、媒体协议接线、面板命令 |
 | `src/panel.rs` | 外部目录（绝对路径/重新检查/撤销）、浮层控制、快捷键管理、能力区 |
-| `test-pwa/v02.html` + `v02-overlay.html` | R1–R10 手工验收探针 |
+| `xshell-test` 验收控制台（「文件 / 媒体 / 窗口与事件」域）+ `site/v02-overlay.html` | R1–R10 手工验收 |

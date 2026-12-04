@@ -7,7 +7,7 @@
 > 实测：2026-12-01，Windows 11 + WebView2 + `wry 0.57.4` / `ureq 3.5.2`（依赖源码实读）。
 > 隐私：本文不出现任何私有实例地址，一律写 `<你的私有实例>`。
 > 测试台已迁至独立仓 `xiaochengxu-dev/xshell-test`（线上 <https://xshell-test.xiaochengxu.dev/>）；
-> 本文出现的 `test-pwa/` 路径均指该仓的 `site/`（页面）与 `tools/`（本地服务）。
+> 本文出现的 `test-pwa/` 是旧名，现指独立仓 `xshell-test` 的 `site/`（页面）与 `tools/`（本地服务）。
 > `/dl/*` 反例是动态响应，只能在本地跑（`tools/serve-dl.py`），静态线上站没有这些路由。
 
 ---
@@ -601,8 +601,8 @@ App 按 `code` 分支、用 `reason` 提示文案。
 | `src/media.rs` | `mime_for` 扩 image / video / pdf |
 | `src/panel.rs` | 网络主机、下载历史、缓存占用三块；安装审批页展示 hosts |
 | `src/util.rs` | 下载路径的额外字符拒绝（或放在 `net.rs`） |
-| `test-pwa/serve-dl.py`（新） | 测试路由：正常音频 / 重定向 / HTML 伪装 / 短包 / 超大 / 未知长度 / 慢速 |
-| `test-pwa/v03.html`（新） | 手工验收探针（类似 `v02.html`） |
+| `xshell-test/tools/serve-dl.py`（新） | 测试路由：正常音频 / 重定向 / HTML 伪装 / 短包 / 超大 / 未知长度 / 慢速 |
+| `xshell-test` 验收控制台「网络与下载」域 | 手工验收（正例 + 反例逐条断言错误码） |
 | 文档 | 本文件；`docs/verification.md` 增 v0.3 章节 |
 
 依赖：`windows-sys` 加 `Win32_Storage_FileSystem`；`ureq` 无需新 feature（流式读用 `into_reader`）。
@@ -675,14 +675,14 @@ App 按 `code` 分支、用 `reason` 提示文案。
 > **状态**：S0 的关键点已用 `wry`/`ureq` 实读 + 单测覆盖（拒绝 handler、流式 1GB、磁盘余量、硬链接）；
 > P1–P3 代码已落地（`src/net.rs` / `main.rs` / `db.rs` / `panel.rs` / `manifest.rs` / `media.rs`）；
 > 类型审批 / 续传 / 多连接 / 进度快照为 §19 的扩展并已实现。
-> `test-pwa/serve-dl.py` + `v03.html` 已提供手工验收入口；README 未更新。
+> `xshell-test/tools/serve-dl.py` + 验收控制台「网络与下载」域已提供手工验收入口；README 已同步。
 
 | 阶段 | 内容 | 验收 | 工时 |
 |---|---|---|---|
 | **S0 spike** | ① wry 拒绝 handler 真的能挡住 `a[download]` / blob；② `ureq` 流式 1GB 写 `.part` + 空闲超时 + 手动重定向；③ `GetDiskFreeSpaceExW`；④ `hard_link` 原子占位 | 4 条都通，否则先改方案 | 0.5–1 天 |
 | **P1 核心** | `net.policy` + `net.download` + 五段检查 + `downloads` 表 + 审计 + 单测 | §14 安全项全绿 | 3–4 天 |
 | **P2 出网面** | `net.fetch` + `net.hosts.request` + 面板三块 + manifest hosts + `apply_update` 扩围 | 私有源能搜能下；hosts 变更必再审批 | 2–3 天 |
-| **P3 收口** | mime 表扩容 + `test-pwa` 探针/测试服务 + `verification.md` + README | 回归全绿，可发 0.3.0 | 1–2 天 |
+| **P3 收口** | mime 表扩容 + `xshell-test` 验收控制台 / 测试服务 + `verification.md` + README | 回归全绿，可发 0.3.0 | 1–2 天 |
 
 ---
 

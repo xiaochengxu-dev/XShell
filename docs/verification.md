@@ -158,8 +158,9 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe -ExpectedVe
 
 ## 11. v0.2 验收（R1–R10，bridge 0.2）
 
-> 对应 `docs/xshell-v0.2-能力契约.md` §16。执行环境同上；测试台（独立仓 `xshell-test`）含
-> `site/v02.html` + `site/v02-overlay.html`，安装线上测试台时需批准
+> 对应 `docs/xshell-v0.2-能力契约.md` §16。执行环境同上；测试台（独立仓 `xshell-test`）的
+> 验收控制台把 R1–R10 拆到「文件 / 媒体 / 窗口与事件」三个能力域（`site/v02.html` 现在只是重定向，
+> 歌词浮层页仍是 `site/v02-overlay.html`）；安装线上测试台时需批准
 > `fs.dir.external` / `win.overlay` / `hotkey.global`。
 
 ### 11.1 准备
@@ -169,13 +170,13 @@ cargo run                          # 起壳
 ```
 
 安装 `https://xshell-test.xiaochengxu.dev/` → 审批页应出现新增三项权限（`fs.dir.external` / `win.overlay` /
-`hotkey.global`）→ 全部批准 → 打开测试台 → 点「v0.2 探针」。
+`hotkey.global`）→ 全部批准 → 打开测试台 → 侧栏「窗口与事件」（R1 选目录在「文件」、R2/R3 在「媒体」）。
 
 ### 11.2 能力探测（R6）
 
 | 步骤 | 预期 |
 |---|---|
-| 探针页点 `sys.info → caps` | 显示 `bridge=0.2`；`caps` 含 `fs.dir.pick` / `fs.readRange` / `media.open` / `win.create` / `ev.publish` / `hotkey.bind` |
+| 探针页点 `sys.info → caps` | 打开控制台即自动拉取：概览的「壳 / 桥」卡显示 `bridge=0.2`；`caps` 含 `fs.dir.pick` / `fs.readRange` / `media.open` / `win.create` / `ev.publish` / `hotkey.bind` |
 | 老测试台（index.html）原有按钮 | 行为与 v0.1 完全一致（回归） |
 
 ### 11.3 媒体协议 + 定点读（R2 / R3）
@@ -267,11 +268,11 @@ cargo run                                        # 壳
 ```
 
 面板「安装应用」输入 `http://127.0.0.1:8788/`，批准 `net.fetch` / `net.download`（其它权限随意），
-安装后打开应用 → 点顶部「v0.3 探针：打开 v03.html」。
+安装后打开应用 → 侧栏「网络与下载」。
 
 > 用 8788 自己的服务安装，是为了让页面与 `/dl/*` 同源：`net.fetch` / `net.download` 无需再批准主机。
-> 另开 `powershell -NoProfile -ExecutionPolicy Bypass -File ..\xshell-test\tools\serve.ps1` 可测「运行时主机批准」（v03 里请求 `127.0.0.1:8789`）。
-> 线上 <https://xshell-test.xiaochengxu.dev/> 的 v03 页只能看：`/dl/*` 是动态响应，静态站没有。
+> 另开 `powershell -NoProfile -ExecutionPolicy Bypass -File ..\xshell-test\tools\serve.ps1` 可测「运行时主机批准」（网络域里请求 `127.0.0.1:8789`）。
+> 线上 <https://xshell-test.xiaochengxu.dev/> 的下载域只能看：`/dl/*` 是动态响应，静态站没有，控制台会把它们标成「跳过」。
 
 ### 12.2 正向
 
@@ -481,14 +482,14 @@ cargo build --release
 
 ### 16.2 手动场景（真壳）
 
-前置：`xshell-test` 已更新到含 `site/v05.html` 的版本（或直接用网盘产品页做 §16.3）。
+前置：`xshell-test` 已更新到含验收控制台的版本（或直接用网盘产品页做 §16.3）。
 
 | # | 步骤 | 期望 |
 |---|---|---|
 | 1 | 装 `https://xshell-test.xiaochengxu.dev/`，批准 `svc.local` | 权限页出现「插件（本机进程）」一行；拒绝时 `svc.*` 一律 `EPERM` |
-| 2 | 打开 v05.html → `svc.list` | `{ services: [] }`（测试台 manifest 没声明服务） |
-| 3 | 点「svc.install 带 exe」/「svc.start 带 args」 | `EINVAL`（bridge 0.5 不再接受页面传 exe/args/health） |
-| 4 | 点「svc.start 未声明 id」 | `ENOENT`（manifest 里没有这个声明） |
+| 2 | 打开测试台 → 侧栏「插件（本机进程）」→ 跑 `svc.list` | `{ services: [] }`（测试台 manifest 没声明服务） |
+| 3 | 跑「svc.install 带 exe」/「svc.start 带 args」 | `EINVAL`（bridge 0.5 不再接受页面传 exe/args/health） |
+| 4 | 跑「svc.start 未声明 id」 | `ENOENT`（manifest 里没有这个声明） |
 | 5 | 面板 → 应用详情 → 「插件」 | 没有插件时不显示条目；有插件时显示运行状态（沿用 §15 第 7 条） |
 
 ### 16.3 端到端（网盘产品页，必须真壳）
@@ -555,3 +556,37 @@ cargo build --release
 reg query "HKCU\Software\Classes\xshell" /s
 # 期望：默认值 "URL:XShell 安装链接"、URL Protocol = 空、shell\open\command = "<exe>" --url "%1"
 ```
+
+---
+
+## 18. 应用更新交互（单应用进度环 / 批量「更新」页）
+
+> 目标：更新反馈只落在**被选中的那个应用**上。单个检查在磁贴图标上转圈，不插全宽横幅、
+> 不推布局、不切视图；多个应用走独立的「更新」页（Apple App Store 更新页：顶部「全部更新」+
+> 每行独立进度）。契约不变：manifest 新增权限仍然必须逐项审批（§15-3）。
+
+### 18.1 自动化（`cargo test`）
+
+| 断言 | 覆盖点 |
+|---|---|
+| `panel::tests::panel_update_feedback_does_not_shift_layout` | 提示走 `#toasts` 浮层、不再 `main.insertBefore(banner)`；进度环 / 结果徽标 / 页头「更新 N」入口 / `onUpdateQueued` 都在模板里 |
+| `panel::tests::panel_html_has_brand_logo_inlined` | 面板模板仍能被替换品牌标（回归） |
+
+### 18.2 手动场景（真壳）
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| 1 | 右键一个应用 →「检查更新」 | 只有该应用的图标变暗 + 转圈；网格位置、其他磁贴、滚动位置不动；**不出现整条横幅** |
+| 2 | 等回包（权限没变） | 该磁贴短暂显示 ✓ 后复原；底栏上方浮出「「X」已是最新」，列表不跳 |
+| 3 | 回包里新增权限 | 直接进「更新应用」审批页（单应用仍然显式审批）；返回 / Esc 等价「暂不更新」 |
+| 4 | 站点改权限后由后台 24h 检查发现 | 列表不切页；该磁贴出现强调色点、页头出现「更新 N」入口，底部浮层提示 |
+| 5 | 点页头「更新 N」/ 更多 →「全部更新…」 | 进「更新」页：顶栏「全部更新」+ 进度条，每行一个应用（图标 / 名称 / 状态 / 右侧固定槽位） |
+| 6 | 点「全部更新」 | 逐行检查：当前行图标变暗、右侧转圈；顶栏变「停止」并显示 已检查 n / N；行高与按钮槽位不变，页面不上下跳 |
+| 7 | 批量中某应用新增权限 | 该行出现「审阅」，整批停在这里（不抢视图）；其余行保持各自结果；顶栏「N 个应用待确认」 |
+| 8 | 点「审阅」→ 应用更新 | 回「更新」页继续；该行变「已更新 ✓」，顶栏进度继续 |
+| 9 | 点「审阅」→ 暂不更新 | 回「更新」页；该行「暂未更新 / 重试」，批量继续 |
+| 10 | 批量跑完后再点「全部更新」 | 结果重置后重新检查，不会叠出两批 |
+| 11 | 断网时检查 | 该行「检查失败 / 重试」，底部浮层给原因；不阻断其他行；批量照常往下走 |
+| 12 | 有待确认更新时右键另一个应用 →「检查更新」 | 壳只放一份待审批：新的一次回 `onUpdateQueued`（排队，不替换正在确认的那份）；同一应用则从缓存直接进审阅 |
+| 13 | 面板宽度 340 / 400 / 520（紧凑 / 标准 / 宽敞） | 页头入口与更新页行不溢出；正文单行省略，不换行把行撑高 |
+
