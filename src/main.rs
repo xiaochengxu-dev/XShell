@@ -290,6 +290,9 @@ struct AppWindow {
     perms: Arc<RwLock<HashSet<String>>>,
     /// 是否已就导航拦截提示过用户。
     nav_alerted: bool,
+    /// 最近一次已知的最大化状态；`Resized` 里发现变化就推 `win.state`，
+    /// 让无边框页面能把「最大化」图标换成「还原」。
+    maximized: bool,
 }
 
 /// 一个浮层窗口（R4）：桌面歌词这类「第二个窗口」。
@@ -1247,8 +1250,26 @@ impl Shell {
         };
         match event {
             WindowEvent::Resized(size) => {
+                let mut flipped = None;
                 if let Some(a) = self.apps.get_mut(&app_id) {
                     a.size = size;
+                    // 最大化状态也可能被系统改（Win+↑ / 拖到屏幕边缘 / 双击原生标题栏），
+                    // 页面靠自己点按钮是跟不上的：状态变了就把当前值推过去。
+                    let maximized = a.window.is_maximized();
+                    if maximized != a.maximized {
+                        a.maximized = maximized;
+                        flipped = Some(maximized);
+                    }
+                }
+                if let Some(maximized) = flipped {
+                    if let Some(a) = self.apps.get(&app_id) {
+                        let js = bridge::event_js(
+                            "win.state",
+                            &json!({ "maximized": maximized }),
+                            &json!({ "from": "shell" }),
+                        );
+                        let _ = a.webview.evaluate_script(&js);
+                    }
                 }
             }
             WindowEvent::Moved(pos) => {
@@ -1834,7 +1855,7 @@ impl Shell {
                     "downloads": self.downloads_view(&app_id),
                     "cache_bytes": self.cache_usage(&app_id),
                     "running": self.apps.contains_key(&app_id),
-                    // 面板「应用扩展（本机）」：只给 id / 是否确认过 / 是否在跑，**不给端口**
+                    // 面板「插件（本机进程）」：只给 id / 是否确认过 / 是否在跑，**不给端口**
                     "services": self.core.db.list_svc_approvals(&app_id).map_err(ioe)?.iter()
                         .map(|(id, _hash, at)| json!({
                             "id": id,
@@ -3102,6 +3123,8 @@ impl Shell {
             "start_drag" => {
                 let _ = app.window.drag_window();
             }
+            // 只读：无边框页面初始化时问一次，决定画「最大化」还是「还原」图标。
+            "state" => {}
             // 「迷你播放器 = 应用窗口本身」：页面按档位改整窗尺寸（列表展开/收起、迷你 ↔ 完整界面）。
             // anchor:"east" 保持右边缘不动（迷你窗贴屏幕右边时不能往右长出去）。
             "set_size" => {
@@ -3162,7 +3185,12 @@ impl Shell {
                 return Err(CapError::new("EINVAL", format!("未知 action: {other}")));
             }
         }
-        Ok(json!({ "ok": true }))
+        // 最大化相关动作把结果带回去：无边框页面据此画「最大化」还是「还原」。
+        let mut out = json!({ "ok": true });
+        if matches!(action, "toggle_maximize" | "state") {
+            out["maximized"] = json!(app.window.is_maximized());
+        }
+        Ok(out)
     }
 
     // ---------- R1：外部目录 ----------
@@ -3466,11 +3494,11 @@ impl Shell {
                 Err(e) => Err(e),
                 Ok(()) => {
                     let line = format!(
-                        "{}\n\n位置：{}\nSHA256：{}\n\n服务：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。",
+                        "{}\n\n位置：{}\nSHA256：{}\n\n插件：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。",
                         if is_package {
-                            "将运行共享插件包内的程序"
+                            "将运行共享插件包内的程序（带本机进程）"
                         } else {
-                            "将下载并运行本机服务"
+                            "将下载并运行专有插件（带本机进程）"
                         },
                         dest_for_thread.display(),
                         sha_want,
@@ -3479,7 +3507,7 @@ impl Shell {
                         decl_for_thread.args.join(" "),
                     );
                     let ok = rfd::MessageDialog::new()
-                        .set_title("确认安装本机服务")
+                        .set_title("确认安装插件")
                         .set_description(line)
                         .set_buttons(rfd::MessageButtons::YesNo)
                         .show()
@@ -6060,6 +6088,7 @@ impl Shell {
                 pos,
                 perms,
                 nav_alerted: false,
+                maximized: false,
             },
         );
         self.core
