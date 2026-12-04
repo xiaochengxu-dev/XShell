@@ -76,6 +76,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .iconbtn:focus-visible, button:focus-visible, .switch:focus-visible, .tile:focus-visible {
     outline:2px solid var(--accent); outline-offset:1px;
   }
+  /* 有待确认更新时的入口：文字 + 计数，比一个孤立图标好认（图标另有含义）。 */
+  .pill {
+    display:inline-flex; align-items:center; gap:5px; height:28px; padding:0 9px; margin-right:2px;
+    border-radius:14px; border:1px solid var(--line); background:var(--card); color:var(--fg);
+    font:inherit; font-size:12px; cursor:pointer; flex:none;
+  }
+  .pill:hover { background:var(--card-hover); border-color:var(--line-strong); }
+  .pill svg { color:var(--accent); }
+  .pilln {
+    min-width:16px; height:16px; padding:0 4px; border-radius:8px; background:var(--accent);
+    color:var(--accent-ink); font-size:10.5px; line-height:16px; text-align:center; font-weight:600;
+  }
   .subhead { gap:6px; }
   .backbtn { width:28px; height:28px; }
   .subtitle { font-size:14px; font-weight:600; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -137,6 +149,25 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   .tile:hover .dot { box-shadow:0 0 0 2px var(--card); }
   .dot.warn { top:26px; background:var(--accent); }
+  /* 单个应用更新：进度环压在图标上（Apple 主屏同款），不占布局，列表不跳。
+     只用 .ico 的伪元素 + 图片透明度，磁贴的尺寸 / 位置 / 文字都不变。 */
+  .tile .ico img { transition:opacity .15s; }
+  .tile.working .ico img { opacity:.38; }
+  .tile.working .ico::after {
+    content:''; position:absolute; left:50%; top:50%; width:26px; height:26px;
+    margin:-13px 0 0 -13px; border-radius:50%; box-sizing:border-box;
+    border:2.5px solid rgba(255,255,255,.28); border-top-color:#fff; border-right-color:#fff;
+    animation:spin .8s linear infinite; z-index:2;
+  }
+  .tile .ico .resmark {
+    position:absolute; left:50%; top:50%; width:26px; height:26px; margin:-13px 0 0 -13px;
+    border-radius:50%; display:flex; align-items:center; justify-content:center;
+    font:700 15px/1 "Segoe UI",sans-serif; color:#fff; z-index:2;
+    background:rgba(22,24,28,.86); animation:pop .16s ease-out;
+  }
+  .tile .ico .resmark.ok { background:var(--ok); }
+  .tile .ico .resmark.err { background:var(--danger); }
+
 
   .empty { color:var(--dim); text-align:center; padding:34px 12px; line-height:1.8; }
   .empty b { color:var(--fg-2); font-weight:600; }
@@ -204,6 +235,49 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   @keyframes spin { to { transform:rotate(360deg); } }
 
+  /* ---------- 浮层提示（不参与布局：以前插进 main 顶部会把整个网格顶下去） ---------- */
+  #toasts {
+    position:fixed; left:50%; bottom:42px; transform:translateX(-50%); z-index:340;
+    display:flex; flex-direction:column; align-items:center; gap:6px;
+    width:calc(100% - 24px); max-width:440px; pointer-events:none;
+  }
+  .toast {
+    pointer-events:auto; max-width:100%; padding:8px 12px; border-radius:9px;
+    font-size:12px; line-height:1.55; text-align:left;
+    background:var(--menu-bg); color:var(--fg); border:1px solid var(--line);
+    box-shadow:var(--shadow); animation:toastIn .16s ease-out;
+  }
+  .toast.err { background:var(--danger-bg); border-color:var(--danger-line); color:var(--danger); }
+  .toast.out { opacity:0; transform:translateY(6px); transition:opacity .16s, transform .16s; }
+  @keyframes toastIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+
+  /* ---------- 更新页（批量）：行高固定，按钮槽位固定，跑起来页面不跳 ---------- */
+  .updsum { display:flex; align-items:center; gap:12px; }
+  .updsum .grow { flex:1; min-width:0; }
+  .updsum button { min-width:76px; }   /* 「全部更新 / 停止」换字时按钮不变宽，右侧文案不回流 */
+  .updsum .pname { font-weight:600; }
+  .updsum .pdesc { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .updbar { height:3px; border-radius:2px; background:var(--card-active); margin-top:9px; overflow:hidden; }
+  .updbar i { display:block; height:100%; width:0; background:var(--accent); transition:width .2s; }
+  .updlist { padding:2px 12px; }
+  .updrow { display:flex; align-items:center; gap:10px; min-height:58px; padding:8px 0;
+            border-bottom:1px solid var(--line-soft); }
+  .updrow:last-child { border-bottom:none; }
+  .updrow .ico {
+    width:38px; height:38px; border-radius:10px; background:var(--bg-elev); border:1px solid var(--line-soft);
+    display:flex; align-items:center; justify-content:center; overflow:hidden; flex:none; position:relative;
+    font-size:16px; font-weight:600; color:var(--fg-2);
+  }
+  .updrow .ico img { width:100%; height:100%; object-fit:cover; display:block; }
+  .updrow .ico.working img { opacity:.38; }
+  .updrow .okmark { color:var(--ok); font-weight:700; font-size:14px; }
+  .updrow .grow { flex:1; min-width:0; }
+  .updrow .pname { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .updrow .pdesc { font-size:12px; color:var(--dim); overflow:hidden; text-overflow:ellipsis;
+                   white-space:nowrap; margin-top:1px; }
+  .updrow .ctl { width:84px; flex:none; display:flex; justify-content:flex-end; align-items:center; }
+  .updrow .ctl button { padding:4px 12px; font-size:12px; }
+
   /* ---------- 底栏 ---------- */
   footer {
     flex:none; display:flex; align-items:center; gap:8px; padding:7px 14px;
@@ -264,6 +338,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         <span class="brandname">XShell</span>
       </div>
       <div class="hdactions">
+        <button class="pill hidden" id="btnUpdates" title="应用更新" aria-label="应用更新">
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v7.4M4.9 7.3 8 10.4l3.1-3.1M3 13h10" fill="none" stroke="currentColor"
+                  stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>更新</span><span class="pilln" id="updCount">0</span>
+        </button>
         <button class="iconbtn" id="btnInstall" title="安装应用（Ctrl+N）" aria-label="安装应用">
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
@@ -310,6 +391,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     <span class="ver" id="ver"></span>
   </footer>
 </div>
+<div id="toasts" aria-live="polite"></div>
 <div id="grips"></div>
 
 <script>
@@ -319,8 +401,17 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '',
     autostart: false, about: null, dlShowDone: false, showUndecl: {},
     // 安装页在飞的这次 manifest 拉取；回包靠它认领，避免重叠请求串台。
-    fetchReq: ''
+    fetchReq: '',
+    // 更新：单个应用（磁贴上的进度环）与批量（「更新」页）共用同一份状态。
+    checking: {},        // appId -> true：这次检查还没回包
+    manual: {},          // appId -> true：用户主动发起，回包后允许直接进审批页
+    flash: {},           // appId -> 'ok' | 'err'：磁贴上的短暂结果
+    review: {},          // appId -> { manifest, grants }：批量里待审阅的那一份
+    updateFrom: '',      // '' | 'updates'：审批页是从哪个页面进来的
+    batch: null          // { ids, cursor, results, running, paused }
   };
+  // 磁贴结果徽标（✓ / !）的定时器按 appId 存，重渲染不会叠出多个定时器。
+  var flashTimers = {};
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
     return ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[c]; }); };
@@ -381,13 +472,34 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var upd = a.pending_update
       ? '<span class="dot warn" title="有新版本待确认：右键 → 检查更新"></span>'
       : '';
+    // 正在检查 / 刚出结果时只动图标本身：磁贴尺寸、位置、文字都不变（不推列表）。
+    var working = state.checking[a.app_id] ? ' working' : '';
+    var mark = state.flash[a.app_id] === 'ok'
+      ? '<span class="resmark ok" aria-hidden="true">✓</span>'
+      : state.flash[a.app_id] === 'err'
+        ? '<span class="resmark err" aria-hidden="true">!</span>'
+        : '';
     // 磁贴显示 manifest 的 short_name（没有就用全名）；全名留在 title 里。
     var label = a.label || a.name;
-    return '<button class="tile" type="button" data-id="' + esc(a.app_id) + '" title="' +
+    return '<button class="tile' + working + '" type="button" data-id="' + esc(a.app_id) + '" title="' +
              esc(a.name) + '\n' + esc(a.origin) + '">' +
-             dot + upd + '<span class="ico">' + ico + '</span>' +
+             dot + upd + '<span class="ico">' + ico + mark + '</span>' +
              '<span class="nm">' + esc(label) + '</span>' +
            '</button>';
+  }
+  // 待确认更新的应用数：页头入口与「更新」页共用同一个口径。
+  function pendingUpdateCount() {
+    var n = 0;
+    for (var i = 0; i < state.apps.length; i++) { if (state.apps[i].pending_update) { n++; } }
+    return n;
+  }
+  function paintUpdateEntry() {
+    var b = $('btnUpdates');
+    if (!b) { return; }
+    var n = pendingUpdateCount();
+    b.classList.toggle('hidden', !n);
+    var c = $('updCount');
+    if (c) { c.textContent = String(n); }
   }
   function visibleApps() {
     var q = state.q.trim().toLowerCase();
@@ -417,8 +529,19 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     } else if (!apps.length) {
       html += '<div class="empty">没有匹配「' + esc(state.q) + '」的应用</div>';
     }
+    // 后台检查回包会重渲染网格：保住滚动位置与键盘焦点，避免「页面自己跳一下」。
+    var keepTop = $('main').scrollTop;
+    var active = document.activeElement;
+    var focusId = (active && active.classList && active.classList.contains('tile'))
+      ? active.getAttribute('data-id') : '';
     $('main').innerHTML = html;
+    if (keepTop) { $('main').scrollTop = keepTop; }
+    if (focusId) {
+      var again = $('main').querySelector('.tile[data-id="' + focusId + '"]');
+      if (again) { again.focus(); }
+    }
     $('addTile').onclick = function () { renderInstall(); };
+    paintUpdateEntry();
     var tiles = $('main').querySelectorAll('.tile[data-id]');
     for (var j = 0; j < tiles.length; j++) {
       (function (el) {
@@ -430,6 +553,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     return host('apps.list', {}).then(function (r) {
       state.apps = r.apps || [];
       if (state.view === 'list') { renderList(); }
+      else if (state.view === 'updates') { renderUpdates(); }
+      else { paintUpdateEntry(); }
     }).catch(function (e) { toastErr(e); });
   }
   function openApp(appId) {
@@ -595,11 +720,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var items = [
       { label: '打开', action: function () { openApp(appId); } },
       { label: '权限与目录', action: function () { renderPerms(appId); } },
-      { label: '检查 manifest 更新', action: function () {
-          host('apps.check_update', { app_id: appId }).then(function () {
-            toastInfo('已请求检查 manifest 更新，结果稍后推送…');
-          }).catch(function (e) { toastErr(e); });
-        } },
+      { label: '检查更新', action: function () { checkApp(appId, {}); } },
       { sep: true },
       a.running ? { label: '结束运行', action: function () {
           host('apps.stop', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
@@ -626,6 +747,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     };
     openMenu([
       { label: '刷新', action: refresh },
+      { label: '全部更新…', action: function () { renderUpdates(); } },
       { label: '安装应用…', action: renderInstall },
       { sep: true },
       { label: '主题', header: true },
@@ -855,6 +977,220 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     }
   }
 
+  // ---------- 更新：单个应用（磁贴进度环） / 批量（「更新」页） ----------
+  // 原则：反馈只落在「被选中的那个应用」上。单个检查不插横幅、不切视图，
+  // 批量检查进「更新」页（苹果 App Store 更新页：每行独立进度 + 顶部全部更新）。
+  function appLabel(appId) {
+    for (var i = 0; i < state.apps.length; i++) {
+      if (state.apps[i].app_id === appId) { return state.apps[i].label || state.apps[i].name || ''; }
+    }
+    return '';
+  }
+  function repaint() {
+    if (state.view === 'list') { renderList(); }
+    else if (state.view === 'updates') { renderUpdates(); }
+    else { paintUpdateEntry(); }
+  }
+  function flashTile(appId, kind) {
+    if (!appId) { return; }
+    state.flash[appId] = kind;
+    if (flashTimers[appId]) { clearTimeout(flashTimers[appId]); }
+    flashTimers[appId] = setTimeout(function () {
+      delete flashTimers[appId];
+      if (state.flash[appId] === kind) { delete state.flash[appId]; repaint(); }
+    }, 1400);
+    repaint();
+  }
+  // 发起检查：只挂出「这次检查」，回包走 onUpdateNone / onUpdateAvailable / onUpdated / onUpdateError。
+  function checkApp(appId, opts) {
+    opts = opts || {};
+    if (!appId || state.checking[appId]) { return false; }
+    state.checking[appId] = true;
+    if (!opts.batch) { state.manual[appId] = true; }
+    delete state.flash[appId];
+    repaint();
+    host('apps.check_update', { app_id: appId }).catch(function (e) {
+      delete state.checking[appId];
+      delete state.manual[appId];
+      finishCheck(appId, 'err');
+      toastErr(e);
+    });
+    return true;
+  }
+  // 回包落地：清在飞标记；返回 true 表示这次属于批量（调用方据此决定继续下一行）。
+  function finishCheck(appId, phase) {
+    delete state.checking[appId];
+    delete state.manual[appId];
+    var b = state.batch;
+    if (b && b.results[appId] === 'checking') {
+      b.results[appId] = phase;
+      if (phase === 'review' || phase === 'queued') { b.paused = true; }
+      return true;
+    }
+    return false;
+  }
+  function updRowHtml(a, b) {
+    var id = a.app_id;
+    var phase = state.checking[id] ? 'checking' : ((b && b.results[id]) || '');
+    var subs = {
+      checking: '正在检查…', latest: '已是最新', updated: '已更新',
+      review: '有新的权限需要确认', queued: '等待确认（先处理上一项）',
+      skipped: '暂未更新', err: '检查失败'
+    };
+    var sub = subs[phase] || a.origin;
+    var ctl = '';
+    if (phase === 'checking') { ctl = '<span class="spinner"></span>'; }
+    else if (phase === 'review') { ctl = '<button class="primary" data-review="' + esc(id) + '">审阅</button>'; }
+    else if (phase === 'latest' || phase === 'updated') {
+      ctl = '<span class="okmark" title="' + (phase === 'latest' ? '已是最新' : '已更新') + '">✓</span>';
+    } else if (phase === 'queued') { ctl = '<span class="badge">排队中</span>'; }
+    else {
+      ctl = '<button class="ghost" data-check="' + esc(id) + '">' +
+            (phase === 'err' || phase === 'skipped' ? '重试' : '检查') + '</button>';
+    }
+    var ico = a.icon ? '<img src="' + esc(a.icon) + '" alt="">' : FALLBACK_ICON;
+    return '<div class="updrow" data-id="' + esc(id) + '">' +
+      '<span class="ico' + (phase === 'checking' ? ' working' : '') + '">' + ico + '</span>' +
+      '<div class="grow"><div class="pname">' + esc(a.label || a.name) + '</div>' +
+      '<div class="pdesc">' + esc(sub) + '</div></div>' +
+      '<div class="ctl">' + ctl + '</div></div>';
+  }
+  // 批量更新页：顶栏是「全部更新 / 停止」+ 进度条，下面是逐行状态。
+  // 行高与右侧控件槽位固定，所以检查过程中页面不会上下跳。
+  function renderUpdates() {
+    setView('updates');
+    $('hdTitle').textContent = '更新';
+    var b = state.batch;
+    var total = state.apps.length;
+    var done = 0, review = 0;
+    var ids = [];
+    for (var i = 0; i < total; i++) { ids.push(state.apps[i].app_id); }
+    if (b) {
+      for (var k = 0; k < total; k++) {
+        var st = b.results[ids[k]];
+        if (st && st !== 'checking') { done++; }
+        if (st === 'review' || st === 'queued') { review++; }
+      }
+    }
+    var running = !!(b && b.running);
+    var title = review ? (review + ' 个应用待确认') : (running ? '正在检查…' : '全部应用');
+    var desc = running
+      ? ('已检查 ' + done + ' / ' + total + ' 个应用')
+      : '权限没变的自动更新，新增权限需确认。';
+    var html = '<div class="card updsum"><div class="grow">' +
+      '<div class="pname">' + esc(title) + '</div>' +
+      '<div class="pdesc">' + esc(desc) + '</div>' +
+      '<div class="updbar"><i style="width:' + (total ? Math.round(done * 100 / total) : 0) + '%"></i></div>' +
+      '</div><button class="' + (running ? '' : 'primary') + '" id="updAll">' +
+      (running ? ((b && b.paused) ? '结束' : '停止') : '全部更新') + '</button></div>';
+    if (!total) {
+      html += '<div class="empty"><b>还没有安装应用</b><br>先安装一个 PWA，再检查更新。</div>';
+    } else {
+      html += '<div class="card updlist">';
+      for (var j = 0; j < total; j++) { html += updRowHtml(state.apps[j], b); }
+      html += '</div>';
+    }
+    var keepTop = $('main').scrollTop;
+    $('main').innerHTML = html;
+    if (keepTop) { $('main').scrollTop = keepTop; }
+    $('updAll').onclick = function () {
+      if (state.batch && state.batch.running) { stopBatch(); } else { startBatch(); }
+    };
+    var cs = $('main').querySelectorAll('button[data-check]');
+    for (var c = 0; c < cs.length; c++) {
+      (function (el) {
+        el.onclick = function () {
+          if (state.batch && state.batch.running) { return; }
+          checkApp(el.getAttribute('data-check'), {});
+        };
+      })(cs[c]);
+    }
+    var rs = $('main').querySelectorAll('button[data-review]');
+    for (var r = 0; r < rs.length; r++) {
+      (function (el) {
+        el.onclick = function () { openReview(el.getAttribute('data-review')); };
+      })(rs[r]);
+    }
+  }
+  function startBatch() {
+    var ids = [];
+    for (var i = 0; i < state.apps.length; i++) { ids.push(state.apps[i].app_id); }
+    if (!ids.length) { toastInfo('还没有可更新的应用。'); return; }
+    state.batch = { ids: ids, cursor: 0, results: {}, running: true, paused: false };
+    renderUpdates();
+    nextBatch();
+  }
+  function stopBatch() {
+    if (state.batch) { state.batch.running = false; state.batch.paused = false; }
+    renderUpdates();
+  }
+  function nextBatch() {
+    var b = state.batch;
+    if (!b || !b.running || b.paused) { return; }
+    while (b.cursor < b.ids.length) {
+      var id = b.ids[b.cursor];
+      b.cursor++;
+      if (b.results[id]) { continue; }
+      b.results[id] = 'checking';
+      // 已经在检查（用户刚手点过这一行）：等它的回包，别重复发。
+      checkApp(id, { batch: true });
+      return;
+    }
+    b.running = false;
+    renderUpdates();
+    var review = 0, errs = 0, skipped = 0, updated = 0;
+    for (var id2 in b.results) {
+      if (b.results[id2] === 'review' || b.results[id2] === 'queued') { review++; }
+      if (b.results[id2] === 'skipped') { skipped++; }
+      if (b.results[id2] === 'err') { errs++; }
+      if (b.results[id2] === 'updated') { updated++; }
+    }
+    if (review) { toastInfo('有 ' + review + ' 个应用申请了新的权限，逐个确认后更新。'); }
+    else if (skipped) { toastInfo('有 ' + skipped + ' 个应用暂未更新。'); }
+    else if (errs) { toastErr({ message: '有 ' + errs + ' 个应用检查失败，可逐行重试。' }); }
+    else if (updated) { toastInfo('全部更新完成。'); }
+    else { toastInfo('全部应用已是最新。'); }
+  }
+  function resumeBatch() {
+    var b = state.batch;
+    if (!b) { return; }
+    b.paused = false;
+    // 排队行要重新检查：把游标退回到最早的那一行。
+    var rewind = b.cursor;
+    for (var i = 0; i < b.ids.length; i++) {
+      if (b.results[b.ids[i]] === 'queued') {
+        delete b.results[b.ids[i]];
+        if (i < rewind) { rewind = i; }
+      }
+    }
+    b.cursor = rewind;
+    nextBatch();
+  }
+  function openReview(appId) {
+    var rv = state.review[appId];
+    if (!rv) { checkApp(appId, {}); return; }
+    state.updateFrom = 'updates';
+    renderUpdate(rv.manifest, appId, rv.grants);
+  }
+  // 离开更新审批页：批量里回「更新」页并继续；单应用回列表。
+  function leaveUpdate() {
+    host('install.cancel', {}).catch(softFail);
+    var appId = state.update ? state.update.appId : '';
+    var back = state.updateFrom === 'updates';
+    state.updateFrom = '';
+    state.update = null;
+    if (appId) { delete state.review[appId]; }
+    if (back) {
+      if (appId && state.batch && state.batch.results[appId] === 'review') {
+        state.batch.results[appId] = 'skipped';
+      }
+      renderUpdates();
+      resumeBatch();
+      return;
+    }
+    renderList();
+  }
+
   // ---------- 更新 / 权限变更再审批（§15-3） ----------
   function renderUpdate(m, appId, currentGrants) {
     setView('update');
@@ -920,13 +1256,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var on = $('main').querySelectorAll('.switch[data-perm].on');
       for (var t = 0; t < on.length; t++) { approved.push(on[t].getAttribute('data-perm')); }
       $('doUpdate').disabled = true;
-      host('install.commit', { approved: approved }).catch(function (e) {
-        var b = document.getElementById('doUpdate');
-        if (b) { b.disabled = false; }
-        toastErr(e);
-      });
+      var args = { approved: approved };
+      if (state.update) { args.app_id = state.update.appId; }
+      host('install.commit', args).catch(function (e) {
+          var b = document.getElementById('doUpdate');
+          if (b) { b.disabled = false; }
+          toastErr(e);
+        });
     };
-    $('cancelUpd').onclick = function () { host('install.cancel', {}).catch(softFail); renderList(); };
+    $('cancelUpd').onclick = leaveUpdate;
   }
 
   // ---------- 权限详情 ----------
@@ -957,7 +1295,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var b = document.getElementById('btnManifestUpdate');
     if (!b) { return; }
     b.disabled = !!on;
-    b.textContent = on ? '检查中…' : '检查 manifest 更新';
+    b.textContent = on ? '检查中…' : '检查更新';
   }
   function renderPerms(appId) {
     host('apps.perms', { app_id: appId }).then(function (r) {
@@ -1012,7 +1350,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       }
       if (undeclared) {
         html += '<div class="banner info">有 ' + undeclared + ' 项权限还没在应用的 manifest 里声明（灰色、不能开）。' +
-                '先让应用更新：<button id="btnManifestUpdate" style="margin-left:8px">检查 manifest 更新</button></div>';
+                '先让应用更新：<button id="btnManifestUpdate" style="margin-left:8px">检查更新</button></div>';
       }
       html += '<div class="section">目录授权（Data Root 内 + 用户选择的外部目录）</div><div class="card" id="dirsBox"></div>';
       html += '<div class="section">浮层窗口（桌面歌词等）</div><div class="card" id="winBox"></div>';
@@ -1035,9 +1373,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       if (mu) {
         mu.onclick = function () {
           setCheckBusy(true);
-          host('apps.check_update', { app_id: appId }).then(function () {
-            toastInfo('已请求检查 manifest 更新，结果稍后推送…');
-          }).catch(function (e) { setCheckBusy(false); toastErr(e); });
+          checkApp(appId, {});
         };
       }
       var un = $('main').querySelectorAll('button[data-undecl]');
@@ -1459,14 +1795,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   function toastInfo(msg) { toastBanner('info', msg); }
   function toastBanner(kind, msg) {
-    var main = $('main');
-    if (!main) { return; }
-    var banner = document.createElement('div');
-    banner.className = 'banner ' + kind;
-    banner.style.margin = '10px 0';
-    banner.textContent = msg;
-    main.insertBefore(banner, main.firstChild);
-    setTimeout(function () { banner.remove(); }, 4000);
+    var wrap = $('toasts');
+    if (!wrap) { return; }
+    var el = document.createElement('div');
+    el.className = 'toast ' + kind;
+    el.setAttribute('role', 'status');
+    el.textContent = msg;
+    wrap.appendChild(el);
+    while (wrap.children.length > 3) { wrap.removeChild(wrap.firstChild); }
+    setTimeout(function () {
+      el.classList.add('out');
+      setTimeout(function () { el.remove(); }, 180);
+    }, 3800);
   }
   function showAlert(msg) {
     var old = document.getElementById('alertBar');
@@ -1571,8 +1911,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
       if (menuEl) { closeMenu(); return; }
+      if (state.view === 'update') { leaveUpdate(); return; }
+      if (state.view === 'updates') { renderList(); return; }
       if (state.view !== 'list') {
-        // 安装 / 更新页有后台拉取要顺手取消；关于页没有后台动作，直接回列表。
+        // 安装页有后台拉取要顺手取消；关于页没有后台动作，直接回列表。
         if (state.view !== 'about') { host('install.cancel', {}).catch(softFail); }
         renderList();
         return;
@@ -1629,8 +1971,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   // 收起面板（= 相当于最小化）：面板是无边框托盘面板，没有系统标题栏按钮，
   // 这里补一个显式入口，行为与 Esc / 失焦收起完全一致，只是更好找。
   $('btnHide').onclick = function () { host('panel.hide', {}).catch(softFail); };
+  $('btnUpdates').onclick = function () { renderUpdates(); };
   $('hdBack').onclick = function () {
     if (state.view === 'list') { return; }
+    if (state.view === 'update') { leaveUpdate(); return; }
     if (state.view !== 'about') { host('install.cancel', {}).catch(softFail); }
     renderList();
   };
@@ -1696,27 +2040,108 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       if (detail) { detail.innerHTML = ''; }
       installBusy(false, '<div class="banner err">' + esc(msg) + '</div>');
     },
-    onInstalled: function () { renderList(); refresh(); toastInfo('应用已安装。'); },
-    // 后台（24h tick / 手动检查）来的更新审批：不在安装页硬切视图，
-    // 否则正在填 URL 或审批别的应用时会被顶掉；徽标留给列表页。
+    // 安装 / 更新提交成功：壳对两者都用 onInstalled，面板按「是不是已装应用」分开收尾。
+    onInstalled: function (appId) {
+      setCheckBusy(false);
+      if (!appLabel(appId)) { renderList(); refresh(); toastInfo('应用已安装。'); return; }
+      finishCheck(appId, 'updated');
+      if (state.batch && state.batch.results[appId]) { state.batch.results[appId] = 'updated'; }
+      delete state.review[appId];
+      var back = state.updateFrom === 'updates' || state.view === 'updates';
+      state.updateFrom = '';
+      if (!back) { flashTile(appId, 'ok'); }
+      refresh();
+      if (back) { renderUpdates(); resumeBatch(); }
+      else { renderList(); }
+      toastInfo('「' + appLabel(appId) + '」已更新。');
+    },
+    // 有更新要重新审批。单个手动检查 → 直接进审批页；批量 → 停在该行等「审阅」；
+    // 后台检查 → 只亮磁贴上的点，绝不把用户从当前页面顶走。
     onUpdateAvailable: function (m, appId, currentGrants) {
       setCheckBusy(false);
-      if (state.view === 'install' || state.view === 'about') {
-        toastInfo('有应用申请了新的权限，可在应用列表右键「检查 manifest 更新」确认。');
+      var manual = !!state.manual[appId];
+      var inBatch = finishCheck(appId, 'review');
+      if (!appId) { return; }
+      var label = appLabel(appId);
+      state.review[appId] = { manifest: m, grants: currentGrants || [] };
+      if (inBatch || state.view === 'updates') {
+        // 批量视图里不抢视图：这一行出现「审阅」，整批停在这里等确认。
+        renderUpdates();
         return;
       }
-      renderUpdate(m, appId, currentGrants);
+      if (state.view === 'install' || state.view === 'about') {
+        toastInfo((label ? '「' + label + '」' : '有应用') +
+                  '申请了新的权限，可在应用列表右键「检查更新」确认。');
+        refresh();
+        return;
+      }
+      // 正在看另一个应用的权限页：不把人顶走，只提示（列表上有强调色点可回看）。
+      if (state.view === 'perms' && state.current && state.current.app &&
+          state.current.app.app_id !== appId) {
+        toastInfo((label ? '「' + label + '」' : '有应用') + '有新的权限需要确认。');
+        refresh();
+        return;
+      }
+      if (manual) {
+        state.updateFrom = '';
+        renderUpdate(m, appId, currentGrants);
+        return;
+      }
+      refresh();
+      toastInfo((label ? '「' + label + '」' : '有应用') + '有新的权限需要确认。');
     },
-    onUpdateNone: function () {
+    // 壳的待审批槽已被占用：这次检查只排队，不替换用户手里正在确认的那一份。
+    // 若占着槽的就是这个应用（缓存里有它），直接从缓存进审阅页，不让人以为「更新没了」。
+    onUpdateQueued: function (appId) {
       setCheckBusy(false);
-      if (state.view === 'install' || state.view === 'about') {
-        toastInfo('manifest 已是最新。');
+      var manual = !!state.manual[appId];
+      finishCheck(appId, 'queued');
+      var rv = state.review[appId];
+      var here = state.view === 'list'
+        || (state.view === 'perms' && state.current && state.current.app &&
+            state.current.app.app_id === appId);
+      if (manual && rv && here) {
+        state.updateFrom = '';
+        renderUpdate(rv.manifest, appId, rv.grants);
         return;
       }
-      renderList(); refresh(); toastInfo('已是最新 manifest，无权限变化。');
+      repaint();
+      toastInfo('还有一份安装/更新审批在等你处理，先处理它。');
     },
-    onUpdateError: function (msg) { setCheckBusy(false); toastErr({ message: msg }); },
-    onUpdated: function () { renderList(); refresh(); toastInfo('应用信息已更新。'); },
+    onUpdateNone: function (appId) {
+      setCheckBusy(false);
+      var manual = !!state.manual[appId];
+      var inBatch = finishCheck(appId, 'latest');
+      if (inBatch) { renderUpdates(); nextBatch(); return; }
+      // 只有用户主动点的检查才在磁贴上打 ✓；后台 24h 检查不闪（静默更新）。
+      if (manual && appId) { flashTile(appId, 'ok'); }
+      if (state.view === 'updates') { renderUpdates(); return; }
+      if (state.view === 'perms') { toastInfo('已是最新，权限声明没有变化。'); return; }
+      repaint();
+      if (manual && appId && appLabel(appId)) { toastInfo('「' + appLabel(appId) + '」已是最新。'); }
+    },
+    onUpdateError: function (appId, msg) {
+      // 事件一定带 appId；这里兼容只有一条消息的调用形态。
+      if (msg === undefined) { msg = appId; appId = ''; }
+      setCheckBusy(false);
+      var manual = !!state.manual[appId];
+      var inBatch = appId ? finishCheck(appId, 'err') : false;
+      if (inBatch) { renderUpdates(); nextBatch(); }
+      else if (manual && appId) { flashTile(appId, 'err'); }
+      else { repaint(); }
+      toastErr({ message: msg || '检查更新失败' });
+    },
+    onUpdated: function (appId) {
+      setCheckBusy(false);
+      var manual = !!state.manual[appId];
+      var inBatch = finishCheck(appId, 'updated');
+      if (!inBatch && manual && appId) { flashTile(appId, 'ok'); }
+      refresh();
+      if (inBatch) { renderUpdates(); nextBatch(); return; }
+      if (state.view === 'updates') { renderUpdates(); }
+      if (state.view === 'perms' && state.current && state.current.app &&
+          state.current.app.app_id === appId) { reloadPerms(appId); }
+    },
     onDownloads: function () {
       if (state.view !== 'perms' || !state.current) { return; }
       host('apps.downloads', { app_id: state.current.app.app_id }).then(function (d) {
@@ -1769,5 +2194,20 @@ mod tests {
             html.contains("class=\"about-logo\""),
             "关于页品牌标应已内联"
         );
+    }
+
+    #[test]
+    fn panel_update_feedback_does_not_shift_layout() {
+        let html = panel_html();
+        // 提示走 body 下的浮层容器，不再 insertBefore 到 main 顶部（那会把磁贴网格顶下去）。
+        assert!(html.contains("<div id=\"toasts\" aria-live=\"polite\"></div>"));
+        assert!(!html.contains("main.insertBefore(banner"));
+        // 单个更新：磁贴图标上的进度环 + 结果徽标（不新增占位元素）。
+        assert!(html.contains(".tile.working .ico::after"));
+        assert!(html.contains("class=\"resmark"));
+        // 批量更新：页头入口 + 独立「更新」页；壳的每个回包都带 app_id，批量才能认领。
+        assert!(html.contains("id=\"btnUpdates\""));
+        assert!(html.contains("function renderUpdates()"));
+        assert!(html.contains("onUpdateQueued: function (appId)"));
     }
 }

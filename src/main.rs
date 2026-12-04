@@ -2230,6 +2230,18 @@ impl Shell {
             "install.commit" => {
                 let approved = approved_perms(args);
                 let dirs = dir_requests(args)?;
+                // 更新页会带上 app_id：壳里只放得下一份待审批，若中途被换成了另一个应用，
+                // 这次提交必须拒绝，否则会把权限批到别人头上。
+                if let Some(want) = args.get("app_id").and_then(|v| v.as_str())
+                    && let Some(p) = self.pending.as_ref()
+                    && let PendingMode::Update { app_id } = &p.mode
+                    && app_id != want
+                {
+                    return Err(CapError::new(
+                        "EINVAL",
+                        "待确认的更新已换成了另一个应用，请重新检查",
+                    ));
+                }
                 let pending = self
                     .pending
                     .take()
@@ -2522,7 +2534,8 @@ impl Shell {
             Ok(p) => self.apply_update(app_id, p),
             Err(msg) => {
                 self.push_panel(&format!(
-                    "window.xshellPanel && window.xshellPanel.onUpdateError({});",
+                    "window.xshellPanel && window.xshellPanel.onUpdateError({}, {});",
+                    js_lit(app_id),
                     js_lit(&msg)
                 ));
             }
@@ -2771,9 +2784,10 @@ impl Shell {
         };
 
         if p.manifest.origin != rec.origin {
-            self.push_panel(
-                "window.xshellPanel && window.xshellPanel.onUpdateError('manifest 的 origin 已变化，需卸载后重新安装');",
-            );
+            self.push_panel(&format!(
+                "window.xshellPanel && window.xshellPanel.onUpdateError({}, 'manifest 的 origin 已变化，需卸载后重新安装');",
+                js_lit(app_id)
+            ));
             return;
         }
 
@@ -2810,7 +2824,10 @@ impl Shell {
         // 这时不能回「已是最新」，否则新权限永远没机会被批准。
         if p.manifest.hash == rec.manifest_hash && added.is_empty() && !hosts_changed {
             self.set_update_pending(app_id, false);
-            self.push_panel("window.xshellPanel && window.xshellPanel.onUpdateNone();");
+            self.push_panel(&format!(
+                "window.xshellPanel && window.xshellPanel.onUpdateNone({});",
+                js_lit(app_id)
+            ));
             return;
         }
 
@@ -2823,11 +2840,15 @@ impl Shell {
                 Ok(()) => {
                     self.sync_running_perms(app_id);
                     self.set_update_pending(app_id, false);
-                    self.push_panel("window.xshellPanel && window.xshellPanel.onUpdated();");
+                    self.push_panel(&format!(
+                        "window.xshellPanel && window.xshellPanel.onUpdated({});",
+                        js_lit(app_id)
+                    ));
                 }
                 Err(e) => {
                     self.push_panel(&format!(
-                        "window.xshellPanel && window.xshellPanel.onUpdateError({});",
+                        "window.xshellPanel && window.xshellPanel.onUpdateError({}, {});",
+                        js_lit(app_id),
                         js_lit(&e.to_string())
                     ));
                 }
@@ -2839,7 +2860,12 @@ impl Shell {
         self.set_update_pending(app_id, true);
         // 已经有待审批的另一件事在手上（正在装新应用 / 正在审批别的更新）：
         // 只打徽标，不抢占 `pending`，否则会把用户手里的那份换成这一个。
+        // 但必须回一个事件，否则批量检查的那一行会一直停在「检查中」。
         if self.pending.is_some() {
+            self.push_panel(&format!(
+                "window.xshellPanel && window.xshellPanel.onUpdateQueued({});",
+                js_lit(app_id)
+            ));
             return;
         }
         let granted = self.core.db.list_grants(app_id).unwrap_or_default();
