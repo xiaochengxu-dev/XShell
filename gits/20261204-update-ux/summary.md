@@ -2,11 +2,26 @@
 
 - logid: `20261204-update-ux`
 - 时间: 2026-12-04（Asia/Shanghai）
-- 基线: `8933987 docs(xshell-test): 探针入口改为验收控制台`（本次只改 `src/`；`docs/verification.md` §18
-  与 README 的更新说明在改的过程中被那次并发的文档提交一起带走了，见文末「注意」）
+- 基线: `288b415 release: 0.5.9`（tag `v0.5.9`；feature 提交 `4bcecd2`）
 - 目标: 用户反馈「更新时选的是一个，展示却是整体，页面还晃」。根因是**所有提示都插在
   `#main` 顶部**（`toastBanner` 的 `main.insertBefore`），一条横幅把整个磁贴网格顶下去；
   单个应用的检查结果也因此在整页范围内播报，而不是落在被选中的应用上。
+
+## 链路结果
+
+```
+tag v0.5.9 → GitHub Release(v0.5.9) → webhook(release 事件) → 香港同步
+  → /xshell.exe 302 /dl/xshell-0.5.9.exe（4,524,544 B）
+  → /latest.json version=0.5.9 sha256=75a3fb45…74d1（已线上核对）
+```
+
+| 项 | 值 |
+|---|---|
+| Release | `v0.5.9`，非 draft / 非 prerelease，4 个资产（exe 4,524,544 B / SHA256SUMS 77 B / THIRD-PARTY-NOTICES 1,165,737 B / LICENSE 1,072 B） |
+| 站点 | `latest.json` 已是 0.5.9（`releasedAt` 12:45:18Z）；`/xshell.exe` → 302 `/dl/xshell-0.5.9.exe`；HEAD 200，长度一致 |
+| 哈希 | GitHub `SHA256SUMS.txt` 与站点 `latest.json.sha256` 同为 `75a3fb452959…74d1`；经 302 下载复算一致 |
+| 本地门禁 | fmt / clippy / test（200 + 6）/ check-exe（ProductVersion 0.5.9）全绿 |
+| Release 流水线 | `47336700727` `completed success`（含「复核已发布的资产」） |
 
 ## 做法
 
@@ -48,3 +63,5 @@
   把 `docs/verification.md` §18 与 README 的更新说明一起带进了那条提交（消息里没提）。
   内容是对的，但历史里这次 UI 变更的文档没有和 `src/` 同一条提交；再遇到并发改动时，
   先 `git status` 看别人的未提交文件，别让自己的文档改动被顺手提交。
+- **1 个 tag 只发一次**：本次 tag `v0.5.9` 与 Cargo.toml 一致，发布门禁已挡重复字节；
+  不要为了「重跑」删 tag 重推。
