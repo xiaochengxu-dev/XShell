@@ -313,7 +313,8 @@ python ..\xshell-test\tools\serve-dl.py 8788
    **一个 tag 只能发一次**：重跑同一 tag 会被发布门禁拒掉（exe 内嵌构建时间，两次构建哈希不同，
    见 `docs/xshell-自更新设计.md` §10–§11 与 2026-12-04 的 `gits/20261204-release-guard`）。
 4. `.github/workflows/release.yml`（**只有 tag 才发版**）：tag 与 `Cargo.toml` 版本一致 →
-   格式 / clippy / 单测 → 构建 → 资源门禁（图标 / 版本信息 / 清单 / ProductVersion）→
+   格式 / clippy / 单测 → 构建（`SOURCE_DATE_EPOCH` = 该提交时间 + msvc `/Brepro`，
+   同一提交重跑出同一份字节）→ 资源门禁（图标 / 版本信息 / 清单 / ProductVersion）→
    `--version` 自检（版本 + commit + bridge + repo）→ `SHA256SUMS.txt`（LF + 无 BOM，
    linux/macOS 上 `sha256sum -c` 可直接用）→ `THIRD-PARTY-NOTICES.txt`（缺原文即失败）→
    发 GitHub Release → **把资产拉回来复核哈希**。

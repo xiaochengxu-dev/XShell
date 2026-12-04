@@ -22,9 +22,21 @@ const ICO_PATH: &str = "assets/xshell.ico";
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ICO_PATH}");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     watch_git();
     emit_build_metadata();
+    reproducible_link();
     embed_windows_resources();
+}
+
+/// msvc 链接器默认把时间戳写进 PE；`/Brepro` 改成按输入哈希生成。
+///
+/// 配合 `SOURCE_DATE_EPOCH`，同一个 tag 重构建得到同一份字节——发布门禁据此判断
+/// 「重复事件」是幂等重跑还是真的换了一份产物。
+fn reproducible_link() {
+    if env_or("TARGET", "").contains("msvc") {
+        println!("cargo:rustc-link-arg=/Brepro");
+    }
 }
 
 /// 每次提交 / 切分支都让 build.rs 重跑：否则源码没变时 Cargo 认为无需重建，
@@ -45,7 +57,7 @@ fn emit_build_metadata() {
     println!("cargo:rustc-env=XSHELL_GIT_COMMIT={commit}");
     println!("cargo:rustc-env=XSHELL_GIT_DIRTY={}", u8::from(dirty));
     println!("cargo:rustc-env=XSHELL_GIT_DATE={date}");
-    println!("cargo:rustc-env=XSHELL_BUILD_TIME={}", utc_now_iso8601());
+    println!("cargo:rustc-env=XSHELL_BUILD_TIME={}", build_time_iso8601());
     println!("cargo:rustc-env=XSHELL_BUILD_PROFILE={profile}");
     println!("cargo:rustc-env=XSHELL_BUILD_TARGET={target}");
 }
@@ -77,12 +89,25 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// 构建时刻（UTC，秒级）。不引时间库：只用到「天数 → 年月日」这一小段换算。
-fn utc_now_iso8601() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+/// 构建时刻（UTC，秒级），优先取 `SOURCE_DATE_EPOCH`。
+///
+/// 可复现构建：发布流水线把该变量设成 tag 提交的时间，同一提交重跑就得到同一份字节；
+/// 本地 / 源码包构建没设这个变量时退回当前时间。
+fn build_time_iso8601() -> String {
+    let secs = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        });
+    iso8601_utc(secs)
+}
+
+/// Unix 秒 → `YYYY-MM-DDTHH:MM:SSZ`。不引时间库：只用到「天数 → 年月日」这一小段换算。
+fn iso8601_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let (y, m, d) = civil_from_days(days);
@@ -135,7 +160,7 @@ fn embed_windows_resources() {
     let version = env_or("CARGO_PKG_VERSION", "0.0.0");
     let (a, b, c, d) = version_tuple(&version);
     let (commit, _, _) = git_facts();
-    let built = utc_now_iso8601();
+    let built = build_time_iso8601();
     let out = PathBuf::from(env_or("OUT_DIR", "."));
 
     let manifest = out.join("xshell.manifest");

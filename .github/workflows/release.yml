@@ -37,6 +37,16 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0（node24）
 
+      # 可复现构建：`built`（--version / VERSIONINFO / 关于页）取「该提交的时间」而不是 CI 的 now()，
+      # 配合 build.rs 的 msvc `/Brepro`（PE 头不写链接时间戳），同一提交重跑得到同一份字节——
+      # 发布门禁才能用 sha 判断重复事件是幂等重跑还是真的换了一份产物。
+      - name: 固定构建时间（同一提交可重放）
+        shell: pwsh
+        run: |
+          $epoch = git log -1 --format=%ct HEAD
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SOURCE_DATE_EPOCH=$epoch`n")
+          Write-Host "SOURCE_DATE_EPOCH=$epoch（$(git log -1 --format=%cs HEAD)）"
+
       - name: 安装 Rust 1.88.0（与 Cargo.toml 的 rust-version 对齐）
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable（toolchain 由 input 指定）
         with:
