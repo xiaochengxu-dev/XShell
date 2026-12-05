@@ -103,7 +103,8 @@
 2. 已有 approval 且 spec hash 一致 → 直接 `installed: true`（幂等，不重复下载）。
 3. 下载 `artifact.url`（流式、上限 64 MiB、只允许同 origin）→ 校验 `sha256` / `size`。
 4. 落盘到 `<app_dir>/svc/<id>/<文件名>`（0700；随 App 卸载级联删除）。
-5. **原生确认框**展示：服务名、artifact URL、sha256、**将要执行的完整命令行**（`{port}`/`{appdata}` 已展开）。
+5. **原生确认框**展示：服务名、artifact URL、sha256、**启动参数**——原样带 `{port}` / `{appdata}` /
+   `{origin}` 占位符（`{port}` 要等 `svc.start` 才分配，安装时没有值可展开）。
 6. 确认 → 写 `svc_approvals`（只存 spec hash）→ 返回；取消 → `{ cancelled: true }`，不写任何记录。
 7. 同一 App 同时只允许一个进行中的 install（`EBUSY`）。
 
