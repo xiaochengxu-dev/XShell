@@ -4092,6 +4092,19 @@ impl Shell {
         slot.1 <= 20
     }
 
+    /// v0.7：给走 `net.fetch` / `net.download` 的 `svc.localhost` 请求补一条壳会话票据。
+    ///
+    /// WebView2 那条转发路径在 `svcproxy_webview` 里注入；这里是把逻辑地址改写成
+    /// `http://127.0.0.1:<port>` 的另一条路，**必须注入同一条票据**，否则声明了
+    /// `auth:"shell"` 的插件会把这类请求当未登录（401）——批量下载就是这么坏的。
+    fn svc_session_header(&self, app_id: &str, svc_id: &str) -> Option<(String, String)> {
+        let origin = self.app_origin(app_id);
+        self.svc
+            .ticket(app_id, svc_id, &origin)
+            .ok()
+            .map(|t| (crate::svcsession::HEADER.to_string(), t))
+    }
+
     fn net_fetch(
         &mut self,
         app_id: &str,
@@ -4103,6 +4116,7 @@ impl Shell {
         // v0.4：应用自带扩展的逻辑地址 `https://svc.localhost/<id>/...` → 该扩展的 loopback 端口。
         // 页面与插件只认逻辑名；端口由壳分配，换端口不影响应用配置。
         let mut svc_audit: Option<(String, String)> = None;
+        let mut svc_id: Option<String> = None;
         if let Some((id, tail)) = parse_svc_url(&url) {
             // svc.status 的权限映射到 svc.local（CAPS 里同一权限组）。
             self.core.check_perm(app_id, "svc.status")?;
@@ -4113,6 +4127,7 @@ impl Shell {
             self.allow_loopback(app_id, port)?;
             let audit_path = format!("/{id}{}", tail.split('?').next().unwrap_or(""));
             url = format!("http://127.0.0.1:{port}{tail}");
+            svc_id = Some(id.clone());
             svc_audit = Some((service::HOST.to_string(), audit_path));
         }
         let method = args
@@ -4123,7 +4138,14 @@ impl Shell {
         if method != "GET" && method != "POST" {
             return Err(CapError::new("EINVAL", "method 只支持 GET / POST"));
         }
-        let headers = net::headers_from_value(args.get("headers"), method == "POST")?;
+        let mut headers = net::headers_from_value(args.get("headers"), method == "POST")?;
+        // 壳会话：svc.localhost 的目标要带上票据（页面自带的同名头一律丢弃，防伪造）。
+        if let Some(id) = svc_id.as_deref() {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case(crate::svcsession::HEADER));
+            if let Some(h) = self.svc_session_header(app_id, id) {
+                headers.push(h);
+            }
+        }
         let body = args
             .get("body")
             .and_then(|v| v.as_str())
@@ -4206,10 +4228,11 @@ impl Shell {
         let dir = str_arg(args, "dir")?;
         let rel = str_arg(args, "rel")?;
         net::validate_download_rel(&rel)?;
-        let headers = net::headers_from_value(args.get("headers"), false)?;
+        let mut headers = net::headers_from_value(args.get("headers"), false)?;
         // bridge 0.5：`https://svc.localhost/<id>/…` 由壳改写成 loopback（与 net.fetch 同规则）。
         // 网盘的批量下载逐个文件走签名链接，因此这里必须认得这种 URL。
         let mut svc_audit: Option<String> = None;
+        let mut svc_id: Option<String> = None;
         if let Some((id, tail)) = parse_svc_url(&url) {
             self.core.check_perm(app_id, "svc.status")?;
             let port = self
@@ -4219,6 +4242,14 @@ impl Shell {
             self.allow_loopback(app_id, port)?;
             svc_audit = Some(format!("/{id}{}", tail.split('?').next().unwrap_or("")));
             url = format!("http://127.0.0.1:{port}{tail}");
+            svc_id = Some(id.clone());
+        }
+        // 壳会话：下载同样要带票据，否则声明 auth:"shell" 的插件会 401。
+        if let Some(id) = svc_id.as_deref() {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case(crate::svcsession::HEADER));
+            if let Some(h) = self.svc_session_header(app_id, id) {
+                headers.push(h);
+            }
         }
         let overwrite = match args
             .get("overwrite")
