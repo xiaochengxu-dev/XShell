@@ -46,7 +46,12 @@ const MAX_BUFFERED: usize = 4 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 
 /// 挂到 App 窗口上；返回错误只记日志，不影响窗口。
-pub fn attach(webview: &wry::WebView, app_id: String, svc: Arc<Supervisor>) -> Result<(), String> {
+pub fn attach(
+    webview: &wry::WebView,
+    app_id: String,
+    origin: String,
+    svc: Arc<Supervisor>,
+) -> Result<(), String> {
     let core = webview.webview();
     let env = webview.environment();
     let filter = HSTRING::from(FILTER);
@@ -57,7 +62,7 @@ pub fn attach(webview: &wry::WebView, app_id: String, svc: Arc<Supervisor>) -> R
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
         if let Some(args) = args {
             // 任何失败都回 JSON 错误，别让页面看到 WebView2 的网络错误页。
-            let _ = handle(&env, &args, &app_id, &svc);
+            let _ = handle(&env, &args, &app_id, &origin, &svc);
         }
         Ok(())
     }));
@@ -73,6 +78,7 @@ fn handle(
     env: &ICoreWebView2Environment,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
     app_id: &str,
+    origin: &str,
     svc: &Supervisor,
 ) -> WinResult<()> {
     unsafe {
@@ -87,7 +93,15 @@ fn handle(
         };
 
         let method = pwstr_of(|p| req.Method(p));
-        let headers = collect_headers(&req)?;
+        let mut headers = collect_headers(&req)?;
+        // v0.7：声明了 auth:"shell" 的服务，注入壳现签的会话票据。
+        // 页面自带的同名头先删掉再压回去——页面无法伪造，也不需要知道密钥。
+        if svc.shell_auth(app_id, &id) {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case(crate::svcsession::HEADER));
+            if let Ok(ticket) = svc.ticket(app_id, &id, origin) {
+                headers.push((crate::svcsession::HEADER.to_string(), ticket));
+            }
+        }
         let body = match read_request_body(&req) {
             Ok(b) => b,
             Err(too_large) => {

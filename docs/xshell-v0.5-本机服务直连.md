@@ -41,6 +41,8 @@
 - **响应**：状态码、状态文本、headers 原样；**body 流式**（上游读多少写多少，不落内存、不落盘）；
   客户端断开 → 立即断开上游。`Content-Length` / `Content-Range` 有就透传，没有就按 chunked 结束。
 - **不注入** CORS、不注入 cookie、不跟随 3xx：跨源与否由服务端自己决定，壳只做忠实转发。
+  （v0.7 的唯一例外：声明 `auth:"shell"` 的服务会注入 `X-Shell-Session` 一条，见
+  [xshell-v0.7-插件会话.md](xshell-v0.7-插件会话.md)）
 - **超时**：连接 5 s、响应头 15 s、空闲 300 s；上传/下载不设总时长。
 - **错误**：服务未启动 → `404 {"error":{"code":"ENOENT","message":"扩展未启动：请先 svc.start"}}`；
   非本 App 的 id → 同样 404（不暴露存在性）；上游拒绝/端口不通 → `502 EIO`。
@@ -78,7 +80,9 @@
 - `sha256` 必填 64 位 hex；`size` 若声明则必须与实际一致；`format` 目前只有 `exe`（解压包等真正需要时再加）；
 - `args` 非空、至少一个元素包含 `{port}`；占位符只有 `{port}`、`{appdata}`、`{origin}`
   （`{origin}` = 应用自己的 origin，避免在 manifest 里硬编码域名）；
-- `health` 以 `/` 开头；`startOnOpen` 缺省 `true`；关窗必停（沿用 Job 对象，不可配）。
+- `health` 以 `/` 开头；`startOnOpen` 缺省 `true`；关窗必停（沿用 Job 对象，不可配）；
+- `auth`（可选，v0.7 起）：缺省 `"none"`；`"shell"` = 壳给子进程 `XSHELL_SVC_PUBKEY` 并在转发时注入
+  `X-Shell-Session`（应用即可免去访问密码）；其它值 → 安装失败 `EINVAL`。细节见 v0.7 文档。
 
 ---
 

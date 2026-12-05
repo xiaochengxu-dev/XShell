@@ -34,6 +34,7 @@ mod svcinstall;
 mod svcproxy;
 #[cfg(windows)]
 mod svcproxy_webview;
+mod svcsession;
 mod update;
 mod util;
 
@@ -3459,6 +3460,7 @@ impl Shell {
             exe,
             args: decl.args.clone(),
             health: decl.health.clone(),
+            auth: decl.auth,
             artifact_sha256: Some(decl.artifact_sha256.clone()),
             cwd: None,
         }
@@ -3674,6 +3676,7 @@ impl Shell {
         }
         let appdata = self.core.data_root.app_data_dir(app_id);
         let origin = self.app_origin(app_id);
+        self.audit_svc_session(app_id, &decl);
         let mut spec = self.svc_spec(&decl, exe);
         // `{appdata}` / `{origin}` 在启动时展开；hash 用的是未展开的原始 args。
         spec.args = spec
@@ -3734,6 +3737,7 @@ impl Shell {
             ) {
                 continue;
             }
+            self.audit_svc_session(app_id, &decl);
             let mut spec = self.svc_spec(&decl, exe);
             spec.args = spec
                 .args
@@ -3751,6 +3755,26 @@ impl Shell {
                 let _ = svc.start(&app, &spec);
             });
         }
+    }
+
+    /// v0.7：服务以「壳会话」模式启动时记一条审计。
+    /// 只在启动时记（不逐请求记）：一次进目录就是几十个请求，逐条记会把审计刷爆。
+    fn audit_svc_session(&mut self, app_id: &str, decl: &manifest::SvcDecl) {
+        if decl.auth != crate::service::SvcAuth::Shell {
+            return;
+        }
+        let pubkey = self.svc.pubkey_b64().unwrap_or_default();
+        let prefix: String = pubkey.chars().take(8).collect();
+        self.core.audit.record(
+            "svc.session",
+            Some(app_id),
+            json!({
+                "svc": decl.id,
+                "mode": "shell",
+                "pubkey": prefix,
+                "ok": !pubkey.is_empty(),
+            }),
+        );
     }
 
     fn on_svc_started(
@@ -6154,7 +6178,12 @@ impl Shell {
 
         // bridge 0.5：把 https://svc.localhost/<id>/… 接到该 App 的扩展实例上（页面可直连）。
         #[cfg(windows)]
-        if let Err(err) = svcproxy_webview::attach(&webview, app_id.to_string(), self.svc.clone()) {
+        if let Err(err) = svcproxy_webview::attach(
+            &webview,
+            app_id.to_string(),
+            rec.origin.clone(),
+            self.svc.clone(),
+        ) {
             self.core.audit.record(
                 "svc.proxy",
                 Some(app_id),

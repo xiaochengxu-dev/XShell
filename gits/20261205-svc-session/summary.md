@@ -1,0 +1,58 @@
+# 2026-12-05 插件会话：app → 自己的插件免密（壳签发 Ed25519 票据）
+
+- logid: `20261205-svc-session`
+- 时间: 2026-12-05（Asia/Shanghai）
+- 状态: 本地门禁通过；**待真机闭环 + 打 tag 发版**（0.7.0）
+- 触发: 用户要求「XShell 要处理好 app 和插件的关系，app 应该能访问自己的插件」。
+  实测现场：云匣（xdrive 0.2.0）在 XShell 0.5.11 里首启要求用户给**自己的插件**设访问密码。
+
+## 决策
+
+| 选项 | 结论 |
+|---|---|
+| 让用户在壳里输密码 | 否决：密码页对同用户进程本来就不设防（会话密钥在 `<state>/session_secret`，读了就能自签），只是把负担转给用户 |
+| 对称共享密钥（argv/env/文件） | 否决：同用户可读 → 可伪造 → 等于没提升 |
+| **非对称：壳每次启动生成临时 Ed25519，票据随转发注入** | 采纳：私钥只在壳内存，插件只拿公钥；与插件包签名同栈（`ed25519-dalek` 已在依赖里，Go 侧标准库） |
+| 页面自己带 token | 否决：`<img>/<video>/<iframe>` 带不了 header（v0.5 §1 老问题）；代理注入一次解决两件事 |
+| 改 WebView2 请求头 | 不可行：那层没有改请求头的 API；在 `svcproxy` 写上游请求时注入 |
+
+边界（写进契约、不美化）：同一 Windows 用户下的进程仍可直读 `apps/<id>/data/**` 与插件 config 里的
+存储 AK/SK。本版提升的是「能不能**通过 API** 操作」，**不是**数据保密。
+
+## 改动
+
+- 新增 `src/svcsession.rs`：临时密钥对（内存）、`XSHELL_SVC_PUBKEY`/`XSHELL_SVC_ID` 的环境变量名、
+  票据 `v1.<b64url(payload)>.<b64url(sig)>`（域分隔 `XSHELL-SVC-SESSION\0v1.`，TTL 60s）、
+  跨语言固定测试向量。
+- `src/service.rs`：`SvcAuth { None, Shell }` + `Spec.auth`（**进 spec hash**：换鉴权模式要重新确认）；
+  `Supervisor` 持有签名器，`try_start` 给声明 `auth:"shell"` 的子进程注入两条环境变量；
+  新增 `pubkey_b64` / `ticket` / `shell_auth`。
+- `src/svcproxy_webview.rs`：`attach` 多收 `origin`；转发前先删掉页面自带的同名头，再压回壳签的票据
+  （只对 `shell_auth` 服务；其它头仍零注入）。
+- `src/manifest.rs`：`x_shell.svc[].auth` 只认 `none` / `shell`（拼错 `EINVAL`）；包内 `service` 块沿用老行为。
+- `src/main.rs`：`svc_spec` 带 `auth`；窗口 attach 传 origin；新增 `audit_svc_session`（启动时记一条
+  `svc.session`，不逐请求记）。
+- `docs/xshell-v0.7-插件会话.md`（新）：契约、威胁边界、票据格式、注入语义、兼容矩阵、验收。
+  `docs/xshell-v0.5-本机服务直连.md` §2/§3 补「v0.7 的唯一例外」；`docs/插件开发指南.md` §5 补一节；
+  `AGENTS.md` 真源表加一行。
+- `Cargo.toml` 0.5.11 → 0.7.0（`Cargo.lock` 随包版本更新）。
+
+云匣侧（同批，另一仓）：`server/internal/api/shellsession.go`（验签）+ `shellsession_test.go`
+（断言与 Rust 同一向量）；`withAuth` 放行有效票据；`healthz` 增 `trusted` 且 `trusted` 时
+`setupRequired=false`；`config` 读两个环境变量；`web/manifest.webmanifest` 声明 `auth:"shell"`；
+`app.js` 在 `hz.trusted` 时直接 `bootstrap()`；插件版本 0.3.0。
+
+## 验证
+
+- `cargo fmt --check` / `cargo clippy --locked --all-targets`（仅既有 unused-import 警告）/
+  `cargo test --locked --all-targets`（215 + 6 全绿）/ `tools/check-exe.ps1`（0 项失败，0.7.0）。
+- 跨语言向量：Rust `svcsession::tests::cross_language_vector` 与 Go
+  `api.TestShellTicketCrossLanguageVector` 断言同一串票据与公钥。
+- 云匣 `go vet ./...` / `go test ./...` / `node tools/check-web.js`（105 项）全绿。
+
+## 注意
+
+- 老壳（0.5.x）读到 `auth` 字段会忽略、不注入、不发公钥 → 云匣回落密码页，**不破坏现网**。
+- 新壳 + 新 manifest 会让 spec hash 变化 → 用户需要再点一次「启用插件」并确认（有意的授权语义）。
+- 壳外访问的密码 UI 本版没做：声明了 `auth:"shell"` 后应用不会再走 setup，用户也就设不了密码。
+- 数据落盘仍是明文；真要防同用户读盘得做加密存储，另议。

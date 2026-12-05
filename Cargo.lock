@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "xshell"
-version = "0.5.11"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64",

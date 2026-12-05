@@ -35,6 +35,17 @@ pub const HOST: &str = "svc.localhost";
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTH_STEP: Duration = Duration::from_millis(250);
 
+/// 服务的鉴权模式（v0.7，见 `docs/xshell-v0.7-插件会话.md`）。
+///
+/// - `None`：老行为——插件自己管密码，壳只做传输；
+/// - `Shell`：壳给子进程 `XSHELL_SVC_PUBKEY` / `XSHELL_SVC_ID`，并在转发时注入
+///   `X-Shell-Session` 票据，应用因此不必再让用户设访问密码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvcAuth {
+    None,
+    Shell,
+}
+
 /// 一次启动需要的全部信息；bridge 0.5 起由 manifest 的 `x_shell.svc` 声明派生。
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -42,6 +53,8 @@ pub struct Spec {
     pub exe: String,
     pub args: Vec<String>,
     pub health: String,
+    /// v0.7：`auth:"shell"` 才会注入票据、才给子进程公钥。
+    pub auth: SvcAuth,
     /// 声明里的 artifact sha256：换插件版本必须重新确认。
     pub artifact_sha256: Option<String>,
     /// 子进程工作目录。壳自启时 cwd 是 System32，服务在 cwd 下建 `data/` 会直接失败；
@@ -66,6 +79,12 @@ impl Spec {
             feed("\u{1e}");
         }
         feed(&self.health);
+        feed("\u{1f}");
+        // 鉴权模式变了也要重新确认：它决定壳会不会给这个服务注入票据、发公钥。
+        feed(match self.auth {
+            SvcAuth::None => "auth:none",
+            SvcAuth::Shell => "auth:shell",
+        });
         if let Some(sha) = &self.artifact_sha256 {
             feed("\u{1f}");
             feed(sha);
@@ -79,6 +98,8 @@ struct Running {
     child: Child,
     /// 启动这份实例时的 spec 指纹：变了要重启，没变就复用（多窗口同时 start 不会互相踢）。
     spec_hash: String,
+    /// 该实例是否声明了 `auth:"shell"`（决定转发时要不要注入票据）。
+    shell_auth: bool,
     /// Job 句柄（壳退出时 OS 负责杀子进程）。
     #[cfg(windows)]
     job: isize,
@@ -102,12 +123,15 @@ impl Drop for Running {
 /// 运行中的扩展：按 (app_id, service_id) 隔离。
 pub struct Supervisor {
     inner: Mutex<HashMap<(String, String), Running>>,
+    /// v0.7 的临时签名器（壳每次启动一把；随机源不可用时为 None，退化成「不注入」）。
+    signer: Option<crate::svcsession::Signer>,
 }
 
 impl Default for Supervisor {
     fn default() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            signer: crate::svcsession::Signer::try_new().ok(),
         }
     }
 }
@@ -115,6 +139,39 @@ impl Default for Supervisor {
 impl Supervisor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 本实例的公钥（base64url，无 padding）；随机源不可用时 None（= 不注入票据）。
+    pub fn pubkey_b64(&self) -> Option<String> {
+        self.signer.as_ref().map(|s| s.public_b64())
+    }
+
+    /// 给「声明了 `auth:"shell"` 且正在跑」的服务签一张票据；不满足条件 → Err（不注入）。
+    pub fn ticket(&self, app: &str, id: &str, origin: &str) -> Result<String, String> {
+        let Some(signer) = self.signer.as_ref() else {
+            return Err("本实例没有可用的会话签名器".into());
+        };
+        if !self.shell_auth(app, id) {
+            return Err("该服务没有声明 auth:shell".into());
+        }
+        signer.ticket(app, id, origin)
+    }
+
+    /// 该 (app, svc) 是否声明了 `auth:"shell"` 且还在跑。
+    pub fn shell_auth(&self, app: &str, id: &str) -> bool {
+        let Ok(mut map) = self.inner.lock() else {
+            return false;
+        };
+        let key = (app.to_string(), id.to_string());
+        let dead = match map.get_mut(&key) {
+            Some(r) => matches!(r.child.try_wait(), Ok(Some(_))),
+            None => return false,
+        };
+        if dead {
+            map.remove(&key);
+            return false;
+        }
+        map.get(&key).is_some_and(|r| r.shell_auth)
     }
 
     /// 运行中返回端口；进程已退出则顺手回收（崩溃/被外部杀掉后不再假装 running）。
@@ -209,6 +266,14 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // v0.7：声明了 auth:shell 才给公钥与自己的 service id；插件据此验票据。
+        // 公钥不是秘密（私钥只在壳内存），漏进审计/命令行也无害。
+        if spec.auth == SvcAuth::Shell {
+            if let Some(pubkey) = self.pubkey_b64() {
+                cmd.env(crate::svcsession::ENV_PUBKEY, pubkey)
+                    .env(crate::svcsession::ENV_SVC_ID, spec.id.clone());
+            }
+        }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = cmd
@@ -246,6 +311,7 @@ impl Supervisor {
                 port,
                 child,
                 spec_hash: spec.hash(),
+                shell_auth: spec.auth == SvcAuth::Shell,
                 #[cfg(windows)]
                 job,
             },
@@ -350,6 +416,7 @@ mod tests {
             exe: "C:/a.exe".into(),
             args: vec!["web".into(), "-p".into(), "{port}".into()],
             health: "/h".into(),
+            auth: SvcAuth::None,
             artifact_sha256: None,
             cwd: None,
         };
@@ -360,6 +427,13 @@ mod tests {
         c.artifact_sha256 = Some("ab".repeat(32));
         assert_ne!(a.hash(), c.hash(), "换插件版本必须改变 hash");
         assert_eq!(a.hash(), a.clone().hash());
+        let mut d = a.clone();
+        d.auth = SvcAuth::Shell;
+        assert_ne!(
+            a.hash(),
+            d.hash(),
+            "换成壳会话模式必须改变 hash（要重新确认）"
+        );
     }
 
     #[test]
@@ -531,6 +605,7 @@ while ($true) {
                 "{port}".into(),
             ],
             health: "/health".into(),
+            auth: SvcAuth::None,
             artifact_sha256: None,
             cwd: None,
         }

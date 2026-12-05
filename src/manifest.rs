@@ -63,6 +63,9 @@ struct RawSvc {
     health: Option<String>,
     #[serde(default = "default_true")]
     start_on_open: bool,
+    /// v0.7：`"none"`（缺省）| `"shell"`。壳据此决定是否发公钥、注入会话票据。
+    #[serde(default)]
+    auth: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +103,8 @@ pub struct SvcDecl {
     pub args: Vec<String>,
     pub health: String,
     pub start_on_open: bool,
+    /// v0.7：鉴权模式（缺省 `None`）。`Shell` 时壳发公钥并注入 `X-Shell-Session`。
+    pub auth: crate::service::SvcAuth,
 }
 
 /// 单个 App 最多声明的服务数。
@@ -542,6 +547,17 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             return Err(format!("svc.{id} 的 name 为空或过长"));
         }
 
+        // v0.7：auth 只认 "none" / "shell"（缺省 none）；拼错就报错，别让应用静默回落。
+        let auth = match raw.auth.as_deref().map(str::trim) {
+            None | Some("") | Some("none") => crate::service::SvcAuth::None,
+            Some("shell") => crate::service::SvcAuth::Shell,
+            Some(other) => {
+                return Err(format!(
+                    "svc.{id} 的 auth 只能是 none / shell（收到 {other}）"
+                ));
+            }
+        };
+
         out.push(SvcDecl {
             id,
             name,
@@ -553,6 +569,7 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             args: raw.args.clone(),
             health,
             start_on_open: raw.start_on_open,
+            auth,
         });
     }
     Ok(out)
@@ -743,6 +760,8 @@ pub fn parse_plugin_service(
         args: svc.args,
         health,
         start_on_open: true,
+        // v0.7 的壳会话目前只由 manifest 的 `x_shell.svc[].auth` 声明；包内 service 块沿用老行为。
+        auth: crate::service::SvcAuth::None,
     }))
 }
 
@@ -915,6 +934,36 @@ mod tests {
         assert_eq!(d.health, "/api/healthz");
         assert!(d.start_on_open);
         assert!(d.args.iter().any(|a| a.contains("{port}")));
+        assert_eq!(d.auth, crate::service::SvcAuth::None, "缺省鉴权模式是 none");
+    }
+
+    #[test]
+    fn svc_auth_shell_is_parsed_and_unknown_is_rejected() {
+        let json = good_svc().replace(
+            r#""health":"/api/healthz""#,
+            r#""health":"/api/healthz","auth":"shell""#,
+        );
+        let decls =
+            parse_declarations(&svc_json(&json), "https://netdisk.xiaochengxu.dev").unwrap();
+        assert_eq!(decls[0].auth, crate::service::SvcAuth::Shell);
+
+        let bad = good_svc().replace(
+            r#""health":"/api/healthz""#,
+            r#""health":"/api/healthz","auth":"shell-ish""#,
+        );
+        assert!(
+            parse_declarations(&svc_json(&bad), "https://netdisk.xiaochengxu.dev").is_err(),
+            "auth 只认 none / shell，拼错必须报错"
+        );
+
+        let explicit_none = good_svc().replace(
+            r#""health":"/api/healthz""#,
+            r#""health":"/api/healthz","auth":"none""#,
+        );
+        let decls =
+            parse_declarations(&svc_json(&explicit_none), "https://netdisk.xiaochengxu.dev")
+                .unwrap();
+        assert_eq!(decls[0].auth, crate::service::SvcAuth::None);
     }
 
     #[test]
