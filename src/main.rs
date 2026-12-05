@@ -3557,8 +3557,16 @@ impl Shell {
             let picked = match staged {
                 Err(e) => Err(e),
                 Ok(()) => {
+                    // v0.7：声明了 auth:"shell" 时把「壳代认证」写进确认框——用户得知道自己不会被要密码，
+                    // 也得知道壳会为此给插件发公钥、转发时注入 60 秒票据。
+                    let auth_note = if decl_for_thread.auth == crate::service::SvcAuth::Shell {
+                        "\n\n壳会话：XShell 会代这个应用向插件认证（每次启动生成临时密钥、转发时注入 60 秒票据），\
+                         你不需要再给插件设访问密码。"
+                    } else {
+                        ""
+                    };
                     let line = format!(
-                        "{}\n\n位置：{}\nSHA256：{}\n\n插件：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。",
+                        "{}\n\n位置：{}\nSHA256：{}\n\n插件：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。{}",
                         if is_package {
                             "将运行共享插件包内的程序（带本机进程）"
                         } else {
@@ -3569,6 +3577,7 @@ impl Shell {
                         decl_for_thread.name,
                         decl_for_thread.id,
                         decl_for_thread.args.join(" "),
+                        auth_note,
                     );
                     let ok = rfd::MessageDialog::new()
                         .set_title("确认安装插件")

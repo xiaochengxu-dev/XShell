@@ -101,7 +101,7 @@ X-Shell-Session: v1.<base64url(payload)>.<base64url(sig)>
 | 在哪注入 | `svcproxy` 写上游请求时（壳自己构造 HTTP 请求）；**不是**改 WebView2 的请求头（那层没有改请求头的 API） |
 | 请求里已有同名头 | 先删掉页面带来的同名头，再压回壳签的那条——页面无法伪造 |
 | 其它头 | 仍然零注入（`Authorization` / `Cookie` / `Range` / `Content-Type` 原样透传） |
-| 不注入到 | 别的 App 的 svc、别的 host、`/s/<token>/…` 等公开分享路径 |
+| 不注入到 | 别的 App 的 svc、别的 host；`/s/<token>/…` 这类公开分享路径**也会带上**这一条——公开端点本来就不看它，无副作用（不按路径再分一次，少一处能写错的地方） |
 | 失败 | 票据构造失败 → 不注入（上游按未认证处理），转发本身照常 |
 
 > 一次注入解决了两个老问题：① 认证；② `<img>/<video>/<iframe>` 这类**带不了 header** 的请求
@@ -113,6 +113,7 @@ X-Shell-Session: v1.<base64url(payload)>.<base64url(sig)>
 
 1. 读环境变量 `XSHELL_SVC_PUBKEY`（没读到 → **维持现状**：密码模式，不认识就别改任何行为）；
    再读 `XSHELL_SVC_ID`，用它校验票据里的 `svc` 与自己一致。
+   **两个必须成对出现**：只有公钥没有 id（或反之）一律当作「没配置壳会话」——宁可回落密码页，不猜。
 2. 鉴权顺序：`Authorization: Bearer` / Cookie 会话优先 → 否则验 `X-Shell-Session` → 通过即视为
    「本机单用户、经壳转发、属于本 App」，不再要求注册/登录。
 3. `/api/healthz` 新增字段 `"trusted": true|false`（本次请求是否经壳认证）；`trusted:true` 时

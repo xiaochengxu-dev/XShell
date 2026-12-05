@@ -601,3 +601,33 @@ reg query "HKCU\Software\Classes\xshell" /s
 | 12 | 有待确认更新时右键另一个应用 →「检查更新」 | 壳只放一份待审批：新的一次回 `onUpdateQueued`（排队，不替换正在确认的那份）；同一应用则从缓存直接进审阅 |
 | 13 | 面板宽度 340 / 400 / 520（紧凑 / 标准 / 宽敞） | 页头入口与更新页行不溢出；正文单行省略，不换行把行撑高 |
 
+
+---
+
+## 19. v0.7：插件会话（app → 自己的插件免密，壳签发 Ed25519 票据）
+
+> 契约：[xshell-v0.7-插件会话.md](xshell-v0.7-插件会话.md)。目标：声明 `auth:"shell"` 的服务由壳
+> 代应用认证，用户不再给**自己的插件**设访问密码；老壳/未声明时一律回落密码流程。
+
+### 19.1 自动化（`cargo test`）
+
+| 断言 | 覆盖点 |
+|---|---|
+| `svcsession::tests::roundtrip_signature_and_fields` | 票据格式、签名字段、`iat/exp/nonce` |
+| `svcsession::tests::tampered_payload_fails` / `another_key_cannot_forge` | 改载荷、换公钥都必须验签失败 |
+| `svcsession::tests::public_key_is_32_bytes_base64url` | 公钥编码与子进程侧约定一致 |
+| `svcsession::tests::cross_language_vector` | 固定 seed/时间戳/nonce 的**跨语言测试向量**（云匣 Go 侧断言同一串） |
+| `manifest::tests::svc_auth_shell_is_parsed_and_unknown_is_rejected` | `auth` 只认 `none`/`shell`，拼错 `EINVAL` |
+| `service::tests::hash_changes_with_args` | 切片覆盖：改成 `auth:"shell"` 必须改变 spec hash（要重新确认） |
+
+### 19.2 手动场景（真壳 + 云匣插件 0.3.0）
+
+| # | 步骤 | 期望 |
+|---|---|---|
+| 1 | 装 XShell ≥ 0.7.0，装/更新云匣（manifest 声明 `auth:"shell"`） | 批准对话框里能看到启动参数；装完 `svc.start` 成功 |
+| 2 | 打开云匣（插件数据目录为空） | **不出现登录/设密码页**，直接进「我的云盘」；状态栏 `驱动：local · XShell <版本>` |
+| 3 | 看审计 | 有一条 `svc.session {"mode":"shell","ok":true,"pubkey":"…","svc":"xdrive"}`；**没有**逐请求刷屏 |
+| 4 | 关掉壳再开（新密钥）→ 重开云匣 | 仍然免密（插件拿到的是新公钥） |
+| 5 | 把 manifest 的 `auth` 去掉（或换回 0.5.x 壳） | 回到「首次使用：设置一个访问密码」；老行为不变 |
+| 6 | 在页面里手动带一个假的 `X-Shell-Session`（DevTools 不可用时代码审查） | 壳转发前删掉页面带来的同名头，伪造无效 |
+| 7 | 用 `curl` 直连插件 loopback 端口 | 没有票据 → `401 EAUTH`（壳会话只对壳转发的请求生效） |
