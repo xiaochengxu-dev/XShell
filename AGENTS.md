@@ -41,6 +41,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
   动这块逻辑前先看 `docs/xshell-自更新设计.md` §10–§11 与 `src/update.rs` 的单测。
 - 本机只装了 Windows PowerShell 5.1（没有 `pwsh`）：文档里的 `pwsh` 命令要换成
   `powershell -NoProfile -ExecutionPolicy Bypass -File`。
+- **别用 PowerShell 5.1 的 `Get-Content`/`Set-Content` 改含中文的文件**：它按 ANSI 读、按 UTF-8 写
+  （还会带 BOM），`Cargo.toml` 的 description 与中文注释会被写坏、TOML 直接解析失败（2026-12-05 踩过）。
+  改文本用文件编辑工具，或 `[System.IO.File]::WriteAllText($p, $s, (New-Object System.Text.UTF8Encoding($false)))`。
+  提交信息同理：`Out-File -Encoding utf8` 会给首行加 BOM，用上面的 `WriteAllText` 写消息文件再 `git commit -F`。
+- **构建时 release exe 被运行中的壳占用**：`cargo build --release` 会报「拒绝访问」。把
+  `target/release/xshell.exe` **改名**（自更新同款手法）再构建，别去杀用户正在跑的壳。
+- **轮询 Actions 用 `gh`**：未认证 REST API 60 次/小时，发版轮询会撞 403（2026-12-05 撞过）。
+  `gh run list --workflow release.yml` / `gh release view vX.Y.Z --json ...` 更稳；
+  站点侧的验收看 `latest.json` 与 `/xshell.exe` 的 302。
 - `target/`、`.screenshots/`、`.trae-html-share-packages/` 已在 `.gitignore`，别硬加进来。
 - 改了能力边界（新增权限、新出口）**先改契约文档再改代码**——壳和应用的兼容性靠那份契约，不靠实现。
 - **深链 `xshell://` 只预填、不安装**：协议入口把 URL 交给面板安装页，权限审批一步都不能省。
