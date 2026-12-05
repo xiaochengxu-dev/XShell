@@ -42,3 +42,22 @@
 - 清理是**不可恢复**的删除，所以列表只显示注册表外的目录、且删除前必确认。
 - 体积统计是 best-effort（跳过坏文件/无权限项），与资源管理器的数字可能有小差。
 - 本页只管「残留」；已安装应用的占用要不要也做成一个面板（每应用多少 MB），还没做。
+
+## 发布核对（v0.5.11）
+
+| 项 | 值 |
+|---|---|
+| tag | `v0.5.11`（提交 `9058a4f`），含前一条 `1dfa287`（偶发测试修复） |
+| 流水线 | Release run `47518617037` `completed success`，6m45s；CI 同 tag 绿 |
+| Release | 非 draft / 非 prerelease，published 2026-12-05T12:21:14Z；exe 4,541,952 B |
+| 站点 | `latest.json` version=0.5.11；`/xshell.exe` → 302 `/dl/xshell-0.5.11.exe` |
+| 哈希 | GitHub `SHA256SUMS.txt` = 站点 `latest.json.sha256` = 经站点下载复算 = `34efa9c885b5976e21e01bb8f8a677034815b5ff2cc0cf98bac4fbfb4305d53d` |
+
+## 教训
+
+- **不要用 PowerShell 5.1 的 `Get-Content`/`Set-Content` 改含中文的 UTF-8 文件**：它按 ANSI 读、
+  按 UTF-8 写，`Cargo.toml` 的 description 与中文注释会被写成乱码、TOML 直接解析失败。
+  要么用文件编辑工具，要么 `[System.IO.File]::ReadAllText/WriteAllText` + `UTF8Encoding($false)`。
+- 轮询 GitHub Actions 用未认证 API 会撞 60 次/小时限速（403）：本机有 `gh`，用
+  `gh run list --workflow release.yml` / `gh release view` 更稳。
+
