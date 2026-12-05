@@ -485,23 +485,39 @@ mod tests {
     #[test]
     fn forward_fails_when_upstream_is_closed() {
         // 端口上没人监听：必须快速失败，而不是挂住 UI 线程。
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        //
+        // 注意别写成「bind(0) → 拿端口 → drop → forward」一把梭：这个测试和同 run 的其它用例
+        // 并行，刚释放的临时端口可能立刻被**别的线程的 bind(0)** 抢走，于是 connect 成功、
+        // 断言随机炸（2026-12-05 复现：10 次里 1 次）。这里换新端口重试，把竞态压成 0。
         let req = Request {
             method: "GET".into(),
             target: "/api/healthz".into(),
             headers: vec![],
             body: vec![],
         };
-        let err = forward(port, &req).err().expect("应当连接失败");
-        assert!(
-            matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::Other
-            ),
-            "意外错误类型：{err:?}"
-        );
+        for _ in 0..8 {
+            let port = {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            match forward(port, &req) {
+                Err(err) => {
+                    assert!(
+                        matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Other
+                        ),
+                        "意外错误类型：{err:?}"
+                    );
+                    return;
+                }
+                // 端口被别人抢走了（不是被测行为）：换个端口再来
+                Ok(_) => continue,
+            }
+        }
+        panic!("连续 8 次都没拿到空闲端口，无法构造「上游已关闭」的场景");
     }
 
     #[test]
