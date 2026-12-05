@@ -87,3 +87,22 @@
 | 真机确认框文案看不出「壳会话」模式 | 对话框补一行说明（0.7.1，已在真壳确认显示） |
 
 > 0.7.1 与云匣 0.3.1 已分别发版/发站；本机壳与插件均为发布版本，`latest.json = 0.7.1`。
+
+## 第二轮自审：把「会话已过期」和「下载 401」查到底（0.7.2 / 云匣 0.3.2）
+
+用户反馈：装插件（下载那两分钟里）看到「会话已过期，请重新登录」+ 密码框。顺着这条线挖出三个真 bug：
+
+| # | 根因 | 修法 |
+|---|---|---|
+| 1 | `net.fetch` / `net.download` 把 `https://svc.localhost/<id>/…` 改写成 loopback 时**没注入票据**（v0.7 只接了 WebView2 那条路），声明 `auth:"shell"` 的插件把这批请求判 401 | 壳 0.7.2：新增 `svc_session_header()`，两条 `net.*` 路径改写后都补 `X-Shell-Session`，并先删页面自带的同名头 |
+| 2 | 云匣把 401 一律当「会话过期」踢回登录页——壳里那页没有任何可用入口 | 云匣：`healthz.trusted` 时置 `shellSessionMode`，`onUnauthorized` 在该模式下直接忽略；显式 logout 复位 |
+| 3 | `/api/download` 自带一套鉴权（session token 或 `st/exp` 短签名），**不认壳票据** → 壳会话下「下载到本机」必 401 | 云匣 0.3.2：`downloadAuthorized` 先认壳票据 |
+
+顺带修掉：云匣 `fs.dir.request` 传 `label` 而壳契约要 `slug` → 壳内下载第一步就 `EINVAL`
+（壳在 `<DataRoot>/shared/<slug>/` 建目录再授权）；改成 `slug: "xdrive-download"`。
+
+验证：
+- 不经壳：固定 seed 签一条当前时刻票据 → 0.3.2 `/api/download` 带票据 200、不带 401；`/api/list` 带票据 200。
+- 真壳（0.7.2 + 0.3.2）：选中 `img_0004.png` 点「下载」→ `fs.dir.request ok` → `dl.start` → `dl.done size=1012718`，
+  文件落在 `XShellData\shared\xdrive-download\`。修之前同一操作是 `dl.deny reason=status`（401）。
+- 发版：`v0.7.2` Actions 成功、`latest.json = 0.7.2`；云匣 `build=02bea39`、插件 sha `b31223512…`。
