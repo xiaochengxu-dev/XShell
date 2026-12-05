@@ -73,15 +73,21 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 | 「一键全部撤销」 | 期望权限与申请目录清空，基线与自有目录保留；应用仍可读写自有目录 |
 | 运行中关闭 `fs.own`（基线） | 不允许（基线不可撤销，调用返回错误） |
 
-## 5. P5：卸载闭环
+## 5. P5：卸载闭环（2026-12-05 起「默认保留配置与数据」）
 
 | 步骤 | 预期 |
 |---|---|
-| 面板右键 →「卸载删除」并确认 | 窗口关闭、面板列表移除 |
-| 检查 `<DataRoot>/apps/<app_id>/` | 不存在 |
-| 检查 `<DataRoot>/webview/<app_id>/` | 不存在（WebView2 分区已清） |
+| 面板右键 →「卸载…」 | 弹出选项对话框：两个勾选框**默认不勾**（保留配置 / 保留数据），按钮「取消 / 卸载」 |
+| 直接点「卸载」 | 窗口关闭、面板列表移除；`<DataRoot>/apps/<app_id>/data/` **仍在**；`webview/<app_id>/` **仍在** |
+| 勾「同时删除配置信息」再卸载 | `webview/<app_id>/` 不存在 |
+| 勾「同时删除应用数据」再卸载 | `apps/<app_id>/` 不存在 |
 | 检查 `shell.db` | `apps` / `perm_grants` / `dir_grants` / `window_prefs` 均无该 app_id 行 |
-| 检查 `<DataRoot>/audit/` | 存在 `uninstall` 事件 |
+| 检查 `<DataRoot>/audit/` | 存在 `uninstall` 事件，detail 带 `purge_data` |
+| 保留后重装同一应用 | 打开后能读到 `apps/<app_id>/data/` 里的旧文件；音乐目录授权需重新点一次（授权记录属于权限） |
+
+- 单测：`uninstall_keeps_app_data_by_default`、`uninstall_purge_data_removes_app_dir`、
+  `reinstall_after_keep_can_read_preserved_data`、`install_rollback_keeps_preserved_data_dir`、
+  `uninstall_dialog_keeps_config_and_data_by_default`（面板文案/参数防回退）。
 
 ## 6. 更新检测与再审批
 

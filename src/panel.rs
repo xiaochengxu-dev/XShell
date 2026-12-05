@@ -307,6 +307,34 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .menu .mi.header:hover { background:transparent; }
   .menu .sep { height:1px; margin:5px 6px; background:var(--line-soft); }
 
+  /* ---------- 对话框（卸载选项等） ---------- */
+  .modal-mask {
+    position:fixed; inset:0; z-index:400; background:rgba(0,0,0,.45);
+    display:flex; align-items:center; justify-content:center; padding:16px;
+  }
+  .modal {
+    width:min(380px, 100%); max-height:calc(100vh - 32px); overflow-y:auto;
+    background:var(--bg-elev); border:1px solid var(--line); border-radius:12px;
+    box-shadow:var(--shadow); padding:16px;
+  }
+  .modal h3 { margin:0 0 6px; font-size:13.5px; color:var(--fg); }
+  .modal .modal-desc { margin:0 0 4px; color:var(--dim); font-size:12px; line-height:1.65; }
+  .modal .opt {
+    display:flex; gap:9px; align-items:flex-start; padding:10px 2px;
+    border-top:1px solid var(--line-soft); cursor:pointer;
+  }
+  .modal .opt input { margin:2px 0 0; flex:none; }
+  .modal .opt b { display:block; font-weight:600; font-size:12.5px; color:var(--fg); }
+  .modal .opt em { display:block; color:var(--dim); font-size:11.5px; line-height:1.55; font-style:normal; margin-top:2px; }
+  .modal .row { display:flex; justify-content:flex-end; gap:8px; margin-top:14px; }
+  .modal .btn {
+    padding:6px 14px; border-radius:7px; border:1px solid var(--line);
+    background:var(--card); color:var(--fg); cursor:pointer; font-size:12px;
+  }
+  .modal .btn:hover { background:var(--card-hover); }
+  .modal .btn.danger { background:var(--danger); border-color:var(--danger); color:#fff; }
+  .modal .btn.danger:hover { filter:brightness(1.06); }
+
   /* ---------- 拖拽改尺寸热区 ---------- */
   #grips { position:fixed; inset:0; z-index:300; pointer-events:none; }
   .grip { position:fixed; pointer-events:auto; z-index:300; }
@@ -715,6 +743,54 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     m.style.top = py + 'px';
     menuEl = m;
   }
+  // 卸载：只删"应用本身"（安装记录 / 权限 / 窗口位置 / 图标）。配置信息与应用数据
+  // 默认保留，重装同一个应用后可以接着用；要删必须在这里显式勾选（§4.3）。
+  function openUninstallDialog(appId) {
+    closeMenu();
+    var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
+    var mask = document.createElement('div');
+    mask.className = 'modal-mask';
+    mask.innerHTML =
+      '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="uninstall-title">' +
+        '<h3 id="uninstall-title">卸载「' + esc(a.name || appId) + '」</h3>' +
+        '<p class="modal-desc">只删掉应用本身（安装记录、权限、窗口位置、图标）。' +
+          '配置信息与应用数据默认<b>保留</b>，以后重装同一个应用可以直接接着用。</p>' +
+        '<label class="opt"><input type="checkbox" data-opt="config">' +
+          '<span><b>同时删除配置信息</b>' +
+          '<em>应用在本机存储里的偏好（主题、上次打开的页面、登录状态等）。删掉后重装回到默认设置。</em></span></label>' +
+        '<label class="opt"><input type="checkbox" data-opt="data">' +
+          '<span><b>同时删除应用数据</b>' +
+          '<em>应用写进数据目录的文件（曲库、文档、缓存、已装插件）。删除后不可恢复。</em></span></label>' +
+        '<div class="row">' +
+          '<button type="button" class="btn" data-act="cancel">取消</button>' +
+          '<button type="button" class="btn danger" data-act="go">卸载</button>' +
+        '</div>' +
+      '</div>';
+    function close() { mask.remove(); document.removeEventListener('keydown', onKey); }
+    function onKey(ev) { if (ev.key === 'Escape') { close(); } }
+    mask.addEventListener('click', function (ev) {
+      if (ev.target === mask) { close(); return; }
+      var act = ev.target.closest && ev.target.closest('[data-act]');
+      if (!act) return;
+      if (act.dataset.act === 'cancel') { close(); return; }
+      var purgeConfig = !!mask.querySelector('[data-opt="config"]').checked;
+      var purgeData = !!mask.querySelector('[data-opt="data"]').checked;
+      close();
+      host('apps.uninstall', {
+        app_id: appId, purge_config: purgeConfig, purge_data: purgeData
+      }).then(function (r) {
+        var kept = [];
+        if (r && r.kept_config) kept.push('配置');
+        if (r && r.kept_data) kept.push('数据');
+        toastInfo(kept.length ? ('已卸载，' + kept.join('与') + '已保留') : '已卸载（配置与数据已删除）');
+        refresh();
+      }).catch(function (e) { toastErr(e); });
+    });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(mask);
+    var first = mask.querySelector('[data-opt="config"]');
+    if (first) first.focus();
+  }
   function showAppMenu(x, y, appId) {
     var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
     var items = [
@@ -725,11 +801,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       a.running ? { label: '结束运行', action: function () {
           host('apps.stop', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
         } } : null,
-      { label: '卸载…', danger: true, action: function () {
-          if (window.confirm('卸载该应用？将删除其权限、目录数据与本地存储分区，且不可恢复。')) {
-            host('apps.uninstall', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
-          }
-        } }
+      { label: '卸载…', danger: true, action: function () { openUninstallDialog(appId); } }
     ].filter(Boolean);
     openMenu(items, x, y);
   }
@@ -2209,5 +2281,25 @@ mod tests {
         assert!(html.contains("id=\"btnUpdates\""));
         assert!(html.contains("function renderUpdates()"));
         assert!(html.contains("onUpdateQueued: function (appId)"));
+    }
+
+    /// 卸载默认保留配置与数据（§4.3）。这条守的是"别又退回一键全删"：
+    /// 菜单必须弹带勾选框的对话框，且请求里明确带 purge_config / purge_data。
+    #[test]
+    fn uninstall_dialog_keeps_config_and_data_by_default() {
+        let html = panel_html();
+        assert!(html.contains("function openUninstallDialog(appId)"));
+        assert!(html.contains("openUninstallDialog(appId);"));
+        assert!(
+            !html.contains("卸载该应用？将删除其权限、目录数据与本地存储分区"),
+            "不得回退成一键全删的 confirm"
+        );
+        assert!(html.contains("data-opt=\"config\""));
+        assert!(html.contains("data-opt=\"data\""));
+        assert!(html.contains("purge_config: purgeConfig"));
+        assert!(html.contains("purge_data: purgeData"));
+        // 勾选框默认不勾：默认保留
+        assert!(!html.contains("data-opt=\"config\" checked"));
+        assert!(!html.contains("data-opt=\"data\" checked"));
     }
 }

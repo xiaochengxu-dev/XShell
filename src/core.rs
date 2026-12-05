@@ -130,11 +130,17 @@ impl Core {
             anyhow::bail!("未批准 fs.dir.request 权限，不能创建申请目录");
         }
 
+        // 目录是"用户已有资产"的判据：装之前就存在 → 可能是上次卸载时保留的数据，回滚时不能删。
+        let app_dir_existed = self.data_root.app_dir(app_id).exists();
         let result = self.install_inner(m, app_id, approved, dirs, icon);
         if result.is_err() {
-            // 回滚（先删库再删目录；库删失败也不阻断目录清理）
+            // 回滚：撤掉"这次安装加的东西"（注册表行 + 图标）；全新安装连目录一起清，
+            // 但**已有目录必须留着**——里面可能是上次卸载时保留的用户数据（§4.3），安装失败不该连坐。
             let _ = self.db.delete_app(app_id);
-            let _ = std::fs::remove_dir_all(self.data_root.app_dir(app_id));
+            let _ = std::fs::remove_file(self.data_root.app_dir(app_id).join("icon.png"));
+            if !app_dir_existed {
+                let _ = std::fs::remove_dir_all(self.data_root.app_dir(app_id));
+            }
         }
         result
     }
@@ -340,13 +346,25 @@ impl Core {
         Ok(())
     }
 
-    /// 卸载：删注册表（级联清权限表与目录授权表）+ 删 App 私有目录。
+    /// 卸载（§4.3）：删注册表（级联清权限表 / 目录授权表 / 浮层偏好 / 快捷键 / 媒体句柄）与应用图标。
     ///
-    /// WebView2 存储分区的清理由调用方在窗口关闭后执行（见 `main`）。
-    pub fn uninstall(&self, app_id: &str) -> Result<()> {
+    /// 目录策略（2026-12-05 起，见 §4.3「卸载语义」）：**默认保留** `apps/<app_id>/data/`——
+    /// 那是用户的东西（曲库、文档、缓存、插件），卸载应用不该连坐；只有 `purge_data` 才整套删。
+    /// WebView2 存储分区不在这里处理：它要求窗口先关掉，由调用方按 `purge_config` 决定。
+    pub fn uninstall(&self, app_id: &str, purge_data: bool) -> Result<()> {
         self.db.delete_app(app_id)?;
-        let _ = std::fs::remove_dir_all(self.data_root.app_dir(app_id));
-        self.audit.record("uninstall", Some(app_id), json!({}));
+        let app_dir = self.data_root.app_dir(app_id);
+        // 图标属于"应用本身"，跟记录一起删；数据/临时目录按策略处理。
+        let _ = std::fs::remove_file(app_dir.join("icon.png"));
+        let _ = std::fs::remove_dir_all(self.data_root.app_tmp_dir(app_id));
+        if purge_data {
+            let _ = std::fs::remove_dir_all(&app_dir);
+        }
+        self.audit.record(
+            "uninstall",
+            Some(app_id),
+            json!({ "purge_data": purge_data }),
+        );
         Ok(())
     }
 
@@ -913,6 +931,34 @@ mod tests {
         assert!(env.core.db.list_grants("app-rollback").unwrap().is_empty());
     }
 
+    /// 上次卸载保留的数据不能被"这次安装失败"连坐删掉。
+    #[test]
+    fn install_rollback_keeps_preserved_data_dir() {
+        let env = Env::new();
+        let keep = env.root.join("apps/app-keep/data/library.json");
+        std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        std::fs::write(&keep, "{\"kept\":true}").unwrap();
+
+        let dirs = vec![DirRequestSpec {
+            slug: "bad slug".into(),
+            mode: "rw".into(),
+        }];
+        assert!(
+            env.core
+                .install(
+                    &manifest("https://example.com", &["fs.dir.request"]),
+                    "app-keep",
+                    &strings(&["fs.dir.request"]),
+                    &dirs,
+                    None,
+                )
+                .is_err()
+        );
+        assert!(env.core.db.get_app("app-keep").unwrap().is_none());
+        // 已有目录 = 用户资产：回滚只撤注册行，不删文件
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "{\"kept\":true}");
+    }
+
     #[test]
     fn set_perm_respects_declared_upper_bound() {
         let env = Env::new();
@@ -986,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_removes_rows_dirs_and_cascades() {
+    fn uninstall_removes_rows_and_cascades() {
         let env = Env::new();
         env.core
             .install(
@@ -1002,11 +1048,83 @@ mod tests {
             .unwrap();
         assert!(env.root.join("apps/app-1/data").is_dir());
 
-        env.core.uninstall("app-1").unwrap();
+        env.core.uninstall("app-1", false).unwrap();
         assert!(env.core.db.get_app("app-1").unwrap().is_none());
-        assert!(!env.root.join("apps/app-1").exists());
         assert!(env.core.db.list_grants("app-1").unwrap().is_empty());
         assert!(env.core.db.list_dir_grants("app-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn uninstall_keeps_app_data_by_default() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        std::fs::write(env.root.join("apps/app-1/data/library.json"), "{\"a\":1}").unwrap();
+
+        env.core.uninstall("app-1", false).unwrap();
+
+        // 注册信息（应用本体）没了，数据还在
+        assert!(env.core.db.get_app("app-1").unwrap().is_none());
+        assert!(env.root.join("apps/app-1/data/library.json").is_file());
+        // 临时目录属于缓存，卸载即清
+        assert!(!env.root.join("apps/app-1/tmp").exists());
+    }
+
+    #[test]
+    fn uninstall_purge_data_removes_app_dir() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        std::fs::write(env.root.join("apps/app-1/data/library.json"), "{}").unwrap();
+
+        env.core.uninstall("app-1", true).unwrap();
+
+        assert!(!env.root.join("apps/app-1").exists());
+    }
+
+    /// 需求：卸载时保留的数据，重装同一个 app_id 之后必须还能读（fs.own 授权重建到同一路径）。
+    #[test]
+    fn reinstall_after_keep_can_read_preserved_data() {
+        let env = Env::new();
+        let m = manifest("https://example.com", &[]);
+        env.core.install(&m, "app-1", &[], &[], None).unwrap();
+        let own = own_grant(&env.core, "app-1");
+        env.core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.write",
+                &json!({ "dir": own.grant_id, "rel": "library.json", "data": "{\"kept\":true}" }),
+            )
+            .unwrap();
+        env.core.uninstall("app-1", false).unwrap();
+
+        env.core.install(&m, "app-1", &[], &[], None).unwrap();
+        let own2 = own_grant(&env.core, "app-1");
+        let read = env
+            .core
+            .app_call(
+                "app-1",
+                "https://example.com",
+                "fs.read",
+                &json!({ "dir": own2.grant_id, "rel": "library.json" }),
+            )
+            .unwrap();
+        assert_eq!(read["data"], "{\"kept\":true}");
     }
 
     #[test]

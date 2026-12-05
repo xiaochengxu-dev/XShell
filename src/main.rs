@@ -1809,8 +1809,18 @@ impl Shell {
             }
             "apps.uninstall" => {
                 let app_id = str_arg(args, "app_id")?;
-                self.uninstall(&app_id).map_err(ioe)?;
-                Ok(json!({ "ok": true }))
+                // 默认都保留：卸载只删"应用本身"，配置与应用数据要用户显式勾选才删（§4.3）
+                let purge_config = args
+                    .get("purge_config")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let purge_data = args
+                    .get("purge_data")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.uninstall(&app_id, purge_config, purge_data)
+                    .map_err(ioe)?;
+                Ok(json!({ "ok": true, "kept_config": !purge_config, "kept_data": !purge_data }))
             }
             "apps.perms" => {
                 let app_id = str_arg(args, "app_id")?;
@@ -6203,21 +6213,31 @@ impl Shell {
         }
     }
 
-    /// 卸载（§4.3 三件事）：吊销会话 → 关窗 → 删注册表与目录 → 清 WebView2 存储分区。
-    fn uninstall(&mut self, app_id: &str) -> anyhow::Result<()> {
+    /// 卸载（§4.3）：吊销会话 → 关窗 → 删注册表/权限/图标 →（按需）清 WebView2 分区 →（按需）删数据目录。
+    ///
+    /// 默认 `purge_config = purge_data = false`：配置（WebView2 分区里的 localStorage/IndexedDB）与
+    /// 应用数据（`apps/<app_id>/data`）都留着，重装同一个应用后直接接着用。
+    fn uninstall(
+        &mut self,
+        app_id: &str,
+        purge_config: bool,
+        purge_data: bool,
+    ) -> anyhow::Result<()> {
         // 1. 关窗（同时吊销会话，释放 WebView2 对分区目录的占用）
         self.close_app(app_id);
 
-        // 2. 删注册表 + 权限 + 目录授权 + App 私有目录
-        self.core.uninstall(app_id)?;
+        // 2. 删注册表 + 权限 + 目录授权 + 图标（数据目录按 purge_data 处理）
+        self.core.uninstall(app_id, purge_data)?;
 
         // 3. 清 WebView2 存储分区（每 App 独立 UserDataFolder，整目录删除即彻底清空）
-        let webview_dir = self.core.data_root.app_webview_dir(app_id);
-        for _ in 0..5 {
-            match std::fs::remove_dir_all(&webview_dir) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(120)),
+        if purge_config {
+            let webview_dir = self.core.data_root.app_webview_dir(app_id);
+            for _ in 0..5 {
+                match std::fs::remove_dir_all(&webview_dir) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(120)),
+                }
             }
         }
         Ok(())

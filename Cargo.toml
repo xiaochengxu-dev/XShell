@@ -1,8 +1,8 @@
 [package]
 name = "xshell"
-version = "0.5.9"
+version = "0.5.10"
 edition = "2024"
-description = "Windows 托盘应用壳：远程 PWA + 跨源可信能力桥 + 零残留卸载"
+description = "Windows 托盘应用壳：远程 PWA + 跨源可信能力桥 + 可撤销卸载（配置与数据默认保留）"
 license = "MIT"
 repository = "https://github.com/xiaochengxu-dev/XShell"
 readme = "README.md"
