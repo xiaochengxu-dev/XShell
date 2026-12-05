@@ -63,3 +63,15 @@
   显示体积、可删）。
 - 卸载后重装能读数据的前提是 **`app_id` 不变**（`sha256(origin#manifest_id)`）：
   换域名或改 manifest `id` 就等于换了个应用，旧数据留在磁盘但新应用找不到。
+
+## 发布核对（v0.5.10）
+
+| 项 | 值 |
+|---|---|
+| tag | `v0.5.10`（提交 `4cb5437`），注释标签，一个 tag 只发一次 |
+| CI | tests 206 + 6 全绿（含 `check-exe -ExpectedVersion 0.5.10`） |
+| Release | `v0.5.10`，非 draft / 非 prerelease；4 个资产（exe 4,531,712 B / SHA256SUMS 77 B / THIRD-PARTY-NOTICES 1,165,737 B / LICENSE 1,072 B） |
+| 流水线 | Release run 与 CI run 均 `completed success`，`published_at` 2026-12-05T12:01:26Z |
+| 站点 | `latest.json` version=0.5.10、sha256=`59d8e392…07b5`；`/xshell.exe` → 302 `/dl/xshell-0.5.10.exe` |
+| 哈希 | GitHub `SHA256SUMS.txt` = 站点 `latest.json.sha256` = 经站点下载后本地复算 `59d8e39277c544e9dec643ccaee9424b6381f775faea93048d5aae3e772307b5` |
+| 本机构建 | 运行中的 `target/release/xshell.exe` 先改名（自更新同款手法）再 `cargo build --release`，不打断正在跑的壳进程 |
