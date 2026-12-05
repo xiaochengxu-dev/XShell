@@ -2,7 +2,10 @@
 
 - logid: `20261205-svc-session`
 - 时间: 2026-12-05（Asia/Shanghai）
-- 状态: 本地门禁通过；**待真机闭环 + 打 tag 发版**（0.7.0）
+- 状态: **已闭环**——本地门禁通过；云匣插件 0.3.0 已发站；**v0.7.0 已发版并同步到
+  <https://xshell.xiaochengxu.dev/>（latest.json = 0.7.0，sha256 a75ee0c3…）**；
+  本机真壳实测：清掉后端地址后重开云匣 → 不出现任何密码页 → 直接进「我的云盘」，审计有
+  `svc.session {"mode":"shell","ok":true,"pubkey":"eRkyJ8V8","svc":"xdrive"}`。
 - 触发: 用户要求「XShell 要处理好 app 和插件的关系，app 应该能访问自己的插件」。
   实测现场：云匣（xdrive 0.2.0）在 XShell 0.5.11 里首启要求用户给**自己的插件**设访问密码。
 
@@ -49,6 +52,11 @@
 - 跨语言向量：Rust `svcsession::tests::cross_language_vector` 与 Go
   `api.TestShellTicketCrossLanguageVector` 断言同一串票据与公钥。
 - 云匣 `go vet ./...` / `go test ./...` / `node tools/check-web.js`（105 项）全绿。
+- 真机闭环（2026-12-05 22:31）：壳换成 0.7.0 → 打开云匣 → `svc.install` 下载新插件 9904128 B
+  （sha `100d4f7c…`）→ 用户确认 → `svc.start` → 页面直接进主界面（驱动：local · XShell 0.7.0，0 项）。
+  注：本机应用记录里的 manifest 快照是用 `shell.db` 直写刷新的（面板「更新」入口在 UIA 自动化下不稳定），
+  等价于「更新应用」那一步；权限与数据目录未动。
+- 发布：tag `v0.7.0` → Actions 6m50s 成功 → GitHub Release + `latest.json` 同步。
 
 ## 注意
 
