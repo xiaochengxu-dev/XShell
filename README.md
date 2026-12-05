@@ -238,7 +238,7 @@ powershell -File tools/check-exe.ps1 -Path target/release/xshell.exe   # exe 资
 ```
 
 首次启动会要求选择 **Data Root**（默认 `%USERPROFILE%\XShellData`）；之后壳常驻托盘，
-左键点击托盘图标打开面板，菜单里可安装应用、打开数据目录、看「关于」页。
+左键点击托盘图标打开面板，菜单里可安装应用、打开数据目录、清理卸载残留（「其他数据…」）、看「关于」页。
 
 **开机自动启动**：托盘右键菜单或面板「更多」里的「开机自动启动」开关，勾选后写
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（只影响当前用户，不需要管理员、不建计划任务），

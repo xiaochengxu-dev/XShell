@@ -28,6 +28,53 @@ pub struct Core {
     pub audit: Audit,
 }
 
+/// DataRoot 里「注册表之外」的一坨目录：卸载时保留了配置/数据、但还没重装的应用（§4.3）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OrphanDir {
+    pub app_id: String,
+    /// `apps/<app_id>/` 的字节数；目录不存在为 None。
+    pub data_bytes: Option<u64>,
+    /// `webview/<app_id>/`（配置/本地存储）的字节数；目录不存在为 None。
+    pub config_bytes: Option<u64>,
+    /// 两个目录里最新的修改时间（ms）。
+    pub modified_ms: u64,
+}
+
+/// 目录名守卫：残留目录的删除只接受"一个名字"，绝不接受路径。
+fn safe_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 递归算目录占用与最新修改时间；读不到的条目直接跳过（best-effort，不因一个坏文件整页失败）。
+fn dir_usage(path: &Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut newest = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let Ok(meta) = ent.metadata() else { continue };
+            if let Ok(modified) = meta.modified() {
+                if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    newest = newest.max(d.as_millis() as u64);
+                }
+            }
+            if meta.is_dir() {
+                stack.push(ent.path());
+            } else {
+                bytes += meta.len();
+            }
+        }
+    }
+    (bytes, newest)
+}
+
 impl Core {
     pub fn new(data_root: DataRoot) -> Result<Self> {
         data_root
@@ -366,6 +413,96 @@ impl Core {
             json!({ "purge_data": purge_data }),
         );
         Ok(())
+    }
+
+    /// 列出 DataRoot 里注册表之外的目录（卸载时保留了配置/数据、但没重装的应用）。
+    ///
+    /// 只扫 `apps/` 与 `webview/`；跳过壳自己的 `_shell` 分区；已注册的应用不列。
+    pub fn list_orphans(&self) -> Result<Vec<OrphanDir>> {
+        let mut names: Vec<String> = Vec::new();
+        for dir in [self.data_root.apps_dir(), self.data_root.webview_dir()] {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                if !ent.path().is_dir() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name == "_shell" || !safe_dir_name(&name) || names.contains(&name) {
+                    continue;
+                }
+                names.push(name);
+            }
+        }
+        names.sort();
+
+        let mut out = Vec::new();
+        for app_id in names {
+            if self.db.get_app(&app_id)?.is_some() {
+                continue; // 还装着的应用不算残留
+            }
+            let data_dir = self.data_root.app_dir(&app_id);
+            let config_dir = self.data_root.app_webview_dir(&app_id);
+            let (data_bytes, data_at) = if data_dir.is_dir() {
+                let (b, t) = dir_usage(&data_dir);
+                (Some(b), t)
+            } else {
+                (None, 0)
+            };
+            let (config_bytes, config_at) = if config_dir.is_dir() {
+                let (b, t) = dir_usage(&config_dir);
+                (Some(b), t)
+            } else {
+                (None, 0)
+            };
+            out.push(OrphanDir {
+                app_id,
+                data_bytes,
+                config_bytes,
+                modified_ms: data_at.max(config_at),
+            });
+        }
+        Ok(out)
+    }
+
+    /// 删除某个残留应用的配置 / 数据，返回释放的字节数。
+    ///
+    /// 只接受目录名（拒绝任何路径分隔符）；**仍注册着的应用会被拒绝**（要走 `uninstall`，
+    /// 那里会先关窗口、再按勾选处理）。
+    pub fn remove_orphan(
+        &self,
+        app_id: &str,
+        remove_data: bool,
+        remove_config: bool,
+    ) -> Result<u64> {
+        anyhow::ensure!(safe_dir_name(app_id), "目录名不合法");
+        anyhow::ensure!(app_id != "_shell", "壳自己的存储分区不可在这里删除");
+        anyhow::ensure!(
+            self.db.get_app(app_id)?.is_none(),
+            "该应用仍处于安装状态，请用「卸载」"
+        );
+        let mut freed = 0u64;
+        if remove_data {
+            let p = self.data_root.app_dir(app_id);
+            if p.is_dir() {
+                freed += dir_usage(&p).0;
+                std::fs::remove_dir_all(&p).with_context(|| format!("删除 {app_id} 数据失败"))?;
+            }
+        }
+        if remove_config {
+            let p = self.data_root.app_webview_dir(app_id);
+            if p.is_dir() {
+                freed += dir_usage(&p).0;
+                std::fs::remove_dir_all(&p).with_context(|| format!("删除 {app_id} 配置失败"))?;
+            }
+        }
+        self.audit.record(
+            "orphan.remove",
+            Some(app_id),
+            json!({ "data": remove_data, "config": remove_config, "freed": freed }),
+        );
+        Ok(freed)
     }
 
     // ---------------- 权限管理（§6.6） ----------------
@@ -1125,6 +1262,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(read["data"], "{\"kept\":true}");
+    }
+
+    #[test]
+    fn list_orphans_only_reports_unregistered_dirs() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        // 一个"卸载时保留了数据"的应用：注册表里没有，但两个目录都在
+        let orphan = "0123456789abcdef";
+        std::fs::create_dir_all(env.root.join(format!("apps/{orphan}/data/notes"))).unwrap();
+        std::fs::write(
+            env.root.join(format!("apps/{orphan}/data/notes/a.txt")),
+            "12345",
+        )
+        .unwrap();
+        std::fs::create_dir_all(env.root.join(format!("webview/{orphan}/EBWebView"))).unwrap();
+        std::fs::write(
+            env.root.join(format!("webview/{orphan}/EBWebView/x")),
+            "123",
+        )
+        .unwrap();
+        // 壳自己的分区不该被当成残留
+        std::fs::create_dir_all(env.root.join("webview/_shell/EBWebView")).unwrap();
+
+        let list = env.core.list_orphans().unwrap();
+        assert_eq!(list.len(), 1, "只应列出注册表之外的目录");
+        let o = &list[0];
+        assert_eq!(o.app_id, orphan);
+        assert_eq!(o.data_bytes, Some(5));
+        assert_eq!(o.config_bytes, Some(3));
+        assert!(o.modified_ms > 0);
+    }
+
+    #[test]
+    fn remove_orphan_deletes_only_selected_parts() {
+        let env = Env::new();
+        let orphan = "abcdef0123456789";
+        std::fs::create_dir_all(env.root.join(format!("apps/{orphan}/data"))).unwrap();
+        std::fs::write(env.root.join(format!("apps/{orphan}/data/a.bin")), [0u8; 8]).unwrap();
+        std::fs::create_dir_all(env.root.join(format!("webview/{orphan}"))).unwrap();
+        std::fs::write(env.root.join(format!("webview/{orphan}/b.bin")), [0u8; 4]).unwrap();
+
+        let freed = env.core.remove_orphan(orphan, true, false).unwrap();
+        assert_eq!(freed, 8);
+        assert!(!env.root.join(format!("apps/{orphan}")).exists());
+        assert!(
+            env.root.join(format!("webview/{orphan}")).exists(),
+            "没勾配置就别删"
+        );
+
+        let freed = env.core.remove_orphan(orphan, false, true).unwrap();
+        assert_eq!(freed, 4);
+        assert!(!env.root.join(format!("webview/{orphan}")).exists());
+        assert!(env.core.list_orphans().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_orphan_rejects_registered_app_and_unsafe_names() {
+        let env = Env::new();
+        env.core
+            .install(
+                &manifest("https://example.com", &[]),
+                "app-1",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert!(
+            env.core.remove_orphan("app-1", true, true).is_err(),
+            "还装着的应用必须走卸载，不能从这里删"
+        );
+        assert!(env.core.remove_orphan("../etc", true, true).is_err());
+        assert!(env.core.remove_orphan("_shell", true, true).is_err());
     }
 
     #[test]

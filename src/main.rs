@@ -1822,6 +1822,28 @@ impl Shell {
                     .map_err(ioe)?;
                 Ok(json!({ "ok": true, "kept_config": !purge_config, "kept_data": !purge_data }))
             }
+            // 残留数据（卸载时保留、但没重装的应用）：面板「其他数据」页用。
+            // 与卸载同一条安全线：只认目录名，不认路径；还装着的应用拒绝。
+            "data.orphans" => {
+                let orphans = self.core.list_orphans().map_err(ioe)?;
+                Ok(json!({ "orphans": orphans }))
+            }
+            "data.orphans.remove" => {
+                let app_id = str_arg(args, "app_id")?;
+                let remove_data = args
+                    .get("remove_data")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let remove_config = args
+                    .get("remove_config")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let freed = self
+                    .core
+                    .remove_orphan(&app_id, remove_data, remove_config)
+                    .map_err(ioe)?;
+                Ok(json!({ "ok": true, "freed": freed }))
+            }
             "apps.perms" => {
                 let app_id = str_arg(args, "app_id")?;
                 let app = self

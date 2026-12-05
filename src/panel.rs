@@ -820,6 +820,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     openMenu([
       { label: '刷新', action: refresh },
       { label: '全部更新…', action: function () { renderUpdates(); } },
+      { label: '其他数据…', action: function () { renderOrphans(); } },
       { label: '安装应用…', action: renderInstall },
       { sep: true },
       { label: '主题', header: true },
@@ -1183,6 +1184,84 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         el.onclick = function () { openReview(el.getAttribute('data-review')); };
       })(rs[r]);
     }
+  }
+  // ---------- 其他数据（卸载时保留、但没重装的残留目录） ----------
+  // 只列 DataRoot 里注册表之外的目录；删除走 data.orphans.remove，壳会拒绝已安装的应用与路径。
+  function fmtTime(ms) {
+    if (!ms) { return '—'; }
+    try { return new Date(ms).toLocaleString(); } catch (e) { return '—'; }
+  }
+  function renderOrphans() {
+    setView('orphans');
+    $('hdTitle').textContent = '其他数据';
+    host('data.orphans', {}).then(function (r) {
+      var list = (r && r.orphans) || [];
+      var total = 0;
+      for (var i = 0; i < list.length; i++) {
+        total += (list[i].data_bytes || 0) + (list[i].config_bytes || 0);
+      }
+      var html = '<div class="card updsum"><div class="grow">' +
+        '<div class="pname">残留配置与数据</div>' +
+        '<div class="pdesc">' + (list.length
+          ? (list.length + ' 个应用卸载时保留了数据，共 ' + fmtBytes(total) + '。删掉不影响任何已安装的应用。')
+          : '没有残留。卸载时选择「保留配置 / 保留数据」的应用会出现在这里。') + '</div>' +
+        '</div>' +
+        (list.length ? '<button class="danger" id="orphanAll">全部清理</button>' : '') +
+        '</div>';
+      if (!list.length) {
+        html += '<div class="empty"><b>很干净</b><br>这里只会出现注册表里已经没有的目录。</div>';
+      } else {
+        html += '<div class="card">';
+        for (var j = 0; j < list.length; j++) {
+          var o = list[j];
+          var parts = [];
+          if (o.data_bytes != null) { parts.push('数据 ' + fmtBytes(o.data_bytes)); }
+          if (o.config_bytes != null) { parts.push('配置 ' + fmtBytes(o.config_bytes)); }
+          html += '<div class="perm"><div class="grow">' +
+            '<div class="pname" style="font-family:Consolas,monospace;font-size:12px">' + esc(o.app_id) + '</div>' +
+            '<div class="pdesc">' + esc(parts.join(' · ')) + ' · 最后改动 ' + esc(fmtTime(o.modified_ms)) + '</div>' +
+            '</div><button class="ghost" data-orphan="' + esc(o.app_id) + '">清理</button></div>';
+        }
+        html += '</div>';
+      }
+      $('main').innerHTML = html;
+
+      function removeOne(id) {
+        host('data.orphans.remove', { app_id: id }).then(function (res) {
+          toastInfo('已清理，释放 ' + fmtBytes((res && res.freed) || 0));
+          renderOrphans();
+        }).catch(function (e) { toastErr(e); });
+      }
+      var btns = $('main').querySelectorAll('button[data-orphan]');
+      for (var b = 0; b < btns.length; b++) {
+        (function (el) {
+          el.onclick = function () {
+            var id = el.getAttribute('data-orphan');
+            if (window.confirm('删除「' + id + '」的残留数据？\n会同时删除应用数据与配置（本地存储），不可恢复。')) {
+              removeOne(id);
+            }
+          };
+        })(btns[b]);
+      }
+      var all = $('orphanAll');
+      if (all) {
+        all.onclick = function () {
+          if (!list.length) { return; }
+          if (!window.confirm('清理全部 ' + list.length + ' 个残留目录（共 ' + fmtBytes(total) + '）？不可恢复。')) { return; }
+          var ids = [];
+          for (var k = 0; k < list.length; k++) { ids.push(list[k].app_id); }
+          var at = 0;
+          function next() {
+            if (at >= ids.length) { renderOrphans(); return; }
+            host('data.orphans.remove', { app_id: ids[at++] }).then(next).catch(function (e) {
+              toastErr(e);
+              next();
+            });
+          }
+          next();
+        };
+      }
+    }).catch(function (e) { toastErr(e); });
   }
   function startBatch() {
     var ids = [];
@@ -2301,5 +2380,15 @@ mod tests {
         // 勾选框默认不勾：默认保留
         assert!(!html.contains("data-opt=\"config\" checked"));
         assert!(!html.contains("data-opt=\"data\" checked"));
+    }
+
+    /// 「其他数据」页：入口、视图、删除命令都得在，否则保留的残留数据就没有出口了。
+    #[test]
+    fn orphans_view_is_wired() {
+        let html = panel_html();
+        assert!(html.contains("function renderOrphans()"));
+        assert!(html.contains("其他数据…"));
+        assert!(html.contains("host('data.orphans', {})"));
+        assert!(html.contains("host('data.orphans.remove', { app_id: id })"));
     }
 }

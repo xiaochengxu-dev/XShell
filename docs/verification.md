@@ -84,6 +84,9 @@ cargo run                   # 起壳（首次会要求选择 Data Root）
 | 检查 `shell.db` | `apps` / `perm_grants` / `dir_grants` / `window_prefs` 均无该 app_id 行 |
 | 检查 `<DataRoot>/audit/` | 存在 `uninstall` 事件，detail 带 `purge_data` |
 | 保留后重装同一应用 | 打开后能读到 `apps/<app_id>/data/` 里的旧文件；音乐目录授权需重新点一次（授权记录属于权限） |
+| 面板菜单 →「其他数据…」 | 列出注册表外的 `apps/<id>` / `webview/<id>`：数据体积、配置体积、最后改动时间 |
+| 页内点「清理」/「全部清理」 | 对应目录被删除，列表与合计刷新；`shell.db` 里仍安装的应用不会出现在列表里 |
+| 直接调 `data.orphans.remove` 删一个仍安装的应用 / 传 `../etc` | 返回错误（「该应用仍处于安装状态」/「目录名不合法」），目录不受影响 |
 
 - 单测：`uninstall_keeps_app_data_by_default`、`uninstall_purge_data_removes_app_dir`、
   `reinstall_after_keep_can_read_preserved_data`、`install_rollback_keeps_preserved_data_dir`、
