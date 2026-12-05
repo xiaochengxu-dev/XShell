@@ -568,6 +568,9 @@ impl Db {
     }
 
     pub fn save_overlay_pref(&self, p: &OverlayPref) -> Result<()> {
+        // `click_through` 列只为兼容老库保留：穿透是运行期危险态，**写入恒为 0**。
+        // 落库 + 建窗时恢复的后果是「锁过一次的浮层以后每次都天生不可点击」，
+        // 而穿透态下应用自己的关闭按钮点不到（见 `overlay::from_pref`）。
         self.conn.execute(
             "INSERT INTO overlay_prefs (app_id, name, x, y, width, height, topmost, click_through, visible)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -583,7 +586,7 @@ impl Db {
                 p.width,
                 p.height,
                 p.topmost as i64,
-                p.click_through as i64,
+                0_i64,
                 p.visible as i64,
             ],
         )?;
@@ -1744,6 +1747,35 @@ mod tests {
             db.get_app("a1").unwrap().unwrap().short_name.as_deref(),
             Some("短名")
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 穿透不落库：`click_through=true` 写进去读出来必须是 `false`。
+    ///
+    /// 这是 2026-12-04「测试台浮层锁死后关不掉」的回归位：一旦按偏好恢复穿透，
+    /// `win.create` 会直接建出一个点不动的窗口，应用自己的「关闭」也点不到。
+    #[test]
+    fn overlay_click_through_is_never_persisted() {
+        let path = temp_db("overlay-pref");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a1")).unwrap();
+        let mut p = OverlayPref::new("a1", "lyric");
+        p.x = Some(10);
+        p.y = Some(20);
+        p.width = 560;
+        p.height = 150;
+        p.topmost = true;
+        p.click_through = true;
+        db.save_overlay_pref(&p).unwrap();
+
+        let back = db.get_overlay_pref("a1", "lyric").unwrap().unwrap();
+        assert!(!back.click_through, "click_through 不该被写进库里");
+        // 位置 / 尺寸 / 置顶照常恢复（契约 §6.4 只承诺这些）。
+        assert_eq!((back.width, back.height), (560, 150));
+        assert_eq!((back.x, back.y), (Some(10), Some(20)));
+        assert!(back.topmost);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

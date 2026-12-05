@@ -305,6 +305,8 @@ struct OverlayWindow {
     click_through: bool,
     topmost: bool,
     visible: bool,
+    /// 建窗时的 `skip_taskbar`（决定运行期改样式后要不要补回 `WS_EX_TOOLWINDOW`）。
+    skip_taskbar: bool,
 }
 
 /// 一次进行中的 `fs.dir.pick`（同一 App 同时只允许一个）。
@@ -763,6 +765,8 @@ fn build_tray_menu(autostart: bool) -> anyhow::Result<(Menu, CheckMenuItem)> {
     let menu = Menu::new();
     let mi_open = MenuItem::with_id("open", "打开面板", true, None);
     let mi_install = MenuItem::with_id("install", "安装应用…", true, None);
+    // 穿透逃生舱之一：用户不记得 Ctrl+Alt+L 时，从托盘一次把全部浮层切回可点击。
+    let mi_retract = MenuItem::with_id("retract_click_through", "收回浮层穿透", true, None);
     // 勾选式开关：勾选状态就是 HKCU Run 里有没有这一项。
     let mi_autostart = CheckMenuItem::with_id("autostart", "开机自动启动", true, autostart, None);
     let mi_data = MenuItem::with_id("data_root", "打开数据目录", true, None);
@@ -771,6 +775,7 @@ fn build_tray_menu(autostart: bool) -> anyhow::Result<(Menu, CheckMenuItem)> {
     let mi_quit = MenuItem::with_id("quit", "退出 XShell", true, None);
     menu.append(&mi_open)?;
     menu.append(&mi_install)?;
+    menu.append(&mi_retract)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mi_autostart)?;
     menu.append(&mi_data)?;
@@ -1489,6 +1494,8 @@ impl Shell {
         } else if id == "install" {
             self.show_panel(elwt);
             self.push_panel("window.xshellPanel && window.xshellPanel.startInstall();");
+        } else if id == "retract_click_through" {
+            self.retract_overlay_click_through();
         } else if id == "autostart" {
             self.toggle_autostart();
         } else if id == "data_root" {
@@ -1935,15 +1942,12 @@ impl Shell {
                     "close" => self.close_overlay(wid, "panel"),
                     "toggle_click_through" => {
                         let next = !target.click_through;
-                        overlay::set_click_through(&target.window, next)
+                        overlay::set_click_through(&target.window, next, target.skip_taskbar)
                             .map_err(|m| CapError::new("EIO", m))?;
                         if let Some(o) = self.overlays.get_mut(&wid) {
                             o.click_through = next;
                         }
-                        if let Ok(Some(mut p)) = self.core.db.get_overlay_pref(&app_id, name) {
-                            p.click_through = next;
-                            let _ = self.core.db.save_overlay_pref(&p);
-                        }
+                        // 穿透不落库（见 `overlay::from_pref` 的说明）。
                         self.core.audit.record(
                             "win.set",
                             Some(&app_id),
@@ -1952,7 +1956,7 @@ impl Shell {
                     }
                     "toggle_topmost" => {
                         let next = !target.topmost;
-                        overlay::set_topmost(&target.window, next);
+                        overlay::set_topmost(&target.window, next, target.skip_taskbar);
                         if let Some(o) = self.overlays.get_mut(&wid) {
                             o.topmost = next;
                         }
@@ -5387,6 +5391,8 @@ impl Shell {
         )
         .map_err(|e| CapError::new("EIO", e))?;
         let wid = window.id();
+        // 只记住位置 / 尺寸 / 置顶 / 显隐；`click_through` 是运行期危险态，永不落库
+        // （否则下次 `win.create` 会按偏好直接建出一个点不动的浮层，见 overlay::from_pref）。
         let prefs = OverlayPref {
             app_id: app_id.to_string(),
             name: name.to_string(),
@@ -5395,7 +5401,7 @@ impl Shell {
             width: opts.width,
             height: opts.height,
             topmost: opts.topmost,
-            click_through: opts.click_through,
+            click_through: false,
             visible: true,
         };
         let _ = self.core.db.save_overlay_pref(&prefs);
@@ -5419,6 +5425,7 @@ impl Shell {
                 click_through: opts.click_through,
                 topmost: opts.topmost,
                 visible: true,
+                skip_taskbar: opts.skip_taskbar,
             },
         );
         self.core.audit.record(
@@ -5462,29 +5469,30 @@ impl Shell {
         let mut changed = false;
         if let Some(o) = self.overlays.get_mut(&target_wid) {
             if let Some(v) = opts.get("click_through").and_then(|v| v.as_bool()) {
-                overlay::set_click_through(&o.window, v).map_err(|m| CapError::new("EIO", m))?;
+                overlay::set_click_through(&o.window, v, o.skip_taskbar)
+                    .map_err(|m| CapError::new("EIO", m))?;
                 o.click_through = v;
-                pref.click_through = v;
+                // 穿透不落库：它是运行期危险态，重开浮层必须回到可点击。
                 changed = true;
             }
             if let Some(v) = opts.get("topmost").and_then(|v| v.as_bool()) {
-                overlay::set_topmost(&o.window, v);
+                overlay::set_topmost(&o.window, v, o.skip_taskbar);
                 o.topmost = v;
                 pref.topmost = v;
                 changed = true;
             }
             if let Some(v) = opts.get("visible").and_then(|v| v.as_bool()) {
-                o.window.set_visible(v);
+                overlay::set_visible(&o.window, v, o.skip_taskbar);
                 o.visible = v;
                 pref.visible = v;
                 changed = true;
             }
             if let Some(v) = opts.get("focusable").and_then(|v| v.as_bool()) {
-                o.window.set_focusable(v);
+                overlay::set_focusable(&o.window, v, o.skip_taskbar);
             }
             if opts.get("focus").and_then(|v| v.as_bool()).unwrap_or(false) {
                 // 浮层建窗时 with_focused(false)，需要显式抬到前台（迷你播放器窗口）
-                o.window.set_visible(true);
+                overlay::set_visible(&o.window, true, o.skip_taskbar);
                 o.window.set_focus();
             }
             if let Some(x) = opts.get("x").and_then(|v| v.as_i64()) {
@@ -5770,11 +5778,21 @@ impl Shell {
     fn on_hotkey(&mut self, id: i32) {
         // 壳自留：切换所有浮层的点击穿透（逃生舱）。
         if id == crate::hotkey::SHELL_SAFETY_ID {
+            let mut toggled: Vec<(String, String, bool)> = Vec::new();
             for o in self.overlays.values_mut() {
                 let next = !o.click_through;
-                if overlay::set_click_through(&o.window, next).is_ok() {
+                if overlay::set_click_through(&o.window, next, o.skip_taskbar).is_ok() {
                     o.click_through = next;
+                    toggled.push((o.app_id.clone(), o.name.clone(), next));
                 }
+            }
+            // 逃生操作要留痕：否则「到底按没按过 / 生效没生效」只能靠猜。
+            for (app_id, name, next) in toggled {
+                self.core.audit.record(
+                    "win.set",
+                    Some(&app_id),
+                    json!({ "name": name, "click_through": next, "by": "hotkey" }),
+                );
             }
             self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
             return;
@@ -5813,7 +5831,8 @@ impl Shell {
             p.y = y;
             p.width = w;
             p.height = h;
-            p.click_through = o.click_through;
+            // 顺手把历史上落过库的 `click_through` 洗掉：老库里若有 1，下次建窗会天生锁定。
+            p.click_through = false;
             p.topmost = o.topmost;
             let _ = self.core.db.save_overlay_pref(&p);
         }
@@ -5837,6 +5856,31 @@ impl Shell {
         for id in ids {
             self.close_overlay(id, reason);
         }
+    }
+
+    /// 托盘「收回浮层穿透」：把**所有**浮层一次切回可点击。
+    ///
+    /// 与 `Ctrl+Alt+L` 的区别是**只收不放**：托盘入口不该有「再点一下就锁回去」的二义性，
+    /// 它是用户不记得快捷键、面板又不好找时的兜底（契约 §6.5 / 快捷键设计 §6）。
+    fn retract_overlay_click_through(&mut self) {
+        let mut changed: Vec<(String, String)> = Vec::new();
+        for o in self.overlays.values_mut() {
+            if !o.click_through {
+                continue;
+            }
+            if overlay::set_click_through(&o.window, false, o.skip_taskbar).is_ok() {
+                o.click_through = false;
+                changed.push((o.app_id.clone(), o.name.clone()));
+            }
+        }
+        for (app_id, name) in changed {
+            self.core.audit.record(
+                "win.set",
+                Some(&app_id),
+                json!({ "name": name, "click_through": false, "by": "tray" }),
+            );
+        }
+        self.push_panel("window.xshellPanel && window.xshellPanel.refresh();");
     }
 
     fn persist_overlay(&mut self, window_id: WindowId) {
@@ -5957,7 +6001,7 @@ impl Shell {
                 .filter(|o| o.app_id == app_id && o.visible)
                 .max_by_key(|o| u8::from(o.name == "mini"));
             if let Some(o) = overlay {
-                o.window.set_visible(true);
+                overlay::set_visible(&o.window, true, o.skip_taskbar);
                 o.window.set_focus();
                 return Ok(());
             }
@@ -6735,8 +6779,16 @@ mod tests {
                 assert_ne!(id, 0, "菜单项缺少命令 id（位置 {idx}）");
             }
         }
-        // 「开机自动启动」必须排在 open / install / 分隔符 之后。
-        assert_eq!(items[3].id().0, "autostart");
+        // 「开机自动启动」必须排在 open / install / 收回穿透 / 分隔符 之后：
+        // `show_tray_menu` 是按位置回查 id 的，插入/移动菜单项时这条会立刻响。
+        let autostart_at = items
+            .iter()
+            .position(|i| i.id().0 == "autostart")
+            .expect("托盘菜单里没有 autostart");
+        assert_eq!(
+            autostart_at, 4,
+            "托盘菜单顺序变了：show_tray_menu 按位置回查 id，顺序必须跟着改"
+        );
     }
 
     #[test]

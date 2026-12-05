@@ -49,7 +49,12 @@ impl Default for OverlayOpts {
 }
 
 impl OverlayOpts {
-    /// 建窗时套用已保存的偏好（位置/尺寸/开关以偏好为准）。
+    /// 建窗时套用已保存的偏好（位置 / 尺寸 / 置顶以偏好为准）。
+    ///
+    /// **不恢复 `click_through`**：穿透是运行期的危险态（窗口收不到任何鼠标与键盘事件），
+    /// 一旦按偏好恢复，「锁过一次」的浮层以后每次都天生不可点击 —— 应用自己的「关闭」
+    /// 也一并点不到，只能靠壳侧逃生入口。重启 / 重开一律回到可点击，App 需要时再显式
+    /// `win.set`（契约 §6.1 的默认值也是 `false`）。
     pub fn from_pref(p: &OverlayPref) -> Self {
         Self {
             width: p.width,
@@ -57,7 +62,7 @@ impl OverlayOpts {
             x: p.x,
             y: p.y,
             topmost: p.topmost,
-            click_through: p.click_through,
+            click_through: false,
             ..Self::default()
         }
     }
@@ -118,7 +123,7 @@ pub fn build<T: 'static>(
         .map_err(|e| format!("创建浮层 webview 失败: {e}"))?;
 
     apply_styles(&window, opts);
-    window.set_visible(true);
+    set_visible(&window, true, opts.skip_taskbar);
     Ok((window, webview))
 }
 
@@ -155,15 +160,52 @@ unsafe fn apply_ext_style(hwnd: isize, skip_taskbar: bool, focusable: bool) {
     }
 }
 
-/// 运行期切换点击穿透（`win.set` / 面板 / 托盘 / `Ctrl+Alt+L`）。
-pub fn set_click_through(window: &Window, on: bool) -> Result<(), String> {
-    window
-        .set_ignore_cursor_events(on)
-        .map_err(|e| format!("切换点击穿透失败: {e}"))
+/// 把 `WS_EX_TOOLWINDOW`（不进 Alt+Tab）补回去。
+///
+/// 这一位**不在 tao 的 `WindowFlags` 模型里**：tao 每次改样式都用 `to_window_styles()`
+/// 从自己的模型**整体重写** EX 样式，于是 `set_ignore_cursor_events` / `set_always_on_top`
+/// 会顺手把建窗时手补的 `WS_EX_TOOLWINDOW` 抹掉 —— 现象就是「按一次逃生键收回穿透，
+/// 浮层又回到 Alt+Tab 里」。所以每个改样式的入口都要在改完之后补一次。
+unsafe fn ensure_toolwindow(hwnd: isize, skip_taskbar: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_TOOLWINDOW,
+    };
+    if !skip_taskbar {
+        return;
+    }
+    let hwnd = hwnd as *mut core::ffi::c_void;
+    let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let want = cur | WS_EX_TOOLWINDOW;
+    if want != cur {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want as isize) };
+    }
 }
 
-pub fn set_topmost(window: &Window, on: bool) {
+/// 运行期切换点击穿透（`win.set` / 面板 / 托盘 / `Ctrl+Alt+L` 共用）。
+pub fn set_click_through(window: &Window, on: bool, skip_taskbar: bool) -> Result<(), String> {
+    let r = window
+        .set_ignore_cursor_events(on)
+        .map_err(|e| format!("切换点击穿透失败: {e}"));
+    unsafe { ensure_toolwindow(window.hwnd(), skip_taskbar) };
+    r
+}
+
+pub fn set_topmost(window: &Window, on: bool, skip_taskbar: bool) {
     window.set_always_on_top(on);
+    unsafe { ensure_toolwindow(window.hwnd(), skip_taskbar) };
+}
+
+/// 运行期显隐：tao 的 `set_visible` 也会整体重写样式，所以同样要补 TOOLWINDOW。
+pub fn set_visible(window: &Window, on: bool, skip_taskbar: bool) {
+    window.set_visible(on);
+    unsafe { ensure_toolwindow(window.hwnd(), skip_taskbar) };
+}
+
+/// 运行期可否被聚焦：`focusable=false` 由 tao 自己写 `WS_EX_NOACTIVATE`（在模型里），
+/// 这里只负责顺手补回不在模型里的 TOOLWINDOW。
+pub fn set_focusable(window: &Window, on: bool, skip_taskbar: bool) {
+    window.set_focusable(on);
+    unsafe { ensure_toolwindow(window.hwnd(), skip_taskbar) };
 }
 
 /// 运行期改尺寸（`win.set { width, height }`，逻辑像素）。
