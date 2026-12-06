@@ -169,6 +169,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .tile .ico .resmark.err { background:var(--danger); }
 
 
+  .field { display:block; margin:10px 0; }
+  .field > span { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
+  .field > input { width:100%; box-sizing:border-box; }
   .empty { color:var(--dim); text-align:center; padding:34px 12px; line-height:1.8; }
   .empty b { color:var(--fg-2); font-weight:600; }
 
@@ -795,6 +798,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
     var items = [
       { label: '打开', action: function () { openApp(appId); } },
+      { label: '插件…', action: function () { openServicesDialog(appId); } },
       { label: '权限与目录', action: function () { renderPerms(appId); } },
       { label: '检查更新', action: function () { checkApp(appId, {}); } },
       { sep: true },
@@ -822,6 +826,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       { label: '全部更新…', action: function () { renderUpdates(); } },
       { label: '其他数据…', action: function () { renderOrphans(); } },
       { label: '安装应用…', action: renderInstall },
+      { label: '凭据档案…', action: renderSecrets },
       { sep: true },
       { label: '主题', header: true },
       { label: '跟随系统', checked: state.theme === 'auto', action: theme('auto') },
@@ -838,6 +843,234 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       { label: '关于 XShell', action: function () { host('shell.about', {}).catch(function (e) { toastErr(e); }); } },
       { label: '退出 XShell', danger: true, action: function () { host('shell.quit', {}).catch(function (e) { toastErr(e); }); } }
     ], x, y);
+  }
+  // ---------- v0.8：插件（本机扩展）管理面 ----------
+  var AUTH_LABEL = { shell: '壳会话（免密）', none: '无（旧协议）' };
+  function svcBadge(s) {
+    if (!s.installed) return '<span class="badge">未安装</span>';
+    if (s.running) return '<span class="badge ok">运行中</span>';
+    if (s.last_error) return '<span class="badge" style="color:#d9534f">启动失败</span>';
+    return '<span class="badge">未运行</span>';
+  }
+  // 面板「插件…」：状态 + 启停/重启 + 失败原因 + 数据目录 + 凭据绑定。
+  // 页面坏了也能从这里止损——这是 A 阶段的核心价值。
+  function openServicesDialog(appId) {
+    closeMenu();
+    var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
+    Promise.all([host('apps.svc_state', { app_id: appId }), host('secrets.list', {})])
+      .then(function (rr) {
+        var r = rr[0] || {};
+        var profiles = (rr[1] && rr[1].profiles) || [];
+        var svcs = r.services || [];
+        var body = '';
+        if (!svcs.length) {
+          body = '<p class="modal-desc">这个应用没有声明本机插件。</p>';
+        }
+        for (var i = 0; i < svcs.length; i++) {
+          var s = svcs[i];
+          body += '<div class="card" style="margin:8px 0"><div class="row" style="align-items:flex-start">' +
+            '<div class="grow">' +
+              '<div class="pname">' + esc(s.name || s.id) + ' <span class="muted">(' + esc(s.id) + ')</span></div>' +
+              '<div class="pdesc">' + svcBadge(s) + ' · 鉴权 ' + esc(AUTH_LABEL[s.auth] || s.auth) +
+                ' · ' + (s.approved ? '已确认参数' : '未确认参数') + '</div>' +
+              (s.last_error ? '<div class="pdesc" style="color:#d9534f">最近失败：' + esc(s.last_error.message) + '</div>' : '') +
+            '</div>' +
+            '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="start">启动</button>' +
+            '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="restart">重启</button>' +
+            '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="stop">停止</button>' +
+            '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="forget">清除确认</button>' +
+          '</div>';
+          var purposes = s.purposes || [];
+          for (var q = 0; q < purposes.length; q++) {
+            var pur = purposes[q];
+            var opts = '<option value="">（未选择）</option>';
+            for (var k = 0; k < profiles.length; k++) {
+              var pf = profiles[k];
+              var allowed = (pf.allowed_apps || []).indexOf(appId) >= 0;
+              if (!allowed && pur.profile !== pf.id) { continue; }
+              opts += '<option value="' + esc(pf.id) + '"' + (pur.profile === pf.id ? ' selected' : '') + '>' +
+                esc(pf.id) + (allowed ? '' : '（未授权）') + '</option>';
+            }
+            body += '<div class="row" style="margin-top:6px"><div class="grow pdesc">' +
+              '凭据用途 <b>' + esc(pur.purpose) + '</b> → 注入 ' +
+              esc((pur.env || []).map(function (e) { return e[1]; }).join(', ')) + '</div>' +
+              '<select data-bind="' + esc(pur.purpose) + '">' + opts + '</select>' +
+              '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="bind" data-purpose="' + esc(pur.purpose) + '">保存</button>' +
+            '</div>';
+          }
+          body += '</div>';
+        }
+        body += '<p class="modal-desc">凭据档案只在壳里登记一次，应用只引用 id；密钥永不显示、不落盘。' +
+          '<a href="#" data-act="secrets">管理凭据档案…</a></p>';
+        var mask = document.createElement('div');
+        mask.className = 'modal-mask';
+        mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="max-width:660px">' +
+          '<h3>插件 · ' + esc(a.name || appId) + '</h3>' + body +
+          '<div class="row"><button type="button" class="btn" data-act="cancel">关闭</button></div></div>';
+        function close() { mask.remove(); document.removeEventListener('keydown', onKey); }
+        function onKey(ev) { if (ev.key === 'Escape') { close(); } }
+        mask.addEventListener('click', function (ev) {
+          if (ev.target === mask) { close(); return; }
+          var el = ev.target.closest && ev.target.closest('[data-act]');
+          if (!el) { return; }
+          var act = el.getAttribute('data-act');
+          if (act === 'cancel') { close(); return; }
+          if (act === 'secrets') { close(); renderSecrets(); return; }
+          var sid = el.getAttribute('data-svc');
+          if (act === 'bind') {
+            var purpose = el.getAttribute('data-purpose');
+            var sel = mask.querySelector('select[data-bind="' + purpose + '"]');
+            var prof = sel ? sel.value : '';
+            var call = prof
+              ? host('secrets.bind', { app_id: appId, purpose: purpose, profile: prof })
+              : host('secrets.unbind', { app_id: appId, purpose: purpose });
+            call.then(function () { toastInfo('已保存凭据绑定'); }).catch(function (e) { toastErr(e); });
+            return;
+          }
+          var cmd = {
+            start: 'apps.svc_start', restart: 'apps.svc_restart',
+            stop: 'apps.svc_stop', forget: 'apps.svc_forget'
+          }[act];
+          if (!cmd) { return; }
+          host(cmd, { app_id: appId, id: sid }).then(function () {
+            var label = { start: '启动', restart: '重启', stop: '停止', forget: '清除确认' }[act];
+            toastInfo('已请求：' + label);
+            setTimeout(function () {
+              host('apps.svc_state', { app_id: appId }).then(function () {
+                close();
+                openServicesDialog(appId);
+              }).catch(function () {});
+            }, 1600);
+          }).catch(function (e) { toastErr(e); });
+        });
+        document.addEventListener('keydown', onKey);
+        document.body.appendChild(mask);
+      })
+      .catch(function (e) { toastErr(e); });
+  }
+
+  // ---------- v0.8：凭据档案（机器级，一次登记，多应用复用） ----------
+  function renderSecrets() {
+    setView('secrets');
+    $('hdTitle').textContent = '凭据档案';
+    host('secrets.list', {}).then(function (r) {
+      var list = (r && r.profiles) || [];
+      var html = '<div class="card updsum"><div class="grow">' +
+        '<div class="pname">机器级凭据档案</div>' +
+        '<div class="pdesc">只存 Windows 凭据管理器的目标名，不存密钥。应用只引用档案 id；' +
+        '插件启动时由壳读出值、经 stdin 注入（不进命令行/环境变量/日志）。</div></div>' +
+        '<button id="secAdd">新增档案…</button></div>';
+      if (!list.length) {
+        html += '<div class="empty"><b>还没有凭据档案</b><br>先登记一次，之后所有应用都能引用它。</div>';
+      }
+      for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        var refs = (p.refs || []).map(function (x) { return x.app_id + ' / ' + x.purpose; }).join('、');
+        html += '<div class="card"><div class="perm" style="align-items:flex-start"><div class="grow">' +
+          '<div class="pname">' + esc(p.id) + (p.note ? ' <span class="muted">' + esc(p.note) + '</span>' : '') + '</div>' +
+          '<div class="pdesc">目标：' + esc(p.access_target) +
+            (p.secret_target ? ' + ' + esc(p.secret_target) : '') +
+            (p.app_id ? ' · APPID ' + esc(p.app_id) : '') + '</div>' +
+          '<div class="pdesc">允许应用：' + ((p.allowed_apps || []).length ? esc(p.allowed_apps.join('、')) : '（无）') +
+            ' · 被引用：' + (refs ? esc(refs) : '无') + '</div>' +
+        '</div>' +
+          '<button class="ghost" data-sec-act="test" data-sec="' + esc(p.id) + '">测试可读</button>' +
+          '<button class="ghost" data-sec-act="edit" data-sec="' + esc(p.id) + '">编辑</button>' +
+          '<button class="danger" data-sec-act="del" data-sec="' + esc(p.id) + '">删除</button>' +
+        '</div></div>';
+      }
+      $('main').innerHTML = html;
+      var add = $('secAdd');
+      if (add) { add.onclick = function () { openSecretEditor(null); }; }
+      var btns = $('main').querySelectorAll('button[data-sec-act]');
+      for (var b = 0; b < btns.length; b++) {
+        (function (el) {
+          el.onclick = function () {
+            var id = el.getAttribute('data-sec');
+            var act = el.getAttribute('data-sec-act');
+            var prof = null;
+            for (var t = 0; t < list.length; t++) { if (list[t].id === id) { prof = list[t]; } }
+            if (act === 'edit') { openSecretEditor(prof); return; }
+            if (act === 'test') {
+              host('secrets.test', { id: id }).then(function (res) {
+                if (res && res.ok) { toastInfo('可读：' + id); }
+                else { toastErr('不可读：' + ((res && res.error) || '未知原因')); }
+              }).catch(function (e) { toastErr(e); });
+              return;
+            }
+            var force = !!(prof && (prof.refs || []).length);
+            var msg = force
+              ? '「' + id + '」还有 ' + prof.refs.length + ' 处引用；删除后那些插件会启动失败。继续？'
+              : '删除凭据档案「' + id + '」？只删名字，不会删 Windows 凭据条目。';
+            if (!window.confirm(msg)) { return; }
+            host('secrets.remove', { id: id, force: force }).then(function () {
+              toastInfo('已删除档案 ' + id);
+              renderSecrets();
+            }).catch(function (e) { toastErr(e); });
+          };
+        })(btns[b]);
+      }
+    }).catch(function (e) { toastErr(e); });
+  }
+
+  // 档案编辑器（新增/编辑）。值永远不在这里填——只填 Windows 凭据管理器里的目标名。
+  function openSecretEditor(prof) {
+    var p = prof || { id: '', kind: 'cos', access_target: '', secret_target: '', app_id: '', note: '', allowed_apps: [] };
+    var apps = [];
+    for (var i = 0; i < state.apps.length; i++) { apps.push(state.apps[i]); }
+    var allowed = (p.allowed_apps || []);
+    var checks = '';
+    for (var j = 0; j < apps.length; j++) {
+      var aid = apps[j].app_id;
+      checks += '<label class="opt"><input type="checkbox" data-app="' + esc(aid) + '"' +
+        (allowed.indexOf(aid) >= 0 ? ' checked' : '') + '><span><b>' + esc(apps[j].name || aid) + '</b>' +
+        '<em style="font-family:Consolas,monospace">' + esc(aid) + '</em></span></label>';
+    }
+    var mask = document.createElement('div');
+    mask.className = 'modal-mask';
+    mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="max-width:560px">' +
+      '<h3>' + (prof ? '编辑凭据档案' : '新增凭据档案') + '</h3>' +
+      '<p class="modal-desc">值请先在 Windows 凭据管理器里建好（或用自己的脚本），这里只填<b>目标名</b>。</p>' +
+      '<label class="field"><span>档案 id</span><input type="text" id="secId" value="' + esc(p.id) + '"' +
+        (prof ? ' disabled' : '') + ' placeholder="cos-main"></label>' +
+      '<label class="field"><span>AccessKey 凭据目标名</span><input type="text" id="secAk" value="' + esc(p.access_target) +
+        '" placeholder="autional/tencent/cos-secret-id"></label>' +
+      '<label class="field"><span>SecretKey 目标名（分开存才填）</span><input type="text" id="secSk" value="' + esc(p.secret_target) +
+        '" placeholder="留空 = 用户名/密码成对存"></label>' +
+      '<label class="field"><span>APPID（建桶建议名用，可留空）</span><input type="text" id="secApp" value="' + esc(p.app_id) +
+        '" placeholder="1251407851"></label>' +
+      '<label class="field"><span>备注</span><input type="text" id="secNote" value="' + esc(p.note) + '"></label>' +
+      '<div class="section">允许哪些应用使用</div>' + (checks || '<div class="pdesc">还没有安装任何应用。</div>') +
+      '<div class="row"><button type="button" class="btn" data-act="cancel">取消</button>' +
+      '<button type="button" class="btn" data-act="save">保存</button></div></div>';
+    function close() { mask.remove(); document.removeEventListener('keydown', onKey); }
+    function onKey(ev) { if (ev.key === 'Escape') { close(); } }
+    mask.addEventListener('click', function (ev) {
+      if (ev.target === mask) { close(); return; }
+      var el = ev.target.closest && ev.target.closest('[data-act]');
+      if (!el) { return; }
+      if (el.getAttribute('data-act') === 'cancel') { close(); return; }
+      var allowedApps = [];
+      var boxes = mask.querySelectorAll('input[data-app]');
+      for (var k = 0; k < boxes.length; k++) {
+        if (boxes[k].checked) { allowedApps.push(boxes[k].getAttribute('data-app')); }
+      }
+      host('secrets.upsert', { profile: {
+        id: mask.querySelector('#secId').value.trim(),
+        kind: 'cos',
+        access_target: mask.querySelector('#secAk').value.trim(),
+        secret_target: mask.querySelector('#secSk').value.trim(),
+        app_id: mask.querySelector('#secApp').value.trim(),
+        note: mask.querySelector('#secNote').value.trim(),
+        allowed_apps: allowedApps
+      } }).then(function () {
+        close();
+        toastInfo('凭据档案已保存');
+        renderSecrets();
+      }).catch(function (e) { toastErr(e); });
+    });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(mask);
   }
   // 开机自启：只写当前用户的 Run 项，勾选状态以壳的注册表复核结果为准。
   function setAutostart(want) {

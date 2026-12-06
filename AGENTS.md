@@ -26,6 +26,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 | 插件（带本机进程）能力 v0.4 | [docs/xshell-v0.4-应用扩展能力.md](docs/xshell-v0.4-应用扩展能力.md) |
 | 插件直连 `svc.localhost`（+ 声明式安装）v0.5 | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
 | 插件会话：app → 自己的插件免密（壳签发票据）v0.7 | [docs/xshell-v0.7-插件会话.md](docs/xshell-v0.7-插件会话.md) |
+| 插件管理面（开关/重启）与凭据档案 v0.8（计划，含评审） | [docs/xshell-v0.8-插件管理面与凭据档案.md](docs/xshell-v0.8-插件管理面与凭据档案.md) |
 | **写 / 改 / 发插件**（包格式、签名信任、安装回滚、catalog 发布、排错） | [docs/插件开发指南.md](docs/插件开发指南.md) |
 | 插件包与签名的设计取舍（为什么这样、还缺什么） | [docs/xshell-v0.6-插件包与签名设计.md](docs/xshell-v0.6-插件包与签名设计.md) |
 | 整体设计与实施计划 | [docs/xshell-v0-设计与实施计划.md](docs/xshell-v0-设计与实施计划.md) |

@@ -66,6 +66,18 @@ struct RawSvc {
     /// v0.7：`"none"`（缺省）| `"shell"`。壳据此决定是否发公钥、注入会话票据。
     #[serde(default)]
     auth: Option<String>,
+    /// v0.8：插件需要的凭据用途（purpose + 环境量名）。值由壳经 stdin 注入。
+    #[serde(default)]
+    secrets: Vec<RawSecret>,
+}
+
+/// manifest 里的一个凭据用途声明（只有名字，**不允许出现值**）。
+#[derive(Debug, Deserialize)]
+struct RawSecret {
+    purpose: Option<String>,
+    /// 环境量名 → 角色（如 `access_key` → `XDRIVE_S3_ACCESS_KEY`）。
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +117,8 @@ pub struct SvcDecl {
     pub start_on_open: bool,
     /// v0.7：鉴权模式（缺省 `None`）。`Shell` 时壳发公钥并注入 `X-Shell-Session`。
     pub auth: crate::service::SvcAuth,
+    /// v0.8：凭据用途（只有名字；值启动时经 stdin 注入）。
+    pub secrets: Vec<crate::service::SvcSecret>,
 }
 
 /// 单个 App 最多声明的服务数。
@@ -558,6 +572,7 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             }
         };
 
+        let secrets = parse_secrets(&id, &raw.secrets)?;
         out.push(SvcDecl {
             id,
             name,
@@ -570,9 +585,84 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             health,
             start_on_open: raw.start_on_open,
             auth,
+            secrets,
         });
     }
     Ok(out)
+}
+
+/// 单个服务最多声明的凭据用途数。
+pub const MAX_SVC_SECRETS: usize = 4;
+/// 单个用途最多注入的环境量数。
+pub const MAX_SECRET_ENV: usize = 8;
+
+/// 解析并校验 `secrets`：purpose 是 slug、环境量名是大写蛇形、数量有上限。
+///
+/// 这里**只接受名字**（`access_key` / `secret_key` …），manifest 里写值一律当配置错误。
+fn parse_secrets(
+    svc_id: &str,
+    raws: &[RawSecret],
+) -> Result<Vec<crate::service::SvcSecret>, String> {
+    if raws.len() > MAX_SVC_SECRETS {
+        return Err(format!(
+            "svc.{svc_id} 声明的凭据用途超过 {MAX_SVC_SECRETS} 个"
+        ));
+    }
+    let mut out = Vec::with_capacity(raws.len());
+    for r in raws {
+        let purpose = r.purpose.as_deref().unwrap_or("").trim().to_string();
+        if purpose.is_empty()
+            || purpose.len() > 32
+            || !purpose
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "svc.{svc_id} 的凭据 purpose 必须是 slug（小写字母/数字/-/_）"
+            ));
+        }
+        if r.env.is_empty() || r.env.len() > MAX_SECRET_ENV {
+            return Err(format!(
+                "svc.{svc_id} 的凭据 {purpose} 需要 1..{MAX_SECRET_ENV} 个环境量名"
+            ));
+        }
+        let mut env: Vec<(String, String)> = Vec::with_capacity(r.env.len());
+        for (role, name) in &r.env {
+            let role = role.trim().to_ascii_lowercase();
+            if !matches!(role.as_str(), "access_key" | "secret_key") {
+                return Err(format!(
+                    "svc.{svc_id} 的凭据 {purpose} 里角色 {role:?} 不认识（只支持 access_key / secret_key）"
+                ));
+            }
+            if !valid_env_name(name) {
+                return Err(format!(
+                    "svc.{svc_id} 的凭据 {purpose} 里环境量名不合法：{name:?}（大写字母/数字/_，以字母开头）"
+                ));
+            }
+            env.push((role, name.clone()));
+        }
+        env.sort();
+        env.dedup();
+        if out
+            .iter()
+            .any(|s: &crate::service::SvcSecret| s.purpose == purpose)
+        {
+            return Err(format!("svc.{svc_id} 重复声明了凭据用途 {purpose}"));
+        }
+        out.push(crate::service::SvcSecret { purpose, env });
+    }
+    Ok(out)
+}
+
+/// 环境量名：大写字母开头，只含大写字母/数字/_，≤64。
+fn valid_env_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 64 || !b[0].is_ascii_uppercase() {
+        return false;
+    }
+    b[1..]
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
 fn valid_svc_id(s: &str) -> bool {
@@ -762,6 +852,7 @@ pub fn parse_plugin_service(
         start_on_open: true,
         // v0.7 的壳会话目前只由 manifest 的 `x_shell.svc[].auth` 声明；包内 service 块沿用老行为。
         auth: crate::service::SvcAuth::None,
+        secrets: Vec::new(),
     }))
 }
 
@@ -964,6 +1055,82 @@ mod tests {
             parse_declarations(&svc_json(&explicit_none), "https://netdisk.xiaochengxu.dev")
                 .unwrap();
         assert_eq!(decls[0].auth, crate::service::SvcAuth::None);
+    }
+
+    #[test]
+    fn svc_secrets_are_parsed_and_values_are_rejected() {
+        // 正常声明：purpose + 环境量名（只有名字）
+        let secrets_decl = concat!(
+            r#""health":"/api/healthz","auth":"shell","#,
+            r#""secrets":[{"purpose":"storage","#,
+            r#""env":{"access_key":"XDRIVE_S3_ACCESS_KEY","secret_key":"XDRIVE_S3_SECRET_KEY"}}]"#
+        );
+        let ok = good_svc().replace(r#""health":"/api/healthz""#, secrets_decl);
+        let decls = parse_declarations(&svc_json(&ok), "https://netdisk.xiaochengxu.dev").unwrap();
+        assert_eq!(decls[0].secrets.len(), 1);
+        assert_eq!(decls[0].secrets[0].purpose, "storage");
+        assert_eq!(
+            decls[0].secrets[0].env,
+            vec![
+                ("access_key".to_string(), "XDRIVE_S3_ACCESS_KEY".to_string()),
+                ("secret_key".to_string(), "XDRIVE_S3_SECRET_KEY".to_string())
+            ],
+            "角色要排好序（hash 才稳定）"
+        );
+
+        // 环境量名写错（小写/带值的样子）必须报错
+        for bad_env in ["access_key", "1BAD", "A B"] {
+            let bad = good_svc().replace(
+                r#""health":"/api/healthz""#,
+                &format!(
+                    r#""health":"/api/healthz","secrets":[{{"purpose":"storage","env":{{"access_key":"{bad_env}"}}}}]"#
+                ),
+            );
+            assert!(
+                parse_declarations(&svc_json(&bad), "https://netdisk.xiaochengxu.dev").is_err(),
+                "环境量名 {bad_env:?} 应被拒绝"
+            );
+        }
+
+        // purpose 不是 slug 也要拒绝
+        let bad_purpose = good_svc().replace(
+            r#""health":"/api/healthz""#,
+            r#""health":"/api/healthz","secrets":[{"purpose":"Storage Key","env":{"A_KEY":"X"}}]"#,
+        );
+        assert!(
+            parse_declarations(&svc_json(&bad_purpose), "https://netdisk.xiaochengxu.dev").is_err()
+        );
+
+        // 重复 purpose 拒绝
+        let dup = good_svc().replace(
+            r#""health":"/api/healthz""#,
+            r#""health":"/api/healthz","secrets":[{"purpose":"storage","env":{"A":"X"}},{"purpose":"storage","env":{"B":"Y"}}]"#,
+        );
+        assert!(parse_declarations(&svc_json(&dup), "https://netdisk.xiaochengxu.dev").is_err());
+    }
+
+    #[test]
+    fn svc_spec_hash_changes_with_secrets() {
+        use crate::service::{Spec, SvcAuth, SvcSecret};
+        let base = Spec {
+            id: "xdrive".into(),
+            exe: "C:/x.exe".into(),
+            args: vec!["{port}".into()],
+            health: "/h".into(),
+            auth: SvcAuth::Shell,
+            secrets: Vec::new(),
+            artifact_sha256: None,
+            cwd: None,
+        };
+        let mut with = base.clone();
+        with.secrets = vec![SvcSecret {
+            purpose: "storage".into(),
+            env: vec![("access_key".to_string(), "XDRIVE_S3_ACCESS_KEY".to_string())],
+        }];
+        assert_ne!(base.hash(), with.hash(), "多声明一个用途必须换 hash");
+        let mut renamed = with.clone();
+        renamed.secrets[0].env = vec![("access_key".to_string(), "OTHER_KEY".to_string())];
+        assert_ne!(with.hash(), renamed.hash(), "换环境量名也要换 hash");
     }
 
     #[test]

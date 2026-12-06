@@ -14,6 +14,7 @@ mod build_info;
 mod capability;
 mod console;
 mod core;
+mod credstore;
 mod db;
 mod hotkey;
 mod icon;
@@ -28,6 +29,7 @@ mod panel;
 mod paths;
 mod pkg;
 mod protocol;
+mod secrets;
 mod service;
 mod sign;
 mod svcinstall;
@@ -1703,6 +1705,56 @@ impl Shell {
         ));
     }
 
+    /// v0.8：面板里「启动插件」——同步校验、异步拉起（面板随后轮询 svc_state 看结果）。
+    fn panel_start_service(&mut self, app_id: &str, id: &str) -> Result<(), CapError> {
+        let decl = self.svc_decl(app_id, id)?;
+        let dest = self.svc_exe_path(app_id, &decl);
+        if !dest.is_file() {
+            let msg = "插件未安装：请在应用窗口里点「启用插件」".to_string();
+            self.svc.set_last_error(app_id, id, Some(msg.clone()));
+            return Err(CapError::new("ENOENT", msg));
+        }
+        let exe = dest.to_string_lossy().to_string();
+        if !self.svc_approval_matches(app_id, &decl, exe.clone())? {
+            let msg = "manifest 与已确认的插件版本不一致：请在应用里重新启用".to_string();
+            self.svc.set_last_error(app_id, id, Some(msg.clone()));
+            return Err(CapError::new("EPERM", msg));
+        }
+        let appdata = self.core.data_root.app_data_dir(app_id);
+        let origin = self.app_origin(app_id);
+        let spawn_secrets = match self.resolve_spawn_secrets(app_id, &decl) {
+            Ok(s) => s,
+            Err(e) => {
+                self.svc.set_last_error(app_id, id, Some(e.clone()));
+                return Err(CapError::new("EPERM", e));
+            }
+        };
+        let mut spec = self.svc_spec(&decl, exe);
+        spec.args = spec
+            .args
+            .iter()
+            .map(|a| {
+                a.replace("{appdata}", &appdata.to_string_lossy())
+                    .replace("{origin}", &origin)
+            })
+            .collect();
+        spec.cwd = Some(appdata.join("svc").join(&decl.id));
+        let svc = self.svc.clone();
+        let app = app_id.to_string();
+        let sid = decl.id.clone();
+        std::thread::spawn(move || {
+            let r = match spawn_secrets {
+                Some(sec) => svc.start_with_secrets(&app, &spec, Some(&sec)),
+                None => svc.start(&app, &spec),
+            };
+            match r {
+                Ok(_) => svc.set_last_error(&app, &sid, None),
+                Err(e) => svc.set_last_error(&app, &sid, Some(e)),
+            }
+        });
+        Ok(())
+    }
+
     fn open_data_root(&self) {
         let _ = std::process::Command::new("explorer")
             .arg(self.core.data_root.root.as_os_str())
@@ -1806,6 +1858,187 @@ impl Shell {
             "apps.stop" => {
                 let app_id = str_arg(args, "app_id")?;
                 self.close_app(&app_id);
+                Ok(json!({ "ok": true }))
+            }
+            // ---------- v0.8：插件管理面（面板「插件…」） ----------
+            "apps.svc_state" => {
+                let app_id = str_arg(args, "app_id")?;
+                let decls = self.svc_decls(&app_id)?;
+                let bindings: std::collections::HashMap<String, String> = self
+                    .core
+                    .db
+                    .list_svc_secrets_of_app(&app_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let mut services = Vec::new();
+                for d in &decls {
+                    let exe_path = self.svc_exe_path(&app_id, d);
+                    let exe = exe_path.to_string_lossy().to_string();
+                    let approved = self.svc_approval_matches(&app_id, d, exe).unwrap_or(false);
+                    let purposes: Vec<Value> = d
+                        .secrets
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "purpose": s.purpose,
+                                "profile": bindings.get(&s.purpose),
+                                "env": s.env,
+                            })
+                        })
+                        .collect();
+                    services.push(json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "installed": exe_path.is_file(),
+                        "running": self.svc.status(&app_id, &d.id).is_some(),
+                        "approved": approved,
+                        "auth": match d.auth {
+                            service::SvcAuth::Shell => "shell",
+                            service::SvcAuth::None => "none",
+                        },
+                        "purposes": purposes,
+                        "last_error": self.svc.last_error(&app_id, &d.id).map(|(m, ts)| {
+                            json!({ "message": m, "at": ts })
+                        }),
+                    }));
+                }
+                Ok(json!({
+                    "services": services,
+                    "data_dir": self.core.data_root.app_data_dir(&app_id).to_string_lossy(),
+                }))
+            }
+            "apps.svc_start" => {
+                let app_id = str_arg(args, "app_id")?;
+                let id = str_arg(args, "id")?;
+                self.panel_start_service(&app_id, &id)?;
+                Ok(json!({ "ok": true, "async": true }))
+            }
+            "apps.svc_restart" => {
+                let app_id = str_arg(args, "app_id")?;
+                let id = str_arg(args, "id")?;
+                self.svc.stop(&app_id, &id);
+                self.panel_start_service(&app_id, &id)?;
+                Ok(json!({ "ok": true, "async": true }))
+            }
+            "apps.svc_stop" => {
+                let app_id = str_arg(args, "app_id")?;
+                let id = str_arg(args, "id")?;
+                let stopped = self.svc.stop(&app_id, &id);
+                self.svc.set_last_error(&app_id, &id, None);
+                Ok(json!({ "ok": true, "stopped": stopped }))
+            }
+            "apps.svc_forget" => {
+                let app_id = str_arg(args, "app_id")?;
+                let id = str_arg(args, "id")?;
+                self.svc.stop(&app_id, &id);
+                self.svc.set_last_error(&app_id, &id, None);
+                self.core
+                    .db
+                    .delete_svc_approval(&app_id, &id)
+                    .map_err(ioe)?;
+                Ok(json!({ "ok": true }))
+            }
+            "apps.svc_open_data" => {
+                let app_id = str_arg(args, "app_id")?;
+                let dir = self.core.data_root.app_data_dir(&app_id);
+                let _ = std::process::Command::new("explorer")
+                    .arg(dir.as_os_str())
+                    .spawn();
+                Ok(json!({ "ok": true }))
+            }
+            // ---------- v0.8：机器级凭据档案（面板「凭据档案」） ----------
+            "secrets.list" => {
+                let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                let mut out = Vec::new();
+                for p in profiles.load() {
+                    let refs: Vec<Value> = self
+                        .core
+                        .db
+                        .list_svc_secrets_for_profile(&p.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(a, purpose)| json!({ "app_id": a, "purpose": purpose }))
+                        .collect();
+                    out.push(json!({
+                        "id": p.id,
+                        "kind": p.kind,
+                        "access_target": p.access_target,
+                        "secret_target": p.secret_target,
+                        "app_id": p.app_id,
+                        "note": p.note,
+                        "allowed_apps": p.allowed_apps,
+                        "refs": refs,
+                    }));
+                }
+                Ok(json!({ "profiles": out }))
+            }
+            "secrets.upsert" => {
+                let pv = args.get("profile").cloned().unwrap_or(Value::Null);
+                let profile: secrets::Profile = serde_json::from_value(pv)
+                    .map_err(|e| CapError::new("EINVAL", format!("档案字段不合法：{e}")))?;
+                let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                profiles
+                    .upsert(profile)
+                    .map_err(|e| CapError::new("EINVAL", e))?;
+                Ok(json!({ "ok": true }))
+            }
+            "secrets.test" => {
+                let id = str_arg(args, "id")?;
+                let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                let Some(p) = profiles.get(&id) else {
+                    return Ok(json!({ "ok": false, "error": "档案不存在" }));
+                };
+                match p.check_readable() {
+                    Ok(()) => Ok(json!({ "ok": true })),
+                    Err(e) => Ok(json!({ "ok": false, "error": e })),
+                }
+            }
+            "secrets.remove" => {
+                let id = str_arg(args, "id")?;
+                let refs = self
+                    .core
+                    .db
+                    .list_svc_secrets_for_profile(&id)
+                    .unwrap_or_default();
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !refs.is_empty() && !force {
+                    return Err(CapError::new(
+                        "EINVAL",
+                        format!("还有 {} 处引用（先解除引用，或确认强制删除）", refs.len()),
+                    ));
+                }
+                let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                let removed = profiles.remove(&id).map_err(|e| CapError::new("EIO", e))?;
+                Ok(json!({ "removed": removed, "refs": refs.len() }))
+            }
+            "secrets.bind" => {
+                let app_id = str_arg(args, "app_id")?;
+                let purpose = str_arg(args, "purpose")?;
+                let profile_id = str_arg(args, "profile")?;
+                let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                let Some(profile) = profiles.get(&profile_id) else {
+                    return Err(CapError::new("ENOENT", "凭据档案不存在"));
+                };
+                if !profile.allows(&app_id) {
+                    return Err(CapError::new(
+                        "EPERM",
+                        "该档案没有授权给这个应用（先在面板「凭据档案」里勾选）",
+                    ));
+                }
+                self.core
+                    .db
+                    .upsert_svc_secret(&app_id, &purpose, &profile_id)
+                    .map_err(ioe)?;
+                Ok(json!({ "ok": true }))
+            }
+            "secrets.unbind" => {
+                let app_id = str_arg(args, "app_id")?;
+                let purpose = str_arg(args, "purpose")?;
+                self.core
+                    .db
+                    .remove_svc_secret(&app_id, &purpose)
+                    .map_err(ioe)?;
                 Ok(json!({ "ok": true }))
             }
             "apps.uninstall" => {
@@ -3461,9 +3694,82 @@ impl Shell {
             args: decl.args.clone(),
             health: decl.health.clone(),
             auth: decl.auth,
+            secrets: decl.secrets.clone(),
             artifact_sha256: Some(decl.artifact_sha256.clone()),
             cwd: None,
         }
+    }
+
+    /// v0.8：把 manifest 声明的凭据用途解析成「启动时要注入的 stdin 行」。
+    ///
+    /// 规则（fail-closed）：声明了用途但没选档案 / 档案不存在 / 档案没允许这个应用 /
+    /// 值读不出来 —— 一律 `Err`，调用方**不启动**插件。
+    /// 审计只记档案 id 与结果，**永不记值**。
+    fn resolve_spawn_secrets(
+        &mut self,
+        app_id: &str,
+        decl: &manifest::SvcDecl,
+    ) -> Result<Option<service::SpawnSecrets>, String> {
+        if decl.secrets.is_empty() {
+            return Ok(None);
+        }
+        let profiles = secrets::Profiles::new(&self.core.data_root.root);
+        let mut purposes = Vec::with_capacity(decl.secrets.len());
+        let mut lines = Vec::with_capacity(decl.secrets.len());
+        for want in &decl.secrets {
+            let profile_id = self
+                .core
+                .db
+                .svc_secret(app_id, &want.purpose)
+                .map_err(|e| format!("读取凭据引用失败：{e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "这个应用的插件需要凭据档案（用途 {}），但还没有指定；\
+                         请在应用设置里选择，或到 XShell 面板的「凭据档案」里先登记一个",
+                        want.purpose
+                    )
+                })?;
+            let profile = profiles.get(&profile_id).ok_or_else(|| {
+                format!("凭据档案 {profile_id:?} 不存在（可能已被删除）；请重新指定")
+            })?;
+            if !profile.allows(app_id) {
+                return Err(format!(
+                    "凭据档案 {profile_id:?} 没有授权给这个应用；请在 XShell 面板里勾选"
+                ));
+            }
+            match profile.read_values() {
+                Ok((ak, sk)) => {
+                    // 环境量名 → 值：按声明里给的顺序取。约定 access_key/secret_key 两个角色，
+                    // 其余角色按声明顺序依次拿 AK、SK（够用且明确）。
+                    let mut values = serde_json::Map::new();
+                    for (role, name) in &want.env {
+                        let v = if role == "access_key" { &ak } else { &sk };
+                        values.insert(name.clone(), Value::String(v.clone()));
+                    }
+                    lines.push(
+                        serde_json::json!({ "purpose": want.purpose, "values": values })
+                            .to_string(),
+                    );
+                    purposes.push(want.purpose.clone());
+                    self.core.audit.record(
+                        "secret.read",
+                        Some(app_id),
+                        json!({ "profile": profile_id, "purpose": want.purpose, "ok": true }),
+                    );
+                }
+                Err(e) => {
+                    self.core.audit.record(
+                        "secret.read",
+                        Some(app_id),
+                        json!({ "profile": profile_id, "purpose": want.purpose, "ok": false }),
+                    );
+                    return Err(format!(
+                        "凭据档案 {profile_id:?} 不可读：{e}（在 XShell 面板重填目标名或轮换）"
+                    ));
+                }
+            }
+        }
+        Ok(Some(service::SpawnSecrets { purposes, lines }))
     }
 
     fn svc_approval_matches(
@@ -3686,6 +3992,17 @@ impl Shell {
         let appdata = self.core.data_root.app_data_dir(app_id);
         let origin = self.app_origin(app_id);
         self.audit_svc_session(app_id, &decl);
+        let spawn_secrets = match self.resolve_spawn_secrets(app_id, &decl) {
+            Ok(s) => s,
+            Err(e) => {
+                self.core.audit.record(
+                    "svc.start",
+                    Some(app_id),
+                    json!({ "svc": decl.id, "ok": false, "reason": "secret" }),
+                );
+                return Err(CapError::new("EPERM", e));
+            }
+        };
         let mut spec = self.svc_spec(&decl, exe);
         // `{appdata}` / `{origin}` 在启动时展开；hash 用的是未展开的原始 args。
         spec.args = spec
@@ -3705,15 +4022,17 @@ impl Shell {
         let call = call_id.to_string();
         let id_for_result = id.clone();
         std::thread::spawn(move || {
-            let result = svc
-                .start(&app, &spec)
-                .map(|_| {
-                    json!({
-                        "running": true,
-                        "baseUrl": format!("https://{}/{}", service::HOST, id_for_result),
-                    })
+            let result = match spawn_secrets {
+                Some(sec) => svc.start_with_secrets(&app, &spec, Some(&sec)),
+                None => svc.start(&app, &spec),
+            }
+            .map(|_| {
+                json!({
+                    "running": true,
+                    "baseUrl": format!("https://{}/{}", service::HOST, id_for_result),
                 })
-                .map_err(|e| CapError::new("EIO", e));
+            })
+            .map_err(|e| CapError::new("EIO", e));
             let _ = proxy.send_event(UserEvent::SvcStarted {
                 app_id: app,
                 window_key: key,
@@ -3747,6 +4066,17 @@ impl Shell {
                 continue;
             }
             self.audit_svc_session(app_id, &decl);
+            let spawn_secrets = match self.resolve_spawn_secrets(app_id, &decl) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.core.audit.record(
+                        "svc.start",
+                        Some(app_id),
+                        json!({ "svc": decl.id, "ok": false, "reason": "secret" }),
+                    );
+                    continue;
+                }
+            };
             let mut spec = self.svc_spec(&decl, exe);
             spec.args = spec
                 .args
@@ -3760,8 +4090,13 @@ impl Shell {
             spec.cwd = Some(appdata.join("svc").join(&decl.id));
             let svc = self.svc.clone();
             let app = app_id.to_string();
-            std::thread::spawn(move || {
-                let _ = svc.start(&app, &spec);
+            std::thread::spawn(move || match spawn_secrets {
+                Some(sec) => {
+                    let _ = svc.start_with_secrets(&app, &spec, Some(&sec));
+                }
+                None => {
+                    let _ = svc.start(&app, &spec);
+                }
             });
         }
     }

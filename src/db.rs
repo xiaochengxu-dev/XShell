@@ -20,7 +20,7 @@ use crate::model::{
 };
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub struct Db {
     conn: Connection,
@@ -220,6 +220,17 @@ impl Db {
                 spec_hash   TEXT NOT NULL,
                 approved_at INTEGER NOT NULL,
                 PRIMARY KEY (app_id, service_id),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+
+            -- v6 新增：应用 → 凭据档案的引用（只存档案 id；档案本身在
+            -- <DataRoot>/secrets/profiles.json，只有名字，没有值）
+            CREATE TABLE IF NOT EXISTS svc_secrets (
+                app_id     TEXT NOT NULL,
+                purpose    TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (app_id, purpose),
                 FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
             );
             "#,
@@ -860,8 +871,70 @@ impl Db {
         Ok(out)
     }
 
-    // ---------- 通用 KV（meta 表）：更新检查节流 / 待确认标记 ----------
+    // ---------- svc_secrets（v6）：应用 → 凭据档案的引用 ----------
 
+    /// 记下「这个应用的某个用途用哪个凭据档案」。只存 id，值永远不落库。
+    pub fn upsert_svc_secret(&self, app_id: &str, purpose: &str, profile_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO svc_secrets (app_id, purpose, profile_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(app_id, purpose) DO UPDATE SET profile_id = excluded.profile_id,
+                 updated_at = excluded.updated_at",
+            params![app_id, purpose, profile_id, crate::util::now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn svc_secret(&self, app_id: &str, purpose: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT profile_id FROM svc_secrets WHERE app_id = ?1 AND purpose = ?2",
+                params![app_id, purpose],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn remove_svc_secret(&self, app_id: &str, purpose: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM svc_secrets WHERE app_id = ?1 AND purpose = ?2",
+            params![app_id, purpose],
+        )?;
+        Ok(())
+    }
+
+    /// 面板用：谁在引用这个档案（app_id, purpose）。
+    pub fn list_svc_secrets_for_profile(&self, profile_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, purpose FROM svc_secrets WHERE profile_id = ?1
+             ORDER BY app_id, purpose",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 面板用：这个应用引用了哪些档案（purpose, profile_id）。
+    pub fn list_svc_secrets_of_app(&self, app_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT purpose, profile_id FROM svc_secrets WHERE app_id = ?1 ORDER BY purpose",
+        )?;
+        let rows = stmt.query_map(params![app_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+    // ---------- 通用 KV（meta 表）：更新检查节流 / 待确认标记 ----------
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1553,6 +1626,37 @@ mod tests {
         assert_eq!(db.count_media("a5").unwrap(), 0);
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn svc_secrets_roundtrip_and_refs() {
+        let dir = std::env::temp_dir().join(format!("xshell-db-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("shell.db")).unwrap();
+        let app = sample_app("app1");
+        db.insert_app(&app).unwrap();
+        assert_eq!(db.svc_secret("app1", "storage").unwrap(), None);
+
+        db.upsert_svc_secret("app1", "storage", "cos-main").unwrap();
+        assert_eq!(
+            db.svc_secret("app1", "storage").unwrap().as_deref(),
+            Some("cos-main")
+        );
+        // 换档案
+        db.upsert_svc_secret("app1", "storage", "cos-test").unwrap();
+        assert_eq!(
+            db.svc_secret("app1", "storage").unwrap().as_deref(),
+            Some("cos-test")
+        );
+        // 引用查询
+        let refs = db.list_svc_secrets_for_profile("cos-test").unwrap();
+        assert_eq!(refs, vec![("app1".to_string(), "storage".to_string())]);
+        let mine = db.list_svc_secrets_of_app("app1").unwrap();
+        assert_eq!(mine, vec![("storage".to_string(), "cos-test".to_string())]);
+        // 解绑
+        db.remove_svc_secret("app1", "storage").unwrap();
+        assert!(db.svc_secret("app1", "storage").unwrap().is_none());
     }
 
     #[test]

@@ -46,6 +46,33 @@ pub enum SvcAuth {
     Shell,
 }
 
+/// v0.8：插件声明的一个凭据用途（purpose + 要注入的环境量名）。
+///
+/// **值不在这里**：`Spec` 会进 Debug / 审计 / spec hash，值只经 [`SpawnSecrets`] 走 stdin。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvcSecret {
+    pub purpose: String,
+    /// （角色, 环境量名），角色如 `access_key` / `secret_key`；按角色排序，保证 hash 稳定。
+    pub env: Vec<(String, String)>,
+}
+
+/// 启动时注入给子进程的凭据：只在内存，**不实现 Debug**（防止被日志打印）。
+pub struct SpawnSecrets {
+    pub purposes: Vec<String>,
+    /// 每个 purpose 一行 JSON，写进 stdin 后立即关闭管道。
+    pub lines: Vec<String>,
+}
+
+impl std::fmt::Debug for SpawnSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 只暴露"有哪些用途"，绝不暴露值。
+        f.debug_struct("SpawnSecrets")
+            .field("purposes", &self.purposes)
+            .field("lines", &format_args!("<{} 行已隐藏>", self.lines.len()))
+            .finish()
+    }
+}
+
 /// 一次启动需要的全部信息；bridge 0.5 起由 manifest 的 `x_shell.svc` 声明派生。
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -55,6 +82,8 @@ pub struct Spec {
     pub health: String,
     /// v0.7：`auth:"shell"` 才会注入票据、才给子进程公钥。
     pub auth: SvcAuth,
+    /// v0.8：插件声明的凭据用途（只有名字，**没有值**）。
+    pub secrets: Vec<SvcSecret>,
     /// 声明里的 artifact sha256：换插件版本必须重新确认。
     pub artifact_sha256: Option<String>,
     /// 子进程工作目录。壳自启时 cwd 是 System32，服务在 cwd 下建 `data/` 会直接失败；
@@ -80,6 +109,18 @@ impl Spec {
         }
         feed(&self.health);
         feed("\u{1f}");
+        // v0.8：凭据声明变了（多了/少了用途、换了环境量名）也要重新确认。
+        for s in &self.secrets {
+            feed(&s.purpose);
+            feed("\u{1e}");
+            for (role, name) in &s.env {
+                feed(role);
+                feed("\u{1c}");
+                feed(name);
+                feed("\u{1d}");
+            }
+            feed("\u{1f}");
+        }
         // 鉴权模式变了也要重新确认：它决定壳会不会给这个服务注入票据、发公钥。
         feed(match self.auth {
             SvcAuth::None => "auth:none",
@@ -125,6 +166,8 @@ pub struct Supervisor {
     inner: Mutex<HashMap<(String, String), Running>>,
     /// v0.7 的临时签名器（壳每次启动一把；随机源不可用时为 None，退化成「不注入」）。
     signer: Option<crate::svcsession::Signer>,
+    /// v0.8：每个扩展最近一次启动失败的原因（面板「插件…」展示；只在内存，不落盘）。
+    last_error: Mutex<HashMap<(String, String), (String, i64)>>,
 }
 
 impl Default for Supervisor {
@@ -132,6 +175,7 @@ impl Default for Supervisor {
         Self {
             inner: Mutex::new(HashMap::new()),
             signer: crate::svcsession::Signer::try_new().ok(),
+            last_error: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -139,6 +183,28 @@ impl Default for Supervisor {
 impl Supervisor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 记下/清掉最近一次启动失败原因（面板展示用）。
+    pub fn set_last_error(&self, app: &str, id: &str, msg: Option<String>) {
+        let Ok(mut map) = self.last_error.lock() else {
+            return;
+        };
+        let key = (app.to_string(), id.to_string());
+        match msg {
+            Some(m) => {
+                map.insert(key, (m, crate::util::now_ms()));
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+
+    /// 最近一次启动失败（消息, 时间戳 ms）。
+    pub fn last_error(&self, app: &str, id: &str) -> Option<(String, i64)> {
+        let map = self.last_error.lock().ok()?;
+        map.get(&(app.to_string(), id.to_string())).cloned()
     }
 
     /// 本实例的公钥（base64url，无 padding）；随机源不可用时 None（= 不注入票据）。
@@ -216,6 +282,16 @@ impl Supervisor {
     /// 否则多窗口/多入口各调一次 start，会把别人正在用的实例换掉——端口变了，
     /// 正在进行的请求就断了。
     pub fn start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
+        self.start_with_secrets(app, spec, None)
+    }
+
+    /// v0.8：带凭据注入的启动。`secrets` 只在这里被写进子进程 stdin，值不进 env/argv。
+    pub fn start_with_secrets(
+        &self,
+        app: &str,
+        spec: &Spec,
+        secrets: Option<&SpawnSecrets>,
+    ) -> Result<u16, String> {
         let want = spec.hash();
         if let Some(port) = self.reuse(app, &spec.id, &want) {
             return Ok(port);
@@ -223,7 +299,7 @@ impl Supervisor {
         self.stop(app, &spec.id);
         let mut last = String::new();
         for _ in 0..3 {
-            match self.try_start(app, spec) {
+            match self.try_start(app, spec, secrets) {
                 Ok(port) => return Ok(port),
                 Err(e) => last = e,
             }
@@ -252,7 +328,12 @@ impl Supervisor {
             .map(|r| r.port)
     }
 
-    fn try_start(&self, app: &str, spec: &Spec) -> Result<u16, String> {
+    fn try_start(
+        &self,
+        app: &str,
+        spec: &Spec,
+        secrets: Option<&SpawnSecrets>,
+    ) -> Result<u16, String> {
         let port = pick_port()?;
         let mut cmd = Command::new(&spec.exe);
         // 壳自启时工作目录是 System32；服务用相对路径写 data/ 会直接退出。
@@ -262,10 +343,19 @@ impl Supervisor {
                 .map_err(|e| format!("创建服务数据目录失败（{}）：{e}", dir.display()))?;
             cmd.current_dir(dir);
         }
+        let stdin = if secrets.is_some() {
+            Stdio::piped() // v0.8：声明了凭据用途才开管道（值走这里，不走 env）
+        } else {
+            Stdio::null()
+        };
         cmd.args(substitute(&spec.args, port))
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(s) = secrets {
+            // 只告诉插件"有哪些用途"，值本身在 stdin 的第一行 JSON 里。
+            cmd.env("XSHELL_SECRET_PURPOSES", s.purposes.join(","));
+        }
         // v0.7：声明了 auth:shell 才给公钥与自己的 service id；插件据此验票据。
         // 公钥不是秘密（私钥只在壳内存），漏进审计/命令行也无害。
         if spec.auth == SvcAuth::Shell {
@@ -279,6 +369,18 @@ impl Supervisor {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动扩展失败（{}）：{e}", spec.exe))?;
+        if let Some(s) = secrets {
+            if let Some(mut pipe) = child.stdin.take() {
+                use std::io::Write;
+                for line in &s.lines {
+                    if pipe.write_all(line.as_bytes()).is_err() || pipe.write_all(b"\n").is_err() {
+                        break;
+                    }
+                }
+                let _ = pipe.flush();
+                // 离开作用域即关闭管道：插件读到 EOF 后不会再等。
+            }
+        }
         #[cfg(windows)]
         let job = match create_job(&child) {
             Ok(j) => j,
@@ -417,6 +519,7 @@ mod tests {
             args: vec!["web".into(), "-p".into(), "{port}".into()],
             health: "/h".into(),
             auth: SvcAuth::None,
+            secrets: Vec::new(),
             artifact_sha256: None,
             cwd: None,
         };
@@ -606,6 +709,7 @@ while ($true) {
             ],
             health: "/health".into(),
             auth: SvcAuth::None,
+            secrets: Vec::new(),
             artifact_sha256: None,
             cwd: None,
         }

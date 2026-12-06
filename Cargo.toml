@@ -1,6 +1,6 @@
 [package]
 name = "xshell"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 description = "Windows 托盘应用壳：远程 PWA + 跨源可信能力桥 + 可撤销卸载（配置与数据默认保留）"
 license = "MIT"
