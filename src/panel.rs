@@ -315,6 +315,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .menu .sep { height:1px; margin:5px 6px; background:var(--line-soft); }
   .menu .mi .chev { margin-left:auto; padding-left:12px; color:var(--dim); font-size:11px; }
   .menu .mi.has-sub { position:relative; }
+  .menu .mi.open { background:var(--card-hover); }
   .menu.sub { z-index:1001; }
 
   /* ---------- 对话框（卸载选项等） ---------- */
@@ -749,9 +750,26 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       d.innerHTML = check + (it.icon ? '<span class="mico">' + it.icon + '</span>' : '') +
                     '<span>' + esc(it.label) + '</span>' +
                     (hasSub ? '<span class="chev">›</span>' : '');
+      if (hasSub) {
+        d.classList.add('open');
+        d.onmouseenter = function () {
+          var all = document.querySelectorAll('.menu .mi.open');
+          for (var q = 0; q < all.length; q++) { all[q].classList.remove('open'); }
+          d.classList.add('open');
+          openSubmenu(it.children, d);
+        };
+      }
       d.onclick = function (ev) {
         ev.stopPropagation();
-        if (hasSub) { openSubmenu(it.children, d); return; }
+        if (hasSub) {
+          // 再点一次父项 = 收起子菜单（不再引用 openMenu 的 x/y，避免越界作用域）
+          if (submenuEl && d.classList.contains('open')) {
+            submenuEl.remove(); submenuEl = null; d.classList.remove('open');
+            return;
+          }
+          openSubmenu(it.children, d);
+          return;
+        }
         closeMenu();
         if (it.action) { it.action(); }
       };
@@ -1137,7 +1155,11 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     }).catch(function (e) { toastErr(e); });
   }
   document.addEventListener('mousedown', function (e) {
-    if (menuEl && !menuEl.contains(e.target)) { closeMenu(); }
+    // 子菜单挂在 body 上，必须一起算"内部"——否则鼠标一碰到子菜单就把菜单关了
+    // （2026-12-06 踩过：点「更多 ›」看起来什么都没发生）。
+    var inside = (menuEl && menuEl.contains(e.target)) ||
+                 (submenuEl && submenuEl.contains(e.target));
+    if (!inside) { closeMenu(); }
   }, true);
   document.addEventListener('contextmenu', function (e) {
     if (e.target.closest('input, textarea')) { return; } // 文本框保留系统粘贴菜单
