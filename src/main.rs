@@ -1845,6 +1845,9 @@ impl Shell {
                     .map(|v| {
                         let mut val = serde_json::to_value(v).unwrap_or_else(|_| json!({}));
                         val["pending_update"] = json!(self.update_pending(&v.app_id));
+                        // v0.8.2：面板「插件…」菜单要知道哪些应用声明了本机插件。
+                        val["svc_count"] =
+                            json!(self.svc_decls(&v.app_id).map(|d| d.len()).unwrap_or(0));
                         val
                     })
                     .collect();

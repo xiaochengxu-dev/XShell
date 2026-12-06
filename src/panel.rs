@@ -313,6 +313,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .menu .mi.header { color:var(--dim); font-size:11px; padding:5px 10px 2px; cursor:default; }
   .menu .mi.header:hover { background:transparent; }
   .menu .sep { height:1px; margin:5px 6px; background:var(--line-soft); }
+  .menu .mi .chev { margin-left:auto; padding-left:12px; color:var(--dim); font-size:11px; }
+  .menu .mi.has-sub { position:relative; }
+  .menu.sub { z-index:1001; }
 
   /* ---------- 对话框（卸载选项等） ---------- */
   .modal-mask {
@@ -719,9 +722,14 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 
   // ---------- 右键菜单 ----------
   var menuEl = null;
-  function closeMenu() { if (menuEl) { menuEl.remove(); menuEl = null; } }
-  function openMenu(items, x, y) {
-    closeMenu();
+  var submenuEl = null;
+  function closeMenu() {
+    if (submenuEl) { submenuEl.remove(); submenuEl = null; }
+    if (menuEl) { menuEl.remove(); menuEl = null; }
+  }
+  /* 菜单项支持 children：点击父项在右侧展开子菜单（不用 hover——按钮会因失焦而关掉，
+   * 点击更稳，也方便自动化）。 */
+  function buildMenu(items, onPick) {
     var m = document.createElement('div');
     m.className = 'menu';
     m.setAttribute('role', 'menu');
@@ -734,14 +742,41 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         m.appendChild(h); return;
       }
       var d = document.createElement('div');
-      d.className = 'mi' + (it.danger ? ' danger' : '');
+      var hasSub = !!(it.children && it.children.length);
+      d.className = 'mi' + (it.danger ? ' danger' : '') + (hasSub ? ' has-sub' : '');
       d.setAttribute('role', 'menuitem');
       var check = it.checked ? '<span class="check">✓</span>' : '<span class="check"></span>';
       d.innerHTML = check + (it.icon ? '<span class="mico">' + it.icon + '</span>' : '') +
-                    '<span>' + esc(it.label) + '</span>';
-      d.onclick = function (ev) { ev.stopPropagation(); closeMenu(); if (it.action) { it.action(); } };
+                    '<span>' + esc(it.label) + '</span>' +
+                    (hasSub ? '<span class="chev">›</span>' : '');
+      d.onclick = function (ev) {
+        ev.stopPropagation();
+        if (hasSub) { openSubmenu(it.children, d); return; }
+        closeMenu();
+        if (it.action) { it.action(); }
+      };
       m.appendChild(d);
     });
+    return m;
+  }
+  function openSubmenu(items, anchor) {
+    if (submenuEl) { submenuEl.remove(); submenuEl = null; }
+    var sub = buildMenu(items);
+    sub.classList.add('sub');
+    document.body.appendChild(sub);
+    var ar = anchor.getBoundingClientRect();
+    var sr = sub.getBoundingClientRect();
+    var left = ar.right + 2;
+    if (left + sr.width > window.innerWidth - 8) { left = ar.left - sr.width - 2; }
+    if (left < 8) { left = 8; }
+    var top = Math.max(8, Math.min(ar.top, window.innerHeight - sr.height - 8));
+    sub.style.left = left + 'px';
+    sub.style.top = top + 'px';
+    submenuEl = sub;
+  }
+  function openMenu(items, x, y) {
+    closeMenu();
+    var m = buildMenu(items);
     document.body.appendChild(m);
     var r = m.getBoundingClientRect();
     var px = Math.max(8, Math.min(x, window.innerWidth - r.width - 8));
@@ -800,18 +835,35 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   function showAppMenu(x, y, appId) {
     var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
+    // 两级菜单：高频动作留在第一级，「设置类」收进「更多」子菜单（2026-12-06 用户反馈太长）。
     var items = [
       { label: '打开', action: function () { openApp(appId); } },
-      { label: '插件…', action: function () { openServicesDialog(appId); } },
-      { label: '权限与目录', action: function () { renderPerms(appId); } },
-      { label: '检查更新', action: function () { checkApp(appId, {}); } },
+      (a.svc_count || 0) > 0 ? { label: '插件…', action: function () { openServicesDialog(appId); } } : null,
       { sep: true },
+      { label: '更多', children: [
+          { label: '权限与目录', action: function () { renderPerms(appId); } },
+          { label: '检查更新', action: function () { checkApp(appId, {}); } },
+          { sep: true },
+          { label: '卸载…', danger: true, action: function () { openUninstallDialog(appId); } }
+        ] },
       a.running ? { label: '结束运行', action: function () {
           host('apps.stop', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
-        } } : null,
-      { label: '卸载…', danger: true, action: function () { openUninstallDialog(appId); } }
+        } } : null
     ].filter(Boolean);
     openMenu(items, x, y);
+  }
+  // 壳菜单「插件…」的子项：只列声明了本机插件的应用，点开就是那个应用的插件弹窗。
+  function pluginMenuItems() {
+    var withSvc = (state.apps || []).filter(function (a) { return (a.svc_count || 0) > 0; });
+    if (!withSvc.length) {
+      return [{ label: '（没有应用声明本机插件）', action: null }];
+    }
+    return withSvc.map(function (a) {
+      return {
+        label: (a.name || a.app_id) + (a.running ? '' : '（未运行）'),
+        action: function () { openServicesDialog(a.app_id); }
+      };
+    });
   }
   function showShellMenu(x, y) {
     var size = function (preset) {
