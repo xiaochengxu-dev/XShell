@@ -206,6 +206,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .perm .pname { font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .perm .pdesc { color:var(--dim); font-size:12px; margin-top:2px; line-height:1.55; }
   .perm .ops { display:flex; gap:4px; align-items:center; flex:none; }
+  .ops { display:flex; gap:4px; align-items:center; flex:none; }
+  .ops button { white-space:nowrap; }
+  .ops select { min-width:150px; }
+  .modal .ops { margin-left:auto; }
   .switch {
     flex:none; width:38px; height:22px; border-radius:11px; background:var(--card-active);
     position:relative; cursor:pointer; transition:background .15s; outline:none;
@@ -868,18 +872,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         }
         for (var i = 0; i < svcs.length; i++) {
           var s = svcs[i];
-          body += '<div class="card" style="margin:8px 0"><div class="row" style="align-items:flex-start">' +
-            '<div class="grow">' +
-              '<div class="pname">' + esc(s.name || s.id) + ' <span class="muted">(' + esc(s.id) + ')</span></div>' +
-              '<div class="pdesc">' + svcBadge(s) + ' · 鉴权 ' + esc(AUTH_LABEL[s.auth] || s.auth) +
-                ' · ' + (s.approved ? '已确认参数' : '未确认参数') + '</div>' +
-              (s.last_error ? '<div class="pdesc" style="color:#d9534f">最近失败：' + esc(s.last_error.message) + '</div>' : '') +
-            '</div>' +
+          body += '<div class="card"><div class="perm"><div class="grow">' +
+            '<div class="pname">' + esc(s.name || s.id) + ' <span class="muted">(' + esc(s.id) + ')</span>' +
+              svcBadge(s) + '</div>' +
+            '<div class="pdesc">鉴权：' + esc(AUTH_LABEL[s.auth] || s.auth) +
+              ' · ' + (s.approved ? '已确认参数' : '未确认参数') + '</div>' +
+            (s.last_error ? '<div class="pdesc" style="color:var(--danger)">最近失败：' + esc(s.last_error.message) + '</div>' : '') +
+          '</div><div class="ops">' +
             '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="start">启动</button>' +
             '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="restart">重启</button>' +
             '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="stop">停止</button>' +
             '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="forget">清除确认</button>' +
-          '</div>';
+          '</div></div>';
           var purposes = s.purposes || [];
           for (var q = 0; q < purposes.length; q++) {
             var pur = purposes[q];
@@ -891,12 +895,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
               opts += '<option value="' + esc(pf.id) + '"' + (pur.profile === pf.id ? ' selected' : '') + '>' +
                 esc(pf.id) + (allowed ? '' : '（未授权）') + '</option>';
             }
-            body += '<div class="row" style="margin-top:6px"><div class="grow pdesc">' +
-              '凭据用途 <b>' + esc(pur.purpose) + '</b> → 注入 ' +
-              esc((pur.env || []).map(function (e) { return e[1]; }).join(', ')) + '</div>' +
+            body += '<div class="perm" style="border-bottom:none"><div class="grow">' +
+              '<div class="pdesc">凭据用途 <b>' + esc(pur.purpose) + '</b> → 注入 ' +
+                esc((pur.env || []).map(function (e) { return e[1]; }).join(', ')) + '</div>' +
+            '</div><div class="ops">' +
               '<select data-bind="' + esc(pur.purpose) + '">' + opts + '</select>' +
               '<button class="ghost" data-svc="' + esc(s.id) + '" data-act="bind" data-purpose="' + esc(pur.purpose) + '">保存</button>' +
-            '</div>';
+            '</div></div>';
           }
           body += '</div>';
         }
@@ -904,7 +909,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           '<a href="#" data-act="secrets">管理凭据档案…</a></p>';
         var mask = document.createElement('div');
         mask.className = 'modal-mask';
-        mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="max-width:660px">' +
+        mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="width:600px;max-width:calc(100vw - 40px)">' +
           '<h3>插件 · ' + esc(a.name || appId) + '</h3>' + body +
           '<div class="row"><button type="button" class="btn" data-act="cancel">关闭</button></div></div>';
         function close() { mask.remove(); document.removeEventListener('keydown', onKey); }
@@ -966,14 +971,14 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       for (var i = 0; i < list.length; i++) {
         var p = list[i];
         var refs = (p.refs || []).map(function (x) { return x.app_id + ' / ' + x.purpose; }).join('、');
-        html += '<div class="card"><div class="perm" style="align-items:flex-start"><div class="grow">' +
+        html += '<div class="card"><div class="perm"><div class="grow">' +
           '<div class="pname">' + esc(p.id) + (p.note ? ' <span class="muted">' + esc(p.note) + '</span>' : '') + '</div>' +
           '<div class="pdesc">目标：' + esc(p.access_target) +
             (p.secret_target ? ' + ' + esc(p.secret_target) : '') +
             (p.app_id ? ' · APPID ' + esc(p.app_id) : '') + '</div>' +
           '<div class="pdesc">允许应用：' + ((p.allowed_apps || []).length ? esc(p.allowed_apps.join('、')) : '（无）') +
             ' · 被引用：' + (refs ? esc(refs) : '无') + '</div>' +
-        '</div>' +
+        '</div><div class="ops">' +
           '<button class="ghost" data-sec-act="test" data-sec="' + esc(p.id) + '">测试可读</button>' +
           '<button class="ghost" data-sec-act="edit" data-sec="' + esc(p.id) + '">编辑</button>' +
           '<button class="danger" data-sec-act="del" data-sec="' + esc(p.id) + '">删除</button>' +
@@ -1028,7 +1033,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     }
     var mask = document.createElement('div');
     mask.className = 'modal-mask';
-    mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="max-width:560px">' +
+    mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="width:520px;max-width:calc(100vw - 40px)">' +
       '<h3>' + (prof ? '编辑凭据档案' : '新增凭据档案') + '</h3>' +
       '<p class="modal-desc">值请先在 Windows 凭据管理器里建好（或用自己的脚本），这里只填<b>目标名</b>。</p>' +
       '<label class="field"><span>档案 id</span><input type="text" id="secId" value="' + esc(p.id) + '"' +
