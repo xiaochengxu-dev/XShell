@@ -437,7 +437,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
 (function () {
   var state = {
     view: 'list', apps: [], current: null, manifest: null, q: '',
-    reqDirs: [], update: null, side: 'bottom', theme: 'auto', version: '',
+    reqDirs: [], update: null, side: 'bottom', theme: 'auto', size: 'standard', version: '',
     autostart: false, about: null, dlShowDone: false, showUndecl: {},
     // 安装页在飞的这次 manifest 拉取；回包靠它认领，避免重叠请求串台。
     fetchReq: '',
@@ -853,20 +853,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   function showAppMenu(x, y, appId) {
     var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
-    // 两级菜单：高频动作留在第一级，「设置类」收进「更多」子菜单（2026-12-06 用户反馈太长）。
+    // 右键只留三项：其余动作都在「应用详情…」页里（长菜单/子菜单都不舒服，2026-12-06 反馈）。
     var items = [
       { label: '打开', action: function () { openApp(appId); } },
-      (a.svc_count || 0) > 0 ? { label: '插件…', action: function () { openServicesDialog(appId); } } : null,
-      { sep: true },
-      { label: '更多', children: [
-          { label: '权限与目录', action: function () { renderPerms(appId); } },
-          { label: '检查更新', action: function () { checkApp(appId, {}); } },
-          { sep: true },
-          { label: '卸载…', danger: true, action: function () { openUninstallDialog(appId); } }
-        ] },
-      a.running ? { label: '结束运行', action: function () {
-          host('apps.stop', { app_id: appId }).then(refresh).catch(function (e) { toastErr(e); });
-        } } : null
+      (a.svc_count || 0) > 0
+        ? { label: '插件…', action: function () { openServicesDialog(appId); } }
+        : null,
+      { label: '应用详情…', action: function () { renderApp(appId); } }
     ].filter(Boolean);
     openMenu(items, x, y);
   }
@@ -900,22 +893,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       { label: '全部更新…', action: function () { renderUpdates(); } },
       { label: '其他数据…', action: function () { renderOrphans(); } },
       { label: '安装应用…', action: renderInstall },
+      { sep: true },
+      { label: '插件…', action: renderPlugins },
       { label: '凭据档案…', action: renderSecrets },
-      { sep: true },
-      { label: '主题', header: true },
-      { label: '跟随系统', checked: state.theme === 'auto', action: theme('auto') },
-      { label: '深色', checked: state.theme === 'dark', action: theme('dark') },
-      { label: '浅色', checked: state.theme === 'light', action: theme('light') },
-      { label: '面板尺寸', header: true },
-      { label: '紧凑', action: size('compact') },
-      { label: '标准', action: size('standard') },
-      { label: '宽敞', action: size('wide') },
-      { sep: true },
-      { label: '开机自动启动', checked: state.autostart, action: function () { setAutostart(!state.autostart); } },
-      { sep: true },
-      { label: '打开数据目录', action: function () { host('shell.open_data_root', {}).catch(function (e) { toastErr(e); }); } },
-      { label: '关于 XShell', action: function () { host('shell.about', {}).catch(function (e) { toastErr(e); }); } },
-      { label: '退出 XShell', danger: true, action: function () { host('shell.quit', {}).catch(function (e) { toastErr(e); }); } }
+      { label: '设置…', action: renderSettings }
     ], x, y);
   }
   // ---------- v0.8：插件（本机扩展）管理面 ----------
@@ -1024,6 +1005,114 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       .catch(function (e) { toastErr(e); });
   }
 
+  // ---------- 应用详情页（替代长右键菜单） ----------
+  function renderApp(appId) {
+    setView('app');
+    var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
+    $('hdTitle').textContent = a.label || a.name || '应用';
+    var hasSvc = (a.svc_count || 0) > 0;
+    var html = '<div class="card updsum"><div class="grow">' +
+      '<div class="pname">' + esc(a.name || appId) + '</div>' +
+      '<div class="pdesc">' + esc(a.origin || '') + '</div>' +
+      '<div class="pdesc">' + (a.running ? '运行中' : '未运行') +
+        ' · 权限 ' + (a.granted_count || 0) + '/' + (a.declared_count || 0) +
+        ' · 本机插件 ' + (a.svc_count || 0) + '</div>' +
+      '</div><div class="ops">' +
+        '<button data-app-act="open">打开</button>' +
+      '</div></div>' +
+      '<div class="card"><div class="perm"><div class="grow"><div class="pname">操作</div>' +
+        '<div class="pdesc">插件的启停与凭据绑定在「插件…」里；权限与目录可逐项调整。</div></div>' +
+        '<div class="ops">' +
+          (hasSvc ? '<button class="ghost" data-app-act="plugins">插件…</button>' : '') +
+          '<button class="ghost" data-app-act="perms">权限与目录</button>' +
+          '<button class="ghost" data-app-act="update">检查更新</button>' +
+          (a.running ? '<button class="ghost" data-app-act="stop">结束运行</button>' : '') +
+          '<button class="danger" data-app-act="uninstall">卸载…</button>' +
+        '</div></div></div>';
+    $('main').innerHTML = html;
+    var btns = $('main').querySelectorAll('button[data-app-act]');
+    for (var i = 0; i < btns.length; i++) {
+      (function (el) {
+        el.onclick = function () {
+          var act = el.getAttribute('data-app-act');
+          if (act === 'open') { openApp(appId); return; }
+          if (act === 'plugins') { openServicesDialog(appId); return; }
+          if (act === 'perms') { renderPerms(appId); return; }
+          if (act === 'uninstall') { openUninstallDialog(appId); return; }
+          if (act === 'update') { checkApp(appId, {}); return; }
+          if (act === 'stop') {
+            host('apps.stop', { app_id: appId }).then(function () {
+              toastInfo('已结束运行');
+              refresh();
+              renderApp(appId);
+            }).catch(function (e) { toastErr(e); });
+          }
+        };
+      })(btns[i]);
+    }
+  }
+
+  // ---------- 设置页（主题 / 尺寸 / 自启 / 数据目录 / 关于 / 退出） ----------
+  function renderSettings() {
+    setView('settings');
+    $('hdTitle').textContent = '设置';
+    var themes = [['auto', '跟随系统'], ['dark', '深色'], ['light', '浅色']];
+    var sizes = [['compact', '紧凑'], ['standard', '标准'], ['wide', '宽敞']];
+    function picker(kind, list, current, attr) {
+      var out = '<div class="ops">';
+      for (var i = 0; i < list.length; i++) {
+        var on = list[i][0] === current;
+        out += '<button class="' + (on ? '' : 'ghost') + '" data-' + attr + '="' + list[i][0] + '">' +
+          esc(list[i][1]) + '</button>';
+      }
+      return out + '</div>';
+    }
+    var html = '<div class="card"><div class="perm"><div class="grow">' +
+        '<div class="pname">主题</div><div class="pdesc">面板配色，跟随系统时随 Windows 明暗切换。</div></div>' +
+        picker('theme', themes, state.theme, 'theme') + '</div>' +
+      '<div class="perm"><div class="grow">' +
+        '<div class="pname">面板尺寸</div><div class="pdesc">每次打开托盘面板的大小。</div></div>' +
+        picker('size', sizes, state.size, 'size') + '</div>' +
+      '<div class="perm"><div class="grow">' +
+        '<div class="pname">开机自动启动</div><div class="pdesc">登录后自动常驻托盘。</div></div>' +
+        '<div class="ops"><button class="' + (state.autostart ? '' : 'ghost') + '" data-set="autostart">' +
+          (state.autostart ? '已开启' : '已关闭') + '</button></div></div>' +
+      '</div>' +
+      '<div class="card"><div class="perm"><div class="grow">' +
+        '<div class="pname">其他</div><div class="pdesc">数据目录里是应用数据、插件程序与审计日志。</div></div>' +
+        '<div class="ops">' +
+          '<button class="ghost" data-set="data">打开数据目录</button>' +
+          '<button class="ghost" data-set="about">关于 XShell</button>' +
+          '<button class="danger" data-set="quit">退出 XShell</button>' +
+        '</div></div></div>';
+    $('main').innerHTML = html;
+    var btns = $('main').querySelectorAll('button[data-theme],button[data-size],button[data-set]');
+    for (var i = 0; i < btns.length; i++) {
+      (function (el) {
+        el.onclick = function () {
+          var t = el.getAttribute('data-theme');
+          var s = el.getAttribute('data-size');
+          var d = el.getAttribute('data-set');
+          if (t) {
+            host('panel.set_theme', { theme: t }).then(function () {
+              state.theme = t; renderSettings();
+            }).catch(function (e) { toastErr(e); });
+            return;
+          }
+          if (s) {
+            host('panel.set_size', { preset: s }).then(function () {
+              state.size = s; renderSettings();
+            }).catch(function (e) { toastErr(e); });
+            return;
+          }
+          if (d === 'autostart') { setAutostart(!state.autostart).then(renderSettings); return; }
+          if (d === 'data') { host('shell.open_data_root', {}).catch(function (e) { toastErr(e); }); return; }
+          if (d === 'about') { host('shell.about', {}).catch(function (e) { toastErr(e); }); return; }
+          if (d === 'quit') { host('shell.quit', {}).catch(function (e) { toastErr(e); }); }
+        };
+      })(btns[i]);
+    }
+  }
   // ---------- v0.8.4：插件设置页（一级入口，面板菜单「插件…」直达） ----------
   // 一页看全：每个应用的本机插件、状态、最近失败原因、启停/重启、凭据绑定、数据目录。
   function renderPlugins() {
