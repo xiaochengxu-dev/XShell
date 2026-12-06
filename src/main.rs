@@ -1911,6 +1911,68 @@ impl Shell {
                     "data_dir": self.core.data_root.app_data_dir(&app_id).to_string_lossy(),
                 }))
             }
+            // v0.8.4：面板「插件」页——一次列出所有应用的本机插件（含凭据绑定与状态）。
+            "apps.svc_all" => {
+                let views = self.core.list_views(&self.running_set()).map_err(ioe)?;
+                let mut plugins = Vec::new();
+                for v in &views {
+                    let decls = match self.svc_decls(&v.app_id) {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    };
+                    if decls.is_empty() {
+                        continue;
+                    }
+                    let bindings: std::collections::HashMap<String, String> = self
+                        .core
+                        .db
+                        .list_svc_secrets_of_app(&v.app_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    for d in &decls {
+                        let exe_path = self.svc_exe_path(&v.app_id, d);
+                        let exe = exe_path.to_string_lossy().to_string();
+                        let approved = self
+                            .svc_approval_matches(&v.app_id, d, exe)
+                            .unwrap_or(false);
+                        let purposes: Vec<Value> = d
+                            .secrets
+                            .iter()
+                            .map(|s| {
+                                json!({
+                                    "purpose": s.purpose,
+                                    "profile": bindings.get(&s.purpose),
+                                    "env": s.env,
+                                })
+                            })
+                            .collect();
+                        plugins.push(json!({
+                            "app_id": v.app_id,
+                            "app_name": v.name,
+                            "id": d.id,
+                            "name": d.name,
+                            "installed": exe_path.is_file(),
+                            "running": self.svc.status(&v.app_id, &d.id).is_some(),
+                            "approved": approved,
+                            "auth": match d.auth {
+                                service::SvcAuth::Shell => "shell",
+                                service::SvcAuth::None => "none",
+                            },
+                            "purposes": purposes,
+                            "last_error": self.svc.last_error(&v.app_id, &d.id).map(|(m, ts)| {
+                                json!({ "message": m, "at": ts })
+                            }),
+                            "data_dir": self
+                                .core
+                                .data_root
+                                .app_data_dir(&v.app_id)
+                                .to_string_lossy(),
+                        }));
+                    }
+                }
+                Ok(json!({ "plugins": plugins }))
+            }
             "apps.svc_start" => {
                 let app_id = str_arg(args, "app_id")?;
                 let id = str_arg(args, "id")?;

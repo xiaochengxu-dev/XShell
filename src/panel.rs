@@ -1024,6 +1024,103 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       .catch(function (e) { toastErr(e); });
   }
 
+  // ---------- v0.8.4：插件设置页（一级入口，面板菜单「插件…」直达） ----------
+  // 一页看全：每个应用的本机插件、状态、最近失败原因、启停/重启、凭据绑定、数据目录。
+  function renderPlugins() {
+    setView('plugins');
+    $('hdTitle').textContent = '插件';
+    Promise.all([host('apps.svc_all', {}), host('secrets.list', {})])
+      .then(function (rr) {
+        var plugins = (rr[0] && rr[0].plugins) || [];
+        var profiles = (rr[1] && rr[1].profiles) || [];
+        var html = '<div class="card updsum"><div class="grow">' +
+          '<div class="pname">本机插件（专有插件）</div>' +
+          '<div class="pdesc">应用自带的本机进程由壳托管：密钥由壳按「凭据档案」注入，页面看不到值。</div>' +
+          '</div><button class="ghost" id="plSecrets">凭据档案…</button></div>';
+        if (!plugins.length) {
+          html += '<div class="empty"><b>还没有应用声明本机插件</b><br>' +
+            '应用在 manifest 里声明 x_shell.svc 之后会出现在这里。</div>';
+        }
+        for (var i = 0; i < plugins.length; i++) {
+          var s = plugins[i];
+          var refs = (s.purposes || []);
+          html += '<div class="card"><div class="perm"><div class="grow">' +
+            '<div class="pname">' + esc(s.name || s.id) + ' <span class="muted">(' + esc(s.id) + ')</span>' +
+              svcBadge(s) + '</div>' +
+            '<div class="pdesc">来自应用 ' + esc(s.app_name || s.app_id) +
+              ' · 鉴权：' + esc(AUTH_LABEL[s.auth] || s.auth) +
+              ' · ' + (s.approved ? '已确认参数' : '未确认参数') + '</div>' +
+            (s.last_error ? '<div class="pdesc" style="color:var(--danger)">最近失败：' +
+              esc(s.last_error.message) + '</div>' : '') +
+          '</div><div class="ops">' +
+            '<button class="ghost" data-pl="' + esc(s.app_id) + '|' + esc(s.id) + '" data-act="start">启动</button>' +
+            '<button class="ghost" data-pl="' + esc(s.app_id) + '|' + esc(s.id) + '" data-act="restart">重启</button>' +
+            '<button class="ghost" data-pl="' + esc(s.app_id) + '|' + esc(s.id) + '" data-act="stop">停止</button>' +
+            '<button class="ghost" data-pl="' + esc(s.app_id) + '|' + esc(s.id) + '" data-act="data">数据目录</button>' +
+          '</div></div>';
+          for (var q = 0; q < refs.length; q++) {
+            var pur = refs[q];
+            var opts = '<option value="">（未选择）</option>';
+            for (var k = 0; k < profiles.length; k++) {
+              var pf = profiles[k];
+              var allowed = (pf.allowed_apps || []).indexOf(s.app_id) >= 0;
+              if (!allowed && pur.profile !== pf.id) { continue; }
+              opts += '<option value="' + esc(pf.id) + '"' +
+                (pur.profile === pf.id ? ' selected' : '') + '>' + esc(pf.id) +
+                (allowed ? '' : '（未授权）') + '</option>';
+            }
+            html += '<div class="perm" style="border-bottom:none"><div class="grow">' +
+              '<div class="pdesc">凭据用途 <b>' + esc(pur.purpose) + '</b> → 注入 ' +
+                esc((pur.env || []).map(function (e) { return e[1]; }).join(', ')) + '</div>' +
+            '</div><div class="ops">' +
+              '<select data-pl-bind="' + esc(s.app_id) + '|' + esc(s.id) + '|' + esc(pur.purpose) + '">' +
+                opts + '</select>' +
+              '<button class="ghost" data-pl-bind-save="' + esc(s.app_id) + '|' + esc(s.id) + '|' +
+                esc(pur.purpose) + '">保存</button>' +
+            '</div></div>';
+          }
+          html += '</div>';
+        }
+        $('main').innerHTML = html;
+        $('plSecrets').onclick = renderSecrets;
+        var btns = $('main').querySelectorAll('button[data-pl]');
+        for (var b = 0; b < btns.length; b++) {
+          (function (el) {
+            el.onclick = function () {
+              var parts = el.getAttribute('data-pl').split('|');
+              var act = el.getAttribute('data-act');
+              if (act === 'data') {
+                host('apps.svc_open_data', { app_id: parts[0] })
+                  .catch(function (e) { toastErr(e); });
+                return;
+              }
+              var cmd = { start: 'apps.svc_start', restart: 'apps.svc_restart', stop: 'apps.svc_stop' }[act];
+              host(cmd, { app_id: parts[0], id: parts[1] }).then(function () {
+                setTimeout(renderPlugins, 1800);
+              }).catch(function (e) { toastErr(e); });
+            };
+          })(btns[b]);
+        }
+        var saves = $('main').querySelectorAll('button[data-pl-bind-save]');
+        for (var s2 = 0; s2 < saves.length; s2++) {
+          (function (el) {
+            el.onclick = function () {
+              var parts = el.getAttribute('data-pl-bind-save').split('|');
+              var sel = $('main').querySelector('select[data-pl-bind="' + parts.join('|') + '"]');
+              var prof = sel ? sel.value : '';
+              var call = prof
+                ? host('secrets.bind', { app_id: parts[0], purpose: parts[2], profile: prof })
+                : host('secrets.unbind', { app_id: parts[0], purpose: parts[2] });
+              call.then(function () {
+                toastInfo('已保存凭据绑定');
+                setTimeout(renderPlugins, 600);
+              }).catch(function (e) { toastErr(e); });
+            };
+          })(saves[s2]);
+        }
+      })
+      .catch(function (e) { toastErr(e); });
+  }
   // ---------- v0.8：凭据档案（机器级，一次登记，多应用复用） ----------
   function renderSecrets() {
     setView('secrets');
