@@ -46,7 +46,7 @@ wry = "0.57.4"
 # bridge 0.5：svc.localhost 的 WebView2 直连（WebResourceRequested + 自定义 IStream 流式回包）。
 webview2-com = "0.39.1"
 windows-core = "0.62.2"
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_System_Com",
