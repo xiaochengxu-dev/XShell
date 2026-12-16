@@ -528,7 +528,7 @@
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
 - `cargo test --locked --all-targets`：283 passed（另有 example 6 passed；含 1000 App 配置/前缀/备份规模测试）。
-- `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
+- `cargo build --release --locked`：本地 0.9.0（bridge 0.7），`--version` 确认；未打 tag、未发布。
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。
 - 面板内嵌 JS 用 `node --check` 通过（插件页 / COS 页另用 mock host 渲染过）；真机 COS 联调与
