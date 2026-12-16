@@ -1024,6 +1024,65 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       .catch(function (e) { toastErr(e); });
   }
 
+  // App 详情「存储…」：默认继承壳默认连接；需要时只覆盖连接 id。
+  function openStorageDialog(appId) {
+    var a = state.apps.filter(function (v) { return v.app_id === appId; })[0] || {};
+    host('storage.override.get', { app_id: appId }).then(function (r) {
+      r = r || {};
+      var connections = r.connections || [];
+      var defaultId = r.defaultConnection || '';
+      var current = (r.override && r.override.connection_id) || '';
+      var opts = '<option value="">继承默认连接' +
+        (defaultId ? '（' + esc(defaultId) + '）' : '（未设置）') + '</option>';
+      for (var i = 0; i < connections.length; i++) {
+        var c = connections[i];
+        if (c.id === defaultId) { continue; }
+        opts += '<option value="' + esc(c.id) + '"' +
+          (c.id === current ? ' selected' : '') + '>' +
+          esc(c.id) + ' · ' + esc(c.bucket || '') + ' · ' + esc(c.region || '') + '</option>';
+      }
+      var legacy = r.legacy;
+      var body = '<p class="modal-desc">默认继承壳的 COS 默认连接；只有这个 App 需要不同桶时，' +
+        '才在这里指定另一个连接。权限仍由 storage 权限与壳统一控制。</p>';
+      if (legacy) {
+        body += '<p class="modal-desc">当前有一条旧版绑定（' + esc(legacy.profile_id || '') +
+          ' · ' + esc(legacy.bucket || '') + ' · ' + esc(legacy.region || '') +
+          '）。保存后会改为连接覆盖或继承默认连接。</p>';
+      }
+      if (!connections.length) {
+        body += '<p class="modal-desc">还没有可用的壳 COS 连接；先到「COS 插件」页登记连接。</p>';
+      }
+      body += '<label class="field"><span>存储连接</span><select id="storageOverrideSel">' +
+        opts + '</select></label>';
+      var mask = document.createElement('div');
+      mask.className = 'modal-mask';
+      mask.innerHTML = '<div class="modal" role="dialog" aria-modal="true" style="width:560px;max-width:calc(100vw - 40px)">' +
+        '<h3>存储 · ' + esc(a.name || appId) + '</h3>' + body +
+        '<div class="row"><button type="button" class="btn" data-act="cancel">取消</button>' +
+        '<button type="button" class="btn primary" data-act="save">保存</button></div></div>';
+      function close() { mask.remove(); document.removeEventListener('keydown', onKey); }
+      function onKey(ev) { if (ev.key === 'Escape') { close(); } }
+      mask.addEventListener('click', function (ev) {
+        if (ev.target === mask) { close(); return; }
+        var el = ev.target.closest && ev.target.closest('[data-act]');
+        if (!el) { return; }
+        var act = el.getAttribute('data-act');
+        if (act === 'cancel') { close(); return; }
+        if (act !== 'save') { return; }
+        var sel = mask.querySelector('#storageOverrideSel');
+        host('storage.override.save', {
+          app_id: appId,
+          connection_id: sel ? sel.value : ''
+        }).then(function () {
+          close();
+          toastInfo('已保存应用存储设置');
+        }).catch(function (e) { toastErr(e); });
+      });
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(mask);
+    }).catch(function (e) { toastErr(e); });
+  }
+
   // ---------- 应用详情页（替代长右键菜单） ----------
   function renderApp(appId) {
     setView('app');
@@ -1040,9 +1099,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         '<button data-app-act="open">打开</button>' +
       '</div></div>' +
       '<div class="card"><div class="perm"><div class="grow"><div class="pname">操作</div>' +
-        '<div class="pdesc">插件的启停与凭据绑定在「插件…」里；权限与目录可逐项调整。</div></div>' +
+        '<div class="pdesc">插件的启停与凭据绑定在「插件…」里；COS 连接覆盖在「存储…」里。</div></div>' +
         '<div class="ops">' +
           (hasSvc ? '<button class="ghost" data-app-act="plugins">插件…</button>' : '') +
+          '<button class="ghost" data-app-act="storage">存储…</button>' +
           '<button class="ghost" data-app-act="perms">权限与目录</button>' +
           '<button class="ghost" data-app-act="update">检查更新</button>' +
           (a.running ? '<button class="ghost" data-app-act="stop">结束运行</button>' : '') +
@@ -1056,6 +1116,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           var act = el.getAttribute('data-app-act');
           if (act === 'open') { openApp(appId); return; }
           if (act === 'plugins') { openServicesDialog(appId); return; }
+          if (act === 'storage') { openStorageDialog(appId); return; }
           if (act === 'perms') { renderPerms(appId); return; }
           if (act === 'uninstall') { openUninstallDialog(appId); return; }
           if (act === 'update') { checkApp(appId, {}); return; }
@@ -1315,6 +1376,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     });
     addList('存储绑定', p.storageBindingItems, function (x) {
       return x.app_id + ' / ' + x.bucket + ' · ' + x.region + '（档案 ' + x.profile_id + (x.enabled ? '' : '，停用') + '）';
+    });
+    addList('存储连接覆盖', p.storageOverrideItems, function (x) {
+      return x.app_id + ' → ' + x.connection_id + (x.enabled ? '' : '（停用）');
     });
     addList('缺失 App（其权限/网络/窗口等元数据不会恢复）', p.missingApps, function (x) {
       return x.app_id + ' / ' + x.name;
@@ -3420,6 +3484,10 @@ mod tests {
         assert!(html.contains("id=\"cosSecretId\""));
         assert!(html.contains("id=\"cosSecretKey\""));
         assert!(html.contains("id=\"cosCreateBucket\""));
+        assert!(html.contains("host('storage.override.get', { app_id: appId })"));
+        assert!(html.contains("host('storage.override.save', {"));
+        assert!(html.contains("function openStorageDialog(appId)"));
+        assert!(html.contains("data-app-act=\"storage\""));
         assert!(!html.contains("data-cos-save"));
     }
 }

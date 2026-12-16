@@ -16,11 +16,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::model::{
     AppRecord, DirGrant, DownloadRecord, HotkeyBinding, MediaHandle, NetHost, NetType, OverlayPref,
-    StorageBinding, WindowPref,
+    StorageBinding, StorageOverride, WindowPref,
 };
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub struct Db {
     conn: Connection,
@@ -242,6 +242,15 @@ impl Db {
                 region     TEXT NOT NULL,
                 enabled    INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+
+            -- v8 新增：App → 壳 COS 连接的覆盖（只存 connection_id）。
+            CREATE TABLE IF NOT EXISTS storage_overrides (
+                app_id        TEXT PRIMARY KEY,
+                connection_id TEXT NOT NULL,
+                enabled       INTEGER NOT NULL DEFAULT 1,
+                updated_at    INTEGER NOT NULL,
                 FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
             );
             "#,
@@ -1013,6 +1022,71 @@ impl Db {
     pub fn delete_storage_binding(&self, app_id: &str) -> Result<bool> {
         let n = self.conn.execute(
             "DELETE FROM storage_bindings WHERE app_id = ?1",
+            params![app_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ---------- v8：App → 壳 COS 连接覆盖（只存连接 id） ----------
+
+    pub fn upsert_storage_override(&self, o: &StorageOverride) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO storage_overrides (app_id, connection_id, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(app_id) DO UPDATE SET connection_id = excluded.connection_id,
+                 enabled = excluded.enabled, updated_at = excluded.updated_at",
+            params![
+                o.app_id,
+                o.connection_id,
+                i64::from(o.enabled),
+                o.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_storage_override(&self, app_id: &str) -> Result<Option<StorageOverride>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT app_id, connection_id, enabled, updated_at
+                 FROM storage_overrides WHERE app_id = ?1",
+                params![app_id],
+                |r| {
+                    Ok(StorageOverride {
+                        app_id: r.get(0)?,
+                        connection_id: r.get(1)?,
+                        enabled: r.get::<_, i64>(2)? != 0,
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_storage_overrides(&self) -> Result<Vec<StorageOverride>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, connection_id, enabled, updated_at
+             FROM storage_overrides ORDER BY app_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StorageOverride {
+                app_id: r.get(0)?,
+                connection_id: r.get(1)?,
+                enabled: r.get::<_, i64>(2)? != 0,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_storage_override(&self, app_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM storage_overrides WHERE app_id = ?1",
             params![app_id],
         )?;
         Ok(n > 0)
@@ -2099,6 +2173,28 @@ mod tests {
         db.delete_app("a1").unwrap();
         assert!(db.get_storage_binding("a1").unwrap().is_none());
         assert!(db.list_storage_bindings().unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn storage_overrides_roundtrip_and_cascade() {
+        let path = temp_db("storage-override");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a1")).unwrap();
+        let o = StorageOverride {
+            app_id: "a1".into(),
+            connection_id: "cos-other".into(),
+            enabled: true,
+            updated_at: 1,
+        };
+        db.upsert_storage_override(&o).unwrap();
+        assert_eq!(db.get_storage_override("a1").unwrap(), Some(o.clone()));
+        assert_eq!(db.list_storage_overrides().unwrap(), vec![o]);
+
+        db.delete_app("a1").unwrap();
+        assert!(db.get_storage_override("a1").unwrap().is_none());
+        assert!(db.list_storage_overrides().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

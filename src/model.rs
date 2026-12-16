@@ -668,6 +668,15 @@ pub struct StorageBinding {
     pub updated_at: i64,
 }
 
+/// v0.9.1：App 对壳 COS 默认连接的覆盖，只存连接 id。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageOverride {
+    pub app_id: String,
+    pub connection_id: String,
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
 /// 安装 / 更新审批时用户指定的共享目录申请（§6.5-3）。
 ///
 /// 只有 `fs.dir.request` 获批时才允许携带；目录由壳创建在 `<DataRoot>/shared/<slug>/`。

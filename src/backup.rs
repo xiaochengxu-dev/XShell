@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use crate::core::Core;
 use crate::model::{
-    AppRecord, HotkeyBinding, NetHost, NetType, OverlayPref, StorageBinding, WindowPref,
+    AppRecord, HotkeyBinding, NetHost, NetType, OverlayPref, StorageBinding, StorageOverride,
+    WindowPref,
 };
 use crate::paths::PanelPref;
 use crate::secrets::Profile;
@@ -115,6 +116,8 @@ struct State {
     #[serde(default)]
     storage_bindings: Vec<StorageBinding>,
     #[serde(default)]
+    storage_overrides: Vec<StorageOverride>,
+    #[serde(default)]
     profiles: Vec<Profile>,
     #[serde(default)]
     plugin_data: Vec<PluginDataEntry>,
@@ -175,6 +178,9 @@ fn state_app_ids(state: &State) -> HashSet<String> {
     }
     for b in &state.storage_bindings {
         ids.insert(b.app_id.clone());
+    }
+    for o in &state.storage_overrides {
+        ids.insert(o.app_id.clone());
     }
     for f in &state.config_files {
         ids.insert(f.app_id.clone());
@@ -774,6 +780,7 @@ fn build_state(core: &Core, kind: &str) -> Result<(State, Vec<BackupFile>), Stri
     let svc_secrets = db.list_all_svc_secrets().map_err(|e| e.to_string())?;
     let svc_approvals = db.list_all_svc_approvals().map_err(|e| e.to_string())?;
     let storage_bindings = db.list_storage_bindings().map_err(|e| e.to_string())?;
+    let storage_overrides = db.list_storage_overrides().map_err(|e| e.to_string())?;
     let profiles = crate::secrets::Profiles::new(&core.data_root.root).load();
     let shell_config = crate::paths::load_config();
 
@@ -887,6 +894,7 @@ fn build_state(core: &Core, kind: &str) -> Result<(State, Vec<BackupFile>), Stri
         svc_secrets,
         svc_approvals,
         storage_bindings,
+        storage_overrides,
         profiles,
         plugin_data,
         shell_config: ShellConfigState {
@@ -1580,6 +1588,7 @@ fn has_privileged_restore(state: &State) -> bool {
         || !state.net_types.is_empty()
         || !state.svc_secrets.is_empty()
         || !state.storage_bindings.is_empty()
+        || !state.storage_overrides.is_empty()
         || !state.profiles.is_empty()
         || !state.window_prefs.is_empty()
         || !state.overlay_prefs.is_empty()
@@ -1697,6 +1706,12 @@ pub fn preview(
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
+    let connection_ids: HashSet<String> = crate::cos::ConfigStore::new(&core.data_root.root)
+        .load()
+        .connections
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
     let missing_apps: Vec<Value> = state
         .apps
         .iter()
@@ -1806,6 +1821,29 @@ pub fn preview(
                 "region": b.region,
                 "enabled": b.enabled,
                 "updated_at": b.updated_at,
+                "willRestore": ok,
+                "reason": reason,
+            })
+        })
+        .collect();
+    let storage_override_items: Vec<Value> = state
+        .storage_overrides
+        .iter()
+        .map(|o| {
+            let app_ok = local.contains_key(&o.app_id);
+            let conn_ok = connection_ids.contains(&o.connection_id);
+            let ok = app_ok && conn_ok;
+            let reason = if !app_ok {
+                "App 未安装"
+            } else if !conn_ok {
+                "壳里没有这个 COS 连接"
+            } else {
+                ""
+            };
+            json!({
+                "app_id": o.app_id,
+                "connection_id": o.connection_id,
+                "enabled": o.enabled,
                 "willRestore": ok,
                 "reason": reason,
             })
@@ -1937,6 +1975,8 @@ pub fn preview(
         "svcApprovalsRestorable": false,
         "storageBindings": state.storage_bindings.len(),
         "storageBindingItems": storage_binding_items,
+        "storageOverrides": state.storage_overrides.len(),
+        "storageOverrideItems": storage_override_items,
         "profiles": state.profiles.len(),
         "plugins": state.plugins.len(),
         "builtinConfigs": state.builtin_configs,
@@ -2196,6 +2236,28 @@ pub fn restore(
             )),
         }
     }
+    let current_connection_ids: HashSet<String> =
+        crate::cos::ConfigStore::new(&core.data_root.root)
+            .load()
+            .connections
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+    let mut overrides = 0usize;
+    for o in &state.storage_overrides {
+        if !local.contains_key(&o.app_id) {
+            continue;
+        }
+        if !current_connection_ids.contains(&o.connection_id) {
+            warnings.push(format!(
+                "{} 的存储覆盖指向当前壳里不存在的 COS 连接 {}，未恢复",
+                o.app_id, o.connection_id
+            ));
+            continue;
+        }
+        db.upsert_storage_override(o).map_err(|e| e.to_string())?;
+        overrides += 1;
+    }
     let approvals_skipped = state.svc_approvals.len();
     if approvals_skipped > 0 {
         warnings.push(format!(
@@ -2290,6 +2352,7 @@ pub fn restore(
         "svcApprovals": 0,
         "svcApprovalsSkipped": approvals_skipped,
         "storageBindings": bindings,
+        "storageOverrides": overrides,
         "profiles": profiles,
         "builtinConfigsNotRestored": state.builtin_configs.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
         "configFiles": configs,
