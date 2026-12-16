@@ -45,7 +45,7 @@
 ## 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：279 passed（example 6 passed）。
+- `cargo test --locked --all-targets`：280 passed（example 6 passed）。
 - `cargo build --release --locked`：0.9.0（bridge 0.6）；`tools/check-exe.ps1` 0 失败。
 - 根仓 `doc-check --strict` / `terms-check`：通过；面板内嵌 JS `node --check`：通过。
 - 音匣/墨匣/云匣迁移检查：各自语法、门禁、单测通过（音匣 plugin L1 / UI / store；墨匣
@@ -70,6 +70,8 @@
   `credential.save/list/delete` 无读取值接口；`credential.request` 壳内代发（basic/bearer/header/query/cos-s3，
   走同一网络白名单，16 MiB 上限）；`credential.encrypt/decrypt` 在壳内做 PBKDF2-SHA256 + AES-GCM。
 - 页面密钥单字段更新：`credential.patch`（SecretId / SecretKey 可分开更新，不向页面回读旧值）。
+- 凭据占位符：`credential.request` 可带 `replace`，壳在 URL（组件编码）/headers/body 里
+  替换 token 后再出网；为音匣插件密钥代理预留。
 - 墨匣已迁 WebDAV/COS/加密口令到壳（新壳 + `net.fetch` 权限 + 主机批准）；音匣插件密钥迁移
   仍未完成。
 

@@ -270,6 +270,10 @@
   - `cos-s3`：`access_key_field` / `secret_key_field` 与可选 `region`（默认从 COS 域名推导），壳内生成 S3 SigV4；
   - `none`：无认证。
   返回 `{status, headers, body, bodyEncoding:"base64", bytes}`；壳只按字段名取凭据，字段值不返回页面。
+- `credential.request` 还可带 `replace`：`{ "<token>": {"id":"<credential>", "field":"<name>"} }`。
+  壳先把 token 在 URL（按 URL 组件编码）、headers（原样）、body（字节级）里替换成凭据值，
+  再走同一网络白名单；使用 `replace` 时审计里的 host/path 记为 `<redacted>`，不写真实路径。
+  该能力用于需要占位符的插件/页面，让凭据值只在壳内出现。
 - `credential.encrypt` / `credential.decrypt`（无网络权限）：壳用页面凭据里的口令做
   PBKDF2-SHA256 150000 次 → AES-256-GCM（12 字节随机 IV），输出/输入格式由 `prefix` 指定
   （墨匣为 `XNOTE-ENC1`）；派生密钥按 App + 凭据 + 字段 + salt 缓存在壳内存，凭据更新/删除时失效。
@@ -515,7 +519,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：279 passed（另有 example 6 passed）。
+- `cargo test --locked --all-targets`：280 passed（另有 example 6 passed）。
 - `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

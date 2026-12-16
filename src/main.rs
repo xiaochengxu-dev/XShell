@@ -555,6 +555,29 @@ fn valid_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn url_replacement(value: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    encoded.replace('+', "%20")
+}
+
+fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn cos_region_from_host(host: &str) -> Option<String> {
     let rest = host.strip_suffix(".myqcloud.com")?;
     let idx = rest.find(".cos.")?;
@@ -6170,7 +6193,7 @@ impl Shell {
                 && !k.eq_ignore_ascii_case("x-amz-content-sha256")
         });
         let body_text = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
-        let body = match args
+        let mut body = match args
             .get("bodyEncoding")
             .and_then(|v| v.as_str())
             .unwrap_or("utf8")
@@ -6183,6 +6206,42 @@ impl Shell {
         }
         if body.len() > net::MAX_CREDENTIAL_BODY {
             return Err(CapError::new("ETOOLARGE", "请求体超过 16MiB"));
+        }
+
+        let mut used_replacements = false;
+        if let Some(spec) = args.get("replace").and_then(|v| v.as_object()) {
+            if spec.len() > 32 {
+                return Err(CapError::new("EINVAL", "replace 最多 32 项"));
+            }
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(spec.len());
+            for (token, target) in spec {
+                if token.is_empty() || token.len() > 200 || token.chars().any(|c| c.is_control()) {
+                    return Err(CapError::new("EINVAL", "replace token 不合法"));
+                }
+                let id = target
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CapError::new("EINVAL", "replace 缺少 id"))?;
+                let field = target
+                    .get("field")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CapError::new("EINVAL", "replace 缺少 field"))?;
+                let fields = page_secrets::read_fields(&self.core.data_root.root, app_id, id)
+                    .map_err(|e| CapError::new("EINVAL", e))?;
+                let value = fields.get(field).cloned().ok_or_else(|| {
+                    CapError::new("EINVAL", format!("凭据 {id} 缺少字段 {field}"))
+                })?;
+                pairs.push((token.clone(), value));
+            }
+            pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            for (token, value) in &pairs {
+                url = url.replace(token, &url_replacement(value));
+                for (_, v) in headers.iter_mut() {
+                    *v = v.replace(token, value);
+                }
+                body = replace_all_bytes(&body, token.as_bytes(), value.as_bytes());
+                used_replacements = true;
+            }
         }
 
         let auth = args.get("auth").and_then(|v| v.as_object());
@@ -6321,8 +6380,16 @@ impl Shell {
         if !self.allow_net_rate(app_id) {
             return Err(CapError::new("EBUSY", "网络请求超过 20 次/秒"));
         }
-        let host = parsed.host_str().unwrap_or("").to_string();
-        let path = truncate_chars(parsed.path(), 40);
+        let host = if used_replacements {
+            "<redacted>".to_string()
+        } else {
+            parsed.host_str().unwrap_or("").to_string()
+        };
+        let path = if used_replacements {
+            "<redacted>".to_string()
+        } else {
+            truncate_chars(parsed.path(), 40)
+        };
         let timeout_ms = args
             .get("timeoutMs")
             .and_then(|v| v.as_u64())
@@ -9179,6 +9246,19 @@ fn scale_factor_at(elwt: &EventLoopWindowTarget<UserEvent>, x: i32, y: i32) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_replacements_are_url_safe_and_byte_exact() {
+        assert_eq!(url_replacement("a b&c=d"), "a%20b%26c%3Dd");
+        assert_eq!(
+            replace_all_bytes(b"xx__T__yy__T__", b"__T__", b"secret"),
+            b"xxsecretyysecret".to_vec()
+        );
+        assert_eq!(
+            replace_all_bytes(b"no token", b"__T__", b"x"),
+            b"no token".to_vec()
+        );
+    }
 
     #[test]
     fn net_caps_route_to_the_shell_not_the_generic_capability_layer() {
