@@ -456,6 +456,85 @@ fn resolve_storage_target(
     ))
 }
 
+/// v0.9.1 迁移：把上一版的临时共享档案 `cos-xshell` 并回 `cos-main`。
+///
+/// 只在两个档案指向同一组 Windows 凭据目标、且没有任何引用时才做；否则原样保留，
+/// 避免把别人的显式绑定改坏。
+fn migrate_legacy_cos_duplicate(core: &Core) -> Result<Option<Value>, String> {
+    let root = &core.data_root.root;
+    let profiles = secrets::Profiles::new(root);
+    let all = profiles.load();
+    let Some(main) = all.iter().find(|p| p.id == "cos-main") else {
+        return Ok(None);
+    };
+    let Some(dup) = all.iter().find(|p| p.id == "cos-xshell") else {
+        return Ok(None);
+    };
+    if main.access_target.trim() != dup.access_target.trim()
+        || main.secret_target.trim() != dup.secret_target.trim()
+    {
+        return Ok(None);
+    }
+    let mut refs = false;
+    for (_, _, profile_id) in core.db.list_all_svc_secrets().map_err(|e| e.to_string())? {
+        if profile_id == "cos-xshell" {
+            refs = true;
+        }
+    }
+    for b in core.db.list_storage_bindings().map_err(|e| e.to_string())? {
+        if b.profile_id == "cos-xshell" {
+            refs = true;
+        }
+    }
+    for o in core
+        .db
+        .list_storage_overrides()
+        .map_err(|e| e.to_string())?
+    {
+        if o.connection_id == "cos-xshell" {
+            refs = true;
+        }
+    }
+    if refs {
+        return Ok(None);
+    }
+
+    let store = cos::ConfigStore::new(root);
+    let mut cfg = store.load();
+    let dup_conn = cfg
+        .connections
+        .iter()
+        .find(|c| c.id == "cos-xshell")
+        .cloned();
+    let mut connection_rewritten = false;
+    if let Some(dup_conn) = dup_conn {
+        if let Some(main_conn) = cfg.connections.iter().find(|c| c.id == "cos-main") {
+            if main_conn.bucket != dup_conn.bucket || main_conn.region != dup_conn.region {
+                return Ok(None);
+            }
+            cfg.connections.retain(|c| c.id != "cos-xshell");
+        } else {
+            for c in &mut cfg.connections {
+                if c.id == "cos-xshell" {
+                    c.id = "cos-main".to_string();
+                }
+            }
+        }
+        if cfg.default_connection == "cos-xshell" {
+            cfg.default_connection = "cos-main".to_string();
+        }
+        cfg.normalize();
+        store.save(&cfg)?;
+        connection_rewritten = true;
+    }
+    profiles.remove("cos-xshell")?;
+    Ok(Some(json!({
+        "merged": "cos-xshell -> cos-main",
+        "connectionRewritten": connection_rewritten,
+        "profileRemoved": true,
+    })))
+}
+
 struct Shell {
     core: Core,
     proxy: EventLoopProxy<UserEvent>,
@@ -1004,6 +1083,9 @@ impl Shell {
         proxy: EventLoopProxy<UserEvent>,
         elwt: &EventLoopWindowTarget<UserEvent>,
     ) -> anyhow::Result<Self> {
+        if let Ok(Some(detail)) = migrate_legacy_cos_duplicate(&core) {
+            core.audit.record("cos.migrate_duplicate", None, detail);
+        }
         let cfg = paths::load_config();
         let panel_pref = cfg.panel.sanitized();
         // v0.4.1：定时检查 manifest 更新（启动 5 分钟后、之后每 24h）。
@@ -8928,5 +9010,49 @@ mod tests {
         assert_eq!(bucket, "base-1250000000");
         assert!(default);
         assert!(!legacy);
+    }
+
+    #[test]
+    fn merges_legacy_cos_xshell_duplicate_when_unreferenced() {
+        let root = std::env::temp_dir().join(format!(
+            "xshell-cos-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let core = Core::new(DataRoot::new(root.clone())).unwrap();
+        let p = crate::secrets::Profiles::new(&root);
+        for id in ["cos-main", "cos-xshell"] {
+            p.upsert(crate::secrets::Profile {
+                id: id.into(),
+                access_target: "test/cos-id".into(),
+                secret_target: "test/cos-key".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        crate::cos::ConfigStore::new(&root)
+            .save(&crate::cos::Config {
+                enabled: true,
+                profile_id: "cos-xshell".into(),
+                bucket: "bucket-1250000000".into(),
+                region: "ap-guangzhou".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let changed = migrate_legacy_cos_duplicate(&core).unwrap();
+        assert!(changed.is_some());
+        let cfg = crate::cos::ConfigStore::new(&root).load();
+        assert_eq!(cfg.default_connection, "cos-main");
+        assert_eq!(cfg.connections.len(), 1);
+        assert_eq!(cfg.connections[0].id, "cos-main");
+        assert!(p.get("cos-xshell").is_none());
+        assert!(p.get("cos-main").is_some());
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
