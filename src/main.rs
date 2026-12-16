@@ -6281,10 +6281,19 @@ impl Shell {
         }
         let mut url = str_arg(args, "url")?;
         let mut headers = net::headers_from_value(args.get("headers"), true)?;
+        let has_replace = args.get("replace").and_then(|v| v.as_object()).is_some();
+        let auth_none = args
+            .get("auth")
+            .and_then(|v| v.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            == "none";
         headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("authorization")
-                && !k.eq_ignore_ascii_case("x-amz-date")
-                && !k.eq_ignore_ascii_case("x-amz-content-sha256")
+            let auth = k.eq_ignore_ascii_case("authorization");
+            if auth {
+                return has_replace && auth_none;
+            }
+            !k.eq_ignore_ascii_case("x-amz-date") && !k.eq_ignore_ascii_case("x-amz-content-sha256")
         });
         let body_text = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
         let mut body = match args
@@ -6635,6 +6644,14 @@ impl Shell {
         let rel = str_arg(args, "rel")?;
         net::validate_download_rel(&rel)?;
         let mut headers = net::headers_from_value(args.get("headers"), false)?;
+        let mut media_audit: Option<String> = None;
+        if let Some((resolved, mut resolved_headers, media_id)) =
+            media::resolve_remote_download(&self.core.db, app_id, &self.core.data_root.root, &url)?
+        {
+            url = resolved;
+            headers.append(&mut resolved_headers);
+            media_audit = Some(media_id);
+        }
         // bridge 0.5：`https://svc.localhost/<id>/…` 由壳改写成 loopback（与 net.fetch 同规则）。
         // 网盘的批量下载逐个文件走签名链接，因此这里必须认得这种 URL。
         let mut svc_audit: Option<String> = None;
@@ -6763,12 +6780,16 @@ impl Shell {
 
         let policy = self.net_policy(app_id)?;
         let parsed = policy.check(&url, false)?;
-        let (url_host, url_path) = match svc_audit {
-            Some(p) => (service::HOST.to_string(), truncate_chars(&p, 120)),
-            None => (
-                parsed.host_str().unwrap_or("").to_string(),
-                truncate_chars(parsed.path(), 120),
-            ),
+        let (url_host, url_path) = if let Some(id) = media_audit {
+            ("music.localhost".to_string(), format!("/m/{id}"))
+        } else {
+            match svc_audit {
+                Some(p) => (service::HOST.to_string(), truncate_chars(&p, 120)),
+                None => (
+                    parsed.host_str().unwrap_or("").to_string(),
+                    truncate_chars(parsed.path(), 120),
+                ),
+            }
         };
 
         // 续传候选：同一 App、同一 grant、同一目标，且 .part 还在。

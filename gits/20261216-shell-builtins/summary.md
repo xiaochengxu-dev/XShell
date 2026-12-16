@@ -75,6 +75,8 @@
   替换 token 后再出网；为音匣插件密钥代理预留。
 - 壳内媒体代理：`media.openUrl` + 凭据替换 + `music.localhost` Range 代理；DB 只存模板与凭据引用，
   凭据值仍只在 Windows 凭据管理器/壳内存。为音匣播放 URL 隐藏密钥做准备。
+- `net.download` 支持 `music.localhost/m/<id>` 句柄，下载时由壳解析真实 URL/headers；
+  下载记录与审计仍用句柄地址。`credential.request` 的 token 请求可保留 Authorization 模板。
 - 墨匣已迁 WebDAV/COS/加密口令到壳（新壳 + `net.fetch` 权限 + 主机批准）；音匣插件密钥迁移
   仍未完成。
 

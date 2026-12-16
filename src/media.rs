@@ -89,6 +89,42 @@ pub fn open_remote(
     Ok((media_id, expires_at))
 }
 
+/// `net.download` 遇到 music.localhost 句柄时，在壳内解析成真实 URL/headers。
+/// 页面只拿到句柄地址；下载记录和审计也使用句柄地址，不写真实路径或凭据。
+pub fn resolve_remote_download(
+    db: &Db,
+    app_id: &str,
+    data_root: &Path,
+    media_url: &str,
+) -> Result<Option<(String, Vec<(String, String)>, String)>, CapError> {
+    let u = url::Url::parse(media_url).map_err(|e| CapError::new("EINVAL", e.to_string()))?;
+    if u.host_str() != Some("music.localhost") {
+        return Ok(None);
+    }
+    let media_id = u
+        .path()
+        .strip_prefix("/m/")
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .ok_or_else(|| CapError::new("EINVAL", "媒体地址不合法"))?;
+    let Some(m) = db
+        .get_remote_media(media_id)
+        .map_err(|e| CapError::new("EIO", e.to_string()))?
+    else {
+        return Err(CapError::new("ENOENT", "媒体句柄不存在"));
+    };
+    if m.app_id != app_id {
+        return Err(CapError::new("EPERM", "媒体句柄不属于该应用"));
+    }
+    if m.expires_at <= now_ms() {
+        let _ = db.delete_remote_media(media_id);
+        return Err(CapError::new("ENOENT", "媒体句柄已过期"));
+    }
+    let _ = db.touch_remote_media(media_id, now_ms() + REMOTE_MEDIA_TTL_MS);
+    let (url, headers) =
+        resolve_remote_request(data_root, app_id, &m).map_err(|e| CapError::new("EPERM", e))?;
+    Ok(Some((url, headers, media_id.to_string())))
+}
+
 // ---------------------------------------------------------------- media.open
 
 /// `media.open`：校验并登记句柄，返回可直接喂给 `<audio>` 的 URL。
@@ -940,6 +976,16 @@ mod tests {
             "audio/mpeg".into(),
         )
         .unwrap();
+        let download = resolve_remote_download(
+            &db,
+            "remote-test-app",
+            &root,
+            &format!("https://music.localhost/m/{media_id}"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(download.0, format!("http://{addr}/song.mp3"));
+        assert_eq!(download.2, media_id);
         let ctx = MediaCtx {
             app_id: "remote-test-app".into(),
             origin: "https://example.com".into(),
