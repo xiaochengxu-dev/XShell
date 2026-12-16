@@ -460,6 +460,8 @@ struct Shell {
     panel_work: layout::Rect,
     /// 面板当前 DPI 缩放。
     panel_scale: f64,
+    /// 面板当前是否最大化（窗口按钮在「最大化 / 还原」之间切换）。
+    panel_maximized: bool,
     /// 正在进行的拖拽改尺寸。
     resize: Option<ResizeSession>,
     /// 最近一次因为失焦而隐藏的时刻。
@@ -1195,6 +1197,7 @@ impl Shell {
                 .primary_monitor()
                 .map(|m| m.scale_factor())
                 .unwrap_or(1.0),
+            panel_maximized: false,
             resize: None,
             hidden_at: None,
             shown_at: None,
@@ -1354,6 +1357,14 @@ impl Shell {
                     if !just_shown {
                         self.hide_panel(HideReason::Focus);
                     }
+                }
+                WindowEvent::Resized(_) => {
+                    let maximized = self
+                        .panel
+                        .as_ref()
+                        .map(|p| p.window.is_maximized())
+                        .unwrap_or(false);
+                    self.set_panel_maximized(maximized);
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     self.panel_scale = scale_factor;
@@ -1659,7 +1670,16 @@ impl Shell {
     }
 
     fn show_panel(&mut self, elwt: &EventLoopWindowTarget<UserEvent>) {
-        self.relayout_panel(elwt);
+        // 最大化时保持最大化：不能再按托盘重排（重排会改掉「还原」后的矩形/尺寸）。
+        let maximized = self
+            .panel
+            .as_ref()
+            .map(|p| p.window.is_maximized())
+            .unwrap_or(false);
+        if !maximized {
+            self.relayout_panel(elwt);
+        }
+        self.set_panel_maximized(maximized);
         let Some(p) = self.panel.as_ref() else { return };
         p.window.set_visible(true);
         p.window.set_focus();
@@ -1672,6 +1692,7 @@ impl Shell {
             "theme": self.panel_pref.theme.as_str(),
             "version": model::SHELL_VERSION,
             "autostart": self.autostart,
+            "maximized": maximized,
         });
         self.push_panel(&format!(
             "window.xshellPanel && window.xshellPanel.onShow({payload});"
@@ -1682,10 +1703,21 @@ impl Shell {
     }
 
     fn hide_panel(&mut self, reason: HideReason) {
-        if let Some(p) = self.panel.as_ref() {
+        let restored = if let Some(p) = self.panel.as_ref() {
+            let maximized = p.window.is_maximized();
+            if maximized {
+                // 托盘面板每次打开都从贴边的小面板开始：收进托盘前先退出最大化。
+                p.window.set_maximized(false);
+            }
             if p.window.is_visible() {
                 p.window.set_visible(false);
             }
+            maximized
+        } else {
+            false
+        };
+        if restored {
+            self.set_panel_maximized(false);
         }
         self.resize = None;
         if reason == HideReason::Focus {
@@ -1821,6 +1853,17 @@ impl Shell {
         if let Some(p) = self.panel.as_ref() {
             let _ = p.webview.evaluate_script(js);
         }
+    }
+
+    /// 同步面板最大化状态；变化时推给页面换「最大化 / 还原」图标。
+    fn set_panel_maximized(&mut self, maximized: bool) {
+        if self.panel_maximized == maximized {
+            return;
+        }
+        self.panel_maximized = maximized;
+        self.push_panel(&format!(
+            "window.xshellPanel && window.xshellPanel.onWindowState({{ \"maximized\": {maximized} }});"
+        ));
     }
 
     /// 在面板顶部展示一条一次性安全提示（同时缓存，待面板下次打开时再显示一次）。
@@ -3309,6 +3352,18 @@ impl Shell {
                     "wide" => (520.0, 720.0),
                     _ => return Err(CapError::new("EINVAL", "未知的面板尺寸")),
                 };
+                // 选尺寸就是想让面板立刻按新尺寸贴边：若当前最大化，先退出最大化。
+                let was_max = self
+                    .panel
+                    .as_ref()
+                    .map(|p| p.window.is_maximized())
+                    .unwrap_or(false);
+                if was_max {
+                    if let Some(p) = self.panel.as_ref() {
+                        p.window.set_maximized(false);
+                    }
+                    self.set_panel_maximized(false);
+                }
                 self.panel_pref.width = w;
                 self.panel_pref.height = h;
                 self.panel_pref = self.panel_pref.sanitized();
@@ -3333,6 +3388,18 @@ impl Shell {
             "panel.hide" => {
                 self.hide_panel(HideReason::Programmatic);
                 Ok(json!({ "ok": true }))
+            }
+            "panel.toggle_maximize" => {
+                let next = {
+                    let Some(p) = self.panel.as_ref() else {
+                        return Err(CapError::new("ENOENT", "面板未就绪"));
+                    };
+                    let cur = p.window.is_maximized();
+                    p.window.set_maximized(!cur);
+                    !cur
+                };
+                self.set_panel_maximized(next);
+                Ok(json!({ "maximized": next }))
             }
             "shell.about" => {
                 self.show_about(elwt);

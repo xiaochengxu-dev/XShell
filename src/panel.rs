@@ -73,6 +73,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   .iconbtn:hover { background:var(--card-hover); color:var(--fg); }
   .iconbtn:active { background:var(--card-active); }
+  /* 窗口按钮：沿用音匣标题栏的尺寸（30×22）与图标（10×10 / 1.2 描边）。 */
+  .winbtn {
+    width:30px; height:22px; padding:0; border-radius:6px; border:1px solid transparent;
+    background:transparent; color:var(--fg-2); display:inline-flex; align-items:center;
+    justify-content:center; cursor:pointer; flex:none;
+  }
+  .winbtn:hover { background:var(--card-hover); color:var(--fg); }
+  .winbtn:active { background:var(--card-active); }
+  .winbtn.is-close:hover { background:var(--danger); color:#fff; }
   .iconbtn:focus-visible, button:focus-visible, .switch:focus-visible, .tile:focus-visible {
     outline:2px solid var(--accent); outline-offset:1px;
   }
@@ -291,6 +300,12 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     border-top:1px solid var(--line-soft); font-size:11.5px; color:var(--dim);
   }
   footer .ver { margin-left:auto; opacity:.8; }
+  /* 壳菜单入口：页头让给窗口按钮后挪到底部，保持一眼可见（右键仍可打开）。 */
+  footer .footbtn {
+    background:transparent; border:1px solid transparent; padding:2px 7px; border-radius:6px;
+    color:var(--dim); font:inherit; cursor:pointer;
+  }
+  footer .footbtn:hover { background:var(--card-hover); color:var(--fg); }
 
   /* ---------- 菜单 ---------- */
   .menu {
@@ -357,6 +372,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   .g-nw { top:0; left:0; width:14px; height:14px; cursor:nw-resize; }
   .g-se { bottom:0; right:0; width:14px; height:14px; cursor:se-resize; }
   .g-sw { bottom:0; left:0; width:14px; height:14px; cursor:sw-resize; }
+  /* 最大化时窗口贴满工作区，不再提供自绘边缘 resize。 */
+  html.win-maximized #grips { display:none; }
 
   @media (max-width: 380px) {
     .search kbd { display:none; }
@@ -384,22 +401,16 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           </svg>
           <span>更新</span><span class="pilln" id="updCount">0</span>
         </button>
-        <button class="iconbtn" id="btnInstall" title="安装应用（Ctrl+N）" aria-label="安装应用">
-          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-          </svg>
+        <!-- 与音匣 / Windows 标题栏一致：最小化 / 最大化·还原 / 关闭。
+             最小化与关闭都只把面板收进托盘，托盘图标保留；真正退出在托盘右键菜单。 -->
+        <button class="winbtn" id="winMin" type="button" title="最小化（隐藏到托盘）" aria-label="最小化">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" stroke-width="1.2"/></svg>
         </button>
-        <button class="iconbtn" id="btnMore" title="更多（右键也可打开菜单）" aria-label="更多">
-          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="3.2" cy="8" r="1.25" fill="currentColor"/>
-            <circle cx="8" cy="8" r="1.25" fill="currentColor"/>
-            <circle cx="12.8" cy="8" r="1.25" fill="currentColor"/>
-          </svg>
+        <button class="winbtn" id="winMax" type="button" title="最大化 / 还原" aria-label="最大化或还原">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
         </button>
-        <button class="iconbtn" id="btnHide" title="收起面板（Esc）" aria-label="收起面板">
-          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M3 8h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-          </svg>
+        <button class="winbtn is-close" id="winClose" type="button" title="关闭（保留托盘图标）" aria-label="关闭">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><line x1="1.5" y1="1.5" x2="8.5" y2="8.5" stroke="currentColor" stroke-width="1.2"/><line x1="8.5" y1="1.5" x2="1.5" y2="8.5" stroke="currentColor" stroke-width="1.2"/></svg>
         </button>
       </div>
     </div>
@@ -427,6 +438,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   <footer>
     <span id="stats">—</span>
     <span class="spacer"></span>
+    <button class="footbtn" id="btnMore" type="button" title="更多（右键也可打开菜单）">更多</button>
     <span class="ver" id="ver"></span>
   </footer>
 </div>
@@ -438,7 +450,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   var state = {
     view: 'list', apps: [], current: null, manifest: null, q: '',
     reqDirs: [], update: null, side: 'bottom', theme: 'auto', size: 'standard', version: '',
-    autostart: false, about: null, dlShowDone: false, showUndecl: {},
+    autostart: false, about: null, dlShowDone: false, showUndecl: {}, maximized: false,
     // 安装页在飞的这次 manifest 拉取；回包靠它认领，避免重叠请求串台。
     fetchReq: '',
     // 更新：单个应用（磁贴上的进度环）与批量（「更新」页）共用同一份状态。
@@ -2960,7 +2972,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   }
   $('grips').addEventListener('pointerdown', function (e) {
     var grip = e.target.closest('.grip');
-    if (!grip || e.button !== 0) { return; }
+    if (!grip || e.button !== 0 || state.maximized) { return; }
     e.preventDefault();
     rz = { dir: grip.getAttribute('data-dir'), sx: e.screenX, sy: e.screenY, dx: 0, dy: 0, raf: 0 };
     try { grip.setPointerCapture(e.pointerId); } catch (err) { softFail(err); }
@@ -2975,6 +2987,11 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     if (e.button !== 0) { return; }
     if (e.target.closest('button, input, kbd, .tile, .menu, .search')) { return; }
     host('panel.drag_start', {}).catch(softFail);
+  });
+  // 双击标题区 = 最大化 / 还原（与音匣 / Windows 标题栏手感一致）。
+  $('hd').addEventListener('dblclick', function (e) {
+    if (e.target.closest('button, input, kbd, .tile, .menu, .search')) { return; }
+    toggleMax();
   });
 
   // ---------- 键盘 ----------
@@ -3060,14 +3077,34 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   window.addEventListener('blur', closeMenu);
 
   // ---------- 静态按钮 ----------
-  $('btnInstall').onclick = function () { renderInstall(); };
+  // 右上角窗控（与音匣标题栏一致）：最小化 / 最大化·还原 / 关闭。
+  // 最小化与关闭都只是收起面板，托盘图标保留；真正退出在托盘右键菜单。
+  var WIN_ICON_MAX =
+    '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">' +
+    '<rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+  var WIN_ICON_RESTORE =
+    '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">' +
+    '<rect x="1.5" y="3.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1.2"/>' +
+    '<path d="M3.5 3.5V1.5h5v5h-2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+  function setMaximized(on) {
+    state.maximized = !!on;
+    var b = $('winMax');
+    if (b) { b.innerHTML = state.maximized ? WIN_ICON_RESTORE : WIN_ICON_MAX; }
+    document.documentElement.classList.toggle('win-maximized', state.maximized);
+  }
+  function toggleMax() {
+    host('panel.toggle_maximize', {}).then(function (r) {
+      if (r && 'maximized' in r) { setMaximized(!!r.maximized); }
+    }).catch(function (e) { toastErr(e); });
+  }
+  // 最小化 / 关闭同样的动作：收起面板（隐藏到托盘），与 Esc / 失焦收起一致。
+  $('winMin').onclick = function () { host('panel.hide', {}).catch(softFail); };
+  $('winMax').onclick = function () { toggleMax(); };
+  $('winClose').onclick = function () { host('panel.hide', {}).catch(softFail); };
   $('btnMore').onclick = function (e) {
     var r = e.currentTarget.getBoundingClientRect();
-    showShellMenu(r.right - 200, r.bottom + 4);
+    showShellMenu(r.right - 200, r.top - 4);
   };
-  // 收起面板（= 相当于最小化）：面板是无边框托盘面板，没有系统标题栏按钮，
-  // 这里补一个显式入口，行为与 Esc / 失焦收起完全一致，只是更好找。
-  $('btnHide').onclick = function () { host('panel.hide', {}).catch(softFail); };
   $('btnUpdates').onclick = function () { renderUpdates(); };
   $('hdBack').onclick = function () {
     if (state.view === 'list') { return; }
@@ -3092,6 +3129,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       setVersion(o.version);
       // 自启状态可能被托盘菜单或其他入口改过：每次打开都按壳给的实际状态回填。
       state.autostart = !!o.autostart;
+      setMaximized(!!o.maximized);
       applyColorScheme();
       // 每次重新打开都回到主页，不保留上次的搜索词与权限 / 安装子页。
       $('search').value = '';
@@ -3100,6 +3138,10 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       refresh();
     },
     refresh: function () { if (state.view === 'list') { refresh(); } },
+    // 壳发现最大化状态变了（最大化按钮 / 双击标题区 / 拖动还原）就推过来，换「还原」图标。
+    onWindowState: function (o) {
+      if (o && 'maximized' in o) { setMaximized(!!o.maximized); }
+    },
     startInstall: function () { renderInstall(); },
     // 深链（站点上的「在 XShell 中安装」/ `--url`）：壳已校验过，这里只负责预填 + 自动拉取。
     // 注意仍然是「预填」：权限要用户逐项批准，深链不是授权通道。
@@ -3291,6 +3333,32 @@ mod tests {
             html.contains("class=\"about-logo\""),
             "关于页品牌标应已内联"
         );
+    }
+
+    /// 页头窗控与音匣标题栏同口径：最小化 / 最大化·还原 / 关闭。
+    /// 最小化与关闭都只收起面板到托盘（托盘图标保留），真正退出在托盘菜单。
+    #[test]
+    fn panel_header_uses_window_controls() {
+        let html = panel_html();
+        assert!(html.contains("id=\"winMin\""), "页头应有最小化按钮");
+        assert!(html.contains("id=\"winMax\""), "页头应有最大化 / 还原按钮");
+        assert!(html.contains("id=\"winClose\""), "页头应有窗口关闭按钮");
+        assert!(
+            html.contains("host('panel.toggle_maximize'"),
+            "最大化应走壳的面板窗控命令"
+        );
+        assert!(
+            html.contains("onWindowState: function (o)"),
+            "最大化状态变化要能换回「还原」图标"
+        );
+        assert!(
+            !html.contains("id=\"btnHide\""),
+            "旧的「收起」按钮不该继续占页头"
+        );
+        // 安装 / 壳菜单仍在：安装磁贴 + Ctrl+N，以及页脚的「更多」。
+        assert!(html.contains("id=\"addTile\""));
+        assert!(html.contains("id=\"btnMore\""));
+        assert!(html.contains("id=\"btnMore\" type=\"button\""));
     }
 
     #[test]
