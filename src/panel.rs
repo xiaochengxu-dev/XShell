@@ -1016,7 +1016,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       '<div class="pdesc">' + esc(a.origin || '') + '</div>' +
       '<div class="pdesc">' + (a.running ? '运行中' : '未运行') +
         ' · 权限 ' + (a.granted_count || 0) + '/' + (a.declared_count || 0) +
-        ' · 本机插件 ' + (a.svc_count || 0) + '</div>' +
+        ' · 专有插件 ' + (a.svc_count || 0) + '</div>' +
       '</div><div class="ops">' +
         '<button data-app-act="open">打开</button>' +
       '</div></div>' +
@@ -1118,14 +1118,47 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
   function renderPlugins() {
     setView('plugins');
     $('hdTitle').textContent = '插件';
-    Promise.all([host('apps.svc_all', {}), host('secrets.list', {})])
+    Promise.all([host('apps.svc_all', {}), host('secrets.list', {}), host('builtins.list', {})])
       .then(function (rr) {
         var plugins = (rr[0] && rr[0].plugins) || [];
         var profiles = (rr[1] && rr[1].profiles) || [];
-        var html = '<div class="card updsum"><div class="grow">' +
-          '<div class="pname">本机插件（专有插件）</div>' +
-          '<div class="pdesc">应用自带的本机进程由壳托管：密钥由壳按「凭据档案」注入，页面看不到值。</div>' +
-          '</div><button class="ghost" id="plSecrets">凭据档案…</button></div>';
+        var builtins = (rr[2] && rr[2].builtins) || [];
+        var html = '<div class="section">壳内置插件</div>';
+        for (var b0 = 0; b0 < builtins.length; b0++) {
+          var b = builtins[b0];
+          var bExtra = '';
+          if (b.id === 'credentials') {
+            bExtra = '<button class="ghost" id="plSecrets">凭据档案…</button>';
+          } else if (b.id === 'cos') {
+            bExtra = '<button class="ghost" data-builtin="cos">配置…</button>';
+          }
+          html += '<div class="card"><div class="perm"><div class="grow">' +
+            '<div class="pname">' + esc(b.name || b.id) + ' <span class="muted">(' + esc(b.id) + ')</span>' +
+              '<span class="badge' + (b.enabled ? ' ok' : '') + '">' +
+              (b.enabled ? '已启用' : '未启用') + '</span></div>' +
+            '<div class="pdesc">' + esc(b.detail || '') + '</div>' +
+            '</div><div class="ops">' + bExtra + '</div></div></div>';
+        }
+        var shared = (rr[0] && rr[0].shared_plugins) || [];
+        html += '<div class="section">共享插件（装一次，所有应用可用）</div>';
+        if (!shared.length) {
+          html += '<div class="empty">没有共享插件</div>';
+        } else {
+          for (var sh = 0; sh < shared.length; sh++) {
+            var sp = shared[sh];
+            html += '<div class="card"><div class="perm"><div class="grow">' +
+              '<div class="pname">' + esc(sp.name || sp.id) + ' <span class="muted">(' + esc(sp.id) + ')</span>' +
+              '<span class="badge' + (sp.unofficial ? '' : ' ok') + '">' +
+              (sp.unofficial ? '自用·未授权' : '共享') + '</span></div>' +
+              '<div class="pdesc">版本 ' + esc(sp.version || '?') +
+                (sp.service_id ? ' · 本机进程：' + esc(sp.service_id) : '') +
+                ' · 配置仍按应用隔离；不属于任何单个应用。</div>' +
+              '</div></div></div>';
+          }
+        }
+        html += '<div class="section">专有插件（带本机进程）</div>' +
+          '<div class="pdesc" style="margin:0 2px 8px">应用自带的本机进程由壳托管：' +
+          '密钥由壳按「凭据档案」注入，页面看不到值。</div>';
         if (!plugins.length) {
           html += '<div class="empty"><b>还没有应用声明本机插件</b><br>' +
             '应用在 manifest 里声明 x_shell.svc 之后会出现在这里。</div>';
@@ -1171,7 +1204,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           html += '</div>';
         }
         $('main').innerHTML = html;
-        $('plSecrets').onclick = renderSecrets;
+        if ($('plSecrets')) { $('plSecrets').onclick = renderSecrets; }
+        var bbtns = $('main').querySelectorAll('button[data-builtin]');
+        for (var b2 = 0; b2 < bbtns.length; b2++) {
+          (function (el) {
+            el.onclick = function () {
+              if (el.getAttribute('data-builtin') === 'cos') { renderCos(); }
+            };
+          })(bbtns[b2]);
+        }
         var btns = $('main').querySelectorAll('button[data-pl]');
         for (var b = 0; b < btns.length; b++) {
           (function (el) {
@@ -1209,6 +1250,413 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         }
       })
       .catch(function (e) { toastErr(e); });
+  }
+  // ---------- v0.9：壳内置 COS（壳自身备份 + 每 App 绑定） ----------
+  function backupPreviewText(id, p) {
+    function flat(v) {
+      return String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, ' ');
+    }
+    function status(x) {
+      if (!x || x.willRestore !== false) return '';
+      return '（跳过：' + flat(x.reason || '需重新确认') + '）';
+    }
+    var lines = [
+      '备份 ' + flat(id),
+      '类型：' + (p.kind === 'auto' ? '自动' : (p.kind === 'safety' ? '恢复前' : '手动')),
+      '来源签名：' + (p.signed ? '有效' : (p.signatureLegacy ? '缺失（旧快照）' : '缺失（新格式快照，拒绝恢复）')),
+      '壳版本：' + flat(p.shellVersion || '?') + ' · 设备：' + flat(p.device || '?'),
+      'App：' + (p.apps || 0) + ' · 配置文件：' + ((p.configFiles || []).length),
+      '内置插件配置：' + flat((((p.builtinConfigs || []).map(function (b) { return b.id; }).join('、')) || '无')) + '（仅记录，不自动恢复）',
+      '权限：' + (p.permGrants || 0) + ' · 服务审批：' + (p.svcApprovals || 0) + '（不自动恢复）',
+      '缺失 App：' + ((p.missingApps || []).length || 0),
+      '缺失凭据档案：' + ((p.missingProfiles || []).length || 0),
+      '正在运行、恢复前需要先退出的 App：' + (((p.runningApps || p.runningConfigApps || []).length) || 0)
+    ];
+    function addList(title, items, fmt) {
+      if (!items || !items.length) return;
+      lines.push(title + '：');
+      for (var i = 0; i < items.length; i++) {
+        lines.push('  ' + flat(fmt(items[i])) + status(items[i]));
+      }
+    }
+    addList('权限项', p.permGrantItems, function (x) { return x.app_id + ' / ' + x.perm; });
+    addList('网络主机', p.netHostItems, function (x) {
+      return x.app_id + ' / ' + x.scheme + '://' + x.host + ':' + x.port;
+    });
+    addList('下载类型', p.netTypeItems, function (x) { return x.app_id + ' / ' + x.kind; });
+    addList('凭据引用', p.svcSecretItems, function (x) {
+      return x.app_id + ' / ' + x.purpose + ' → ' + x.profile_id;
+    });
+    addList('存储绑定', p.storageBindingItems, function (x) {
+      return x.app_id + ' / ' + x.bucket + ' · ' + x.region + '（档案 ' + x.profile_id + (x.enabled ? '' : '，停用') + '）';
+    });
+    addList('缺失 App（其权限/网络/窗口等元数据不会恢复）', p.missingApps, function (x) {
+      return x.app_id + ' / ' + x.name;
+    });
+    addList('缺失插件（不会自动安装）', p.missingPlugins, function (x) {
+      return (x.scope === 'shared' ? '共享插件' :
+        (x.scope === 'builtin' ? '壳内置插件' :
+          (x.scope === 'l1' ? 'L1 内置插件' : '应用私有插件'))) +
+        ' / ' + x.id + (x.app_id ? ' / ' + x.app_id : '') +
+        (x.backupVersion ? ' / ' + x.backupVersion : '');
+    });
+    addList('插件版本与本机不一致（不会自动切换）', p.pluginVersionDiffs, function (x) {
+      return x.id + ' / 备份 ' + (x.backupVersion || '?') + ' / 本机 ' + (x.localVersion || '?');
+    });
+    addList('窗口偏好', p.windowPrefItems, function (x) {
+      return x.app_id + ' / ' + x.width + '×' + x.height +
+        (x.topmost ? ' / 置顶' : '') + (x.frameless ? ' / 无边框' : '');
+    });
+    addList('浮层偏好', p.overlayPrefItems, function (x) {
+      return x.app_id + ' / ' + x.name + ' / ' + x.width + '×' + x.height +
+        (x.topmost ? ' / 置顶' : '') + (x.visible ? ' / 显示' : ' / 隐藏');
+    });
+    addList('快捷键', p.hotkeyItems, function (x) {
+      return x.app_id + ' / ' + x.accelerator + ' → ' + x.action + (x.enabled ? '' : '（停用）');
+    });
+    if (p.shellConfig) {
+      var sc = p.shellConfig;
+      var sp = sc.panel || {};
+      lines.push('壳设置：面板 ' + (sp.width || '?') + '×' + (sp.height || '?') +
+        ' · 主题 ' + flat(sp.theme || '?') + ' · 开机自启 ' + (sc.autostart ? '开' : '关'));
+    }
+    addList('凭据档案元数据（新增档案不恢复 allowed_apps）', p.profileItems, function (x) {
+      var after = x.allowed_apps_after_restore || [];
+      return x.id + '（access=' + (x.access_target || '-') +
+        (x.secret_target ? '，secret=' + x.secret_target : '') +
+        '；备份允许: ' + ((x.allowed_apps || []).join('、') || '无') +
+        '；恢复后允许: ' + (after.join('、') || '无') + '）' +
+        (x.readable ? '' : '（本机值不可读或需重新登记）');
+    });
+    addList('本机已有且与备份不同的档案（保留本机）', p.profileConflicts, function (x) { return x.id; });
+    addList('未恢复的凭据档案', p.profileInvalid, function (x) {
+      return x.id + ' / ' + (x.reason || '');
+    });
+    addList('服务批准（仅显示，不会自动恢复）', p.svcApprovalItems, function (x) {
+      return x.app_id + ' / ' + x.service_id;
+    });
+    addList('插件数据（仅包含声明 backup.data 的插件）', p.pluginDataItems, function (x) {
+      return x.app_id + ' / ' + x.plugin_id + ' / ' + x.mode +
+        ' / ' + (x.files || 0) + ' 个文件 / ' + (x.bytes || 0) + ' 字节' +
+        (x.appInstalled ? '' : '（App 未安装，会预置到数据目录）');
+    });
+    if ((p.configWarnings || []).length) { lines.push('备份警告：' + p.configWarnings.length + ' 条'); }
+    var cf = p.configFiles || [];
+    if (cf.length) {
+      lines.push('将恢复的配置：');
+      for (var ci = 0; ci < cf.length && ci < 12; ci++) {
+        lines.push('  ' + flat(cf[ci].app_id) + ' / ' + flat(cf[ci].rel));
+      }
+      if (cf.length > 12) { lines.push('  … 共 ' + cf.length + ' 个'); }
+    }
+    lines.push('');
+    lines.push(flat(p.note || ''));
+    return lines.join('\n');
+  }
+
+  function renderCos() {
+    setView('cos');
+    $('hdTitle').textContent = '腾讯云 COS';
+    host('cos.state', {}).then(function (r) {
+      var cfg = (r && r.config) || {};
+      var profiles = (r && r.profiles) || [];
+      var apps = (r && r.apps) || [];
+      var bindings = (r && r.bindings) || [];
+      var backupPrefs = (r && r.backup) || {};
+      var backupLastError = (r && r.backupLastError) || '';
+      var backupSyncError = (r && r.backupSyncError) || '';
+      var byApp = {};
+      for (var q0 = 0; q0 < bindings.length; q0++) { byApp[bindings[q0].app_id] = bindings[q0]; }
+      function profileOptions(selected, allowApp, shellOnly) {
+        var out = '<option value="">（不选择）</option>';
+        for (var i = 0; i < profiles.length; i++) {
+          var p = profiles[i];
+          if (shellOnly && (p.allowed_apps || []).length) { continue; }
+          if (allowApp && (p.allowed_apps || []).indexOf(allowApp) < 0) { continue; }
+          out += '<option value="' + esc(p.id) + '"' + (p.id === selected ? ' selected' : '') + '>' +
+            esc(p.id) + (p.note ? ' · ' + esc(p.note) : '') + '</option>';
+        }
+        return out;
+      }
+      var html = '<div class="section">壳自身使用</div>' +
+        '<div class="card"><div class="perm"><div class="grow">' +
+        '<div class="pname">备份用的桶</div>' +
+        '<div class="pdesc">壳把元数据与 App 配置备份到 xshell/backups/；备份凭据必须未授权给任何 App，' +
+        '凭据目标不能与其他 App 档案重叠，桶/地域也不能与 App 存储绑定重叠。</div>' +
+        '</div></div>' +
+        '<label class="field"><span>启用壳内置 COS</span>' +
+        '<input type="checkbox" id="cosEnabled"' + (cfg.enabled ? ' checked' : '') + ' style="width:auto"></label>' +
+        '<label class="field"><span>凭据档案</span><select id="cosProfile">' +
+          profileOptions(cfg.profile_id || '', '', true) + '</select></label>' +
+        '<label class="field"><span>桶</span><input type="text" id="cosBucket" list="cosBucketList" value="' +
+          esc(cfg.bucket || '') + '" placeholder="xiaochengxu-xshell-<APPID>"></label>' +
+        '<datalist id="cosBucketList"></datalist>' +
+        '<label class="field"><span>地域</span><input type="text" id="cosRegion" value="' +
+          esc(cfg.region || '') + '" placeholder="ap-guangzhou"></label>' +
+        '<div class="ops"><button class="ghost" id="cosList">列出我的桶</button>' +
+        '<button class="primary" id="cosSave">保存</button></div></div>';
+
+      html += '<div class="section">壳状态备份（元数据 + App 配置）</div>' +
+        '<div class="card"><div class="perm"><div class="grow">' +
+        '<div class="pname">备份 / 恢复</div>' +
+        '<div class="pdesc">App 的固定配置 config.json 由壳备份，密码 / 密钥字段会先剔除；' +
+        '备份不含凭据值、目录授权和未声明的插件数据；插件数据仅在插件声明 backup.data 时进入。' +
+        '恢复前先预览将被写入的配置与元数据。</div>' +
+        '</div><div class="ops"><button class="ghost" id="backupCreate">立即备份</button>' +
+        '<button class="ghost" id="backupListBtn">刷新列表</button></div></div>' +
+        '<div id="backupBox" class="pdesc">点「刷新列表」查看 COS 里的快照。</div></div>' +
+        '<div class="card"><div class="perm"><div class="grow">' +
+        '<div class="pname">自动快照</div>' +
+        '<div class="pdesc">默认关闭；开启后按间隔自动生成快照。内容未变化时跳过；' +
+        '只清理超出保留份数的自动快照，手动 / 安全快照不会自动删除。此设置不随恢复写回。' +
+        '自动同步检查只发现其他设备的新快照并提示，不会自动覆盖本机。</div>' +
+        (backupLastError ? '<div class="pdesc">上次自动快照错误：' + esc(backupLastError) + '</div>' : '') +
+        (backupSyncError ? '<div class="pdesc">上次同步检查错误：' + esc(backupSyncError) + '</div>' : '') +
+        '</div></div>' +
+        '<label class="field"><span>开启自动快照</span><input type="checkbox" id="backupAuto"' +
+          (backupPrefs.auto ? ' checked' : '') + ' style="width:auto"></label>' +
+        '<label class="field"><span>间隔（小时，1–168）</span><input type="number" id="backupInterval" min="1" max="168" value="' +
+          esc(backupPrefs.interval_hours || 24) + '"></label>' +
+        '<label class="field"><span>仅保留最近 N 份自动快照（1–100）</span><input type="number" id="backupKeep" min="1" max="100" value="' +
+          esc(backupPrefs.keep || 10) + '"></label>' +
+        '<label class="field"><span>定时检查其他设备的新快照（只提示，不自动覆盖）</span>' +
+          '<input type="checkbox" id="backupSyncAuto"' + (backupPrefs.sync_auto ? ' checked' : '') +
+          ' style="width:auto"></label>' +
+        '<div class="ops"><button class="ghost" id="backupSettingsSave">保存自动快照设置</button></div></div>';
+
+      html += '<div class="section">App 存储绑定</div>';
+      if (!apps.length) {
+        html += '<div class="empty"><b>还没有安装应用</b></div>';
+      }
+      for (var ai = 0; ai < apps.length; ai++) {
+        var a = apps[ai];
+        var bd = byApp[a.app_id] || {};
+        var allowed = false;
+        for (var pk = 0; pk < profiles.length; pk++) {
+          if ((profiles[pk].allowed_apps || []).indexOf(a.app_id) >= 0) { allowed = true; break; }
+        }
+        html += '<div class="card"><div class="perm"><div class="grow">' +
+          '<div class="pname">' + esc(a.name || a.app_id) + ' <span class="muted">(' + esc(a.app_id) + ')</span>' +
+            '<span class="badge' + (bd.enabled ? ' ok' : '') + '">' + (bd.enabled ? '已绑定' : '未绑定') + '</span></div>' +
+          '<div class="pdesc">' + (allowed
+            ? '只显示已授权给这个应用的凭据档案；App 只能访问自己的 apps/&lt;app_id&gt;/ 前缀。'
+            : '没有授权给这个应用的凭据档案；先去「凭据档案」里把它加入 allowed_apps。') + '</div>' +
+          '</div></div>' +
+          '<label class="field"><span>凭据档案</span><select data-cos-profile="' + esc(a.app_id) + '">' +
+            profileOptions(bd.profile_id || '', a.app_id) + '</select></label>' +
+          '<label class="field"><span>桶</span><input type="text" data-cos-bucket="' + esc(a.app_id) +
+            '" value="' + esc(bd.bucket || '') + '"></label>' +
+          '<label class="field"><span>地域</span><input type="text" data-cos-region="' + esc(a.app_id) +
+            '" value="' + esc(bd.region || '') + '"></label>' +
+          '<label class="field"><span>启用</span><input type="checkbox" data-cos-enabled="' + esc(a.app_id) +
+            '"' + (bd.enabled ? ' checked' : '') + ' style="width:auto"></label>' +
+          '<div class="ops"><button class="ghost" data-cos-save="' + esc(a.app_id) + '">保存绑定</button>' +
+          (bd.profile_id ? '<button class="ghost" data-cos-remove="' + esc(a.app_id) + '">解除绑定</button>' : '') +
+          '</div></div>';
+      }
+      $('main').innerHTML = html;
+
+      function reloadList() {
+        var box = $('backupBox');
+        if (!box) { return; }
+        host('backup.list', {}).then(function (rr) {
+          var list = (rr && rr.backups) || [];
+          var pending = (rr && rr.pendingSync) || null;
+          var out = '';
+          if (pending && pending.id) {
+            out += '<div class="card"><div class="perm"><div class="grow">' +
+              '<div class="pname">发现其他设备的较新快照 <span class="badge">待确认</span></div>' +
+              '<div class="pdesc">' + esc(pending.device || '其他设备') + ' · ' +
+              esc(pending.id) + (pending.kind ? ' · ' + esc(pending.kind) : '') +
+              '。请在下方列表查看内容后确认恢复。</div></div>' +
+              '<div class="ops"><button class="ghost" id="backupSyncAck">忽略</button></div></div></div>';
+          }
+          function bindSyncAck() {
+            var a = box.querySelector('#backupSyncAck');
+            if (!a) { return; }
+            a.onclick = function () {
+              host('backup.sync.ack', { id: pending.id }).then(function () {
+                toastInfo('已忽略该快照提示');
+                reloadList();
+              }).catch(function (e) { toastErr(e); });
+            };
+          }
+          if (!list.length) {
+            box.innerHTML = out + 'COS 里还没有快照。';
+            bindSyncAck();
+            return;
+          }
+          for (var i = 0; i < list.length; i++) {
+            var x = list[i];
+            var kindName = x.kind === 'auto' ? '自动' : (x.kind === 'safety' ? '恢复前' : '手动');
+            out += '<div class="perm"><div class="grow"><div class="pname">' + esc(x.id) +
+              ' <span class="badge">' + esc(kindName) + '</span></div>' +
+              '<div class="pdesc">' + esc(x.lastModified || '') + ' · ' + (x.size || 0) + ' 字节</div></div>' +
+              '<div class="ops"><button class="ghost" data-bk-preview="' + esc(x.id) + '">查看内容</button>' +
+              '<button class="danger" data-bk-restore="' + esc(x.id) + '">恢复</button>' +
+              '<button class="ghost" data-bk-delete="' + esc(x.id) + '">删除</button></div></div>';
+          }
+          box.innerHTML = out;
+          bindSyncAck();
+          var pbtns = box.querySelectorAll('button[data-bk-preview]');
+          for (var j = 0; j < pbtns.length; j++) {
+            (function (el) {
+              el.onclick = function () {
+                var id = el.getAttribute('data-bk-preview');
+                host('backup.preview', { id: id }).then(function (p) {
+                  window.alert(backupPreviewText(id, p));
+                }).catch(function (e) { toastErr(e); });
+              };
+            })(pbtns[j]);
+          }
+          var rbtns = box.querySelectorAll('button[data-bk-restore]');
+          for (var k = 0; k < rbtns.length; k++) {
+            (function (el) {
+              el.onclick = function () {
+                var id = el.getAttribute('data-bk-restore');
+                host('backup.preview', { id: id }).then(function (p) {
+                  if (p.signed === false && !p.signatureLegacy) {
+                    toastErr('该快照缺少来源签名且不是旧格式，拒绝恢复'); return;
+                  }
+                  if (!window.confirm(backupPreviewText(id, p) +
+                    '\n\n确认从该快照恢复？标为跳过的项不会恢复；权限/网络/窗口/凭据引用等确认后恢复；' +
+                    '服务批准不会自动恢复；新增凭据档案的 allowed_apps 不恢复。建议先退出相关 App。')) { return; }
+                  if (p.signatureLegacy &&
+                    !window.confirm('该快照没有来源签名（旧快照）。只有确认来源可信才继续；确定恢复？')) { return; }
+                  host('backup.restore', {
+                    id: id,
+                    acknowledgePrivileges: !!p.requiresPrivilegeAck,
+                    stateHash: p.stateHash,
+                    allowUnsigned: p.signatureLegacy === true
+                  }).then(function (res) {
+                  var warn = (res && res.warnings) || [];
+                  window.alert('恢复完成。\n配置文件：' + (res.configFiles || 0) +
+                    ' · 权限：' + (res.permissions || 0) +
+                    ' · 预置到缺失 App：' + ((res.preseededApps || []).length) +
+                    ' · 缺失插件：' + ((res.missingPlugins || []).length) +
+                    ' · 插件数据文件：' + (res.pluginDataFiles || 0) +
+                    ' · 内置插件配置未自动恢复：' + ((res.builtinConfigsNotRestored || []).length) +
+                    ' · 服务批准未自动恢复：' + (res.svcApprovalsSkipped || 0) +
+                    (res.safetySnapshotId ? '\n恢复前快照：' + res.safetySnapshotId : '') +
+                    (warn.length ? '\n\n警告：\n' + warn.join('\n') : ''));
+                  renderCos();
+                  }).catch(function (e) { toastErr(e); });
+                }).catch(function (e) { toastErr(e); });
+              };
+            })(rbtns[k]);
+          }
+          var dbtns = box.querySelectorAll('button[data-bk-delete]');
+          for (var m = 0; m < dbtns.length; m++) {
+            (function (el) {
+              el.onclick = function () {
+                var id = el.getAttribute('data-bk-delete');
+                if (!window.confirm('确定删除快照 ' + id + '？删除后不可恢复。')) { return; }
+                host('backup.delete', { id: id }).then(function () {
+                  toastInfo('已删除快照');
+                  reloadList();
+                }).catch(function (e) { toastErr(e); });
+              };
+            })(dbtns[m]);
+          }
+        }).catch(function (e) { box.innerHTML = '读取快照失败：' + esc((e && e.message) || e); });
+      }
+
+      $('cosSave').onclick = function () {
+        host('cos.save', {
+          enabled: $('cosEnabled').checked,
+          profile_id: $('cosProfile').value,
+          bucket: $('cosBucket').value.trim(),
+          region: $('cosRegion').value.trim()
+        }).then(function () {
+          toastInfo('已保存 COS 配置');
+          renderCos();
+        }).catch(function (e) { toastErr(e); });
+      };
+      $('backupSettingsSave').onclick = function () {
+        var auto = $('backupAuto').checked;
+        var syncAuto = $('backupSyncAuto').checked;
+        var interval = parseInt($('backupInterval').value, 10);
+        var keep = parseInt($('backupKeep').value, 10);
+        host('backup.settings.save', {
+          auto: auto,
+          sync_auto: syncAuto,
+          interval_hours: isFinite(interval) ? interval : 24,
+          keep: isFinite(keep) ? keep : 10
+        }).then(function (res) {
+          var b = (res && res.backup) || {};
+          toastInfo('已保存自动快照设置：' + (b.auto ? '开启' : '关闭') +
+            '，每 ' + (b.interval_hours || 24) + ' 小时，保留 ' + (b.keep || 10) +
+            ' 份自动快照，自动同步检查' + (b.sync_auto ? '开启' : '关闭'));
+          renderCos();
+        }).catch(function (e) { toastErr(e); });
+      };
+      $('cosList').onclick = function () {
+        var profileId = $('cosProfile').value;
+        var region = $('cosRegion').value.trim();
+        if (!profileId || !region) { toastErr('先选择凭据档案并填写地域'); return; }
+        host('cos.list_buckets', { profile_id: profileId, region: region }).then(function (res) {
+          var list = (res && res.buckets) || [];
+          var dl = $('cosBucketList');
+          if (dl) {
+            dl.innerHTML = list.map(function (b) {
+              return '<option value="' + esc(b.name) + '">' + esc(b.name + ' · ' + b.location) + '</option>';
+            }).join('');
+          }
+          if (list.length && !$('cosBucket').value.trim()) {
+            $('cosBucket').value = list[0].name;
+            if (list[0].location) { $('cosRegion').value = list[0].location; }
+          }
+          toastInfo(list.length ? '找到 ' + list.length + ' 个桶（已填入下拉候选）' : '账号下没有桶');
+        }).catch(function (e) { toastErr(e); });
+      };
+      $('backupCreate').onclick = function () {
+        host('backup.create', {}).then(function (res) {
+          var warn = (res && res.warnings) || [];
+          if (warn.length) {
+            window.alert('已备份 ' + ((res && res.id) || '') + '\n\n提示：\n' + warn.join('\n'));
+          } else {
+            toastInfo('已备份 ' + ((res && res.id) || ''));
+          }
+          reloadList();
+        }).catch(function (e) { toastErr(e); });
+      };
+      $('backupListBtn').onclick = reloadList;
+
+      var sb = $('main').querySelectorAll('button[data-cos-save]');
+      for (var s = 0; s < sb.length; s++) {
+        (function (el) {
+          el.onclick = function () {
+            var appId = el.getAttribute('data-cos-save');
+            var profile = $('main').querySelector('select[data-cos-profile="' + appId + '"]');
+            var bucket = $('main').querySelector('input[data-cos-bucket="' + appId + '"]');
+            var region = $('main').querySelector('input[data-cos-region="' + appId + '"]');
+            var enabled = $('main').querySelector('input[data-cos-enabled="' + appId + '"]');
+            host('storage.bindings.save', {
+              app_id: appId,
+              profile_id: profile ? profile.value : '',
+              bucket: bucket ? bucket.value.trim() : '',
+              region: region ? region.value.trim() : '',
+              enabled: !!(enabled && enabled.checked)
+            }).then(function () {
+              toastInfo('已保存绑定');
+              renderCos();
+            }).catch(function (e) { toastErr(e); });
+          };
+        })(sb[s]);
+      }
+      var rb = $('main').querySelectorAll('button[data-cos-remove]');
+      for (var rr = 0; rr < rb.length; rr++) {
+        (function (el) {
+          el.onclick = function () {
+            var appId = el.getAttribute('data-cos-remove');
+            host('storage.bindings.remove', { app_id: appId }).then(function () {
+              toastInfo('已解除绑定');
+              renderCos();
+            }).catch(function (e) { toastErr(e); });
+          };
+        })(rb[rr]);
+      }
+    }).catch(function (e) { toastErr(e); });
   }
   // ---------- v0.8：凭据档案（机器级，一次登记，多应用复用） ----------
   function renderSecrets() {
@@ -2888,5 +3336,16 @@ mod tests {
         assert!(html.contains("其他数据…"));
         assert!(html.contains("host('data.orphans', {})"));
         assert!(html.contains("host('data.orphans.remove', { app_id: id })"));
+    }
+
+    #[test]
+    fn builtin_plugins_and_cos_view_are_wired() {
+        let html = panel_html();
+        assert!(html.contains("function renderCos()"));
+        assert!(html.contains("host('builtins.list', {})"));
+        assert!(html.contains("data-builtin=\"cos\""));
+        assert!(html.contains("host('cos.save', {"));
+        assert!(html.contains("host('backup.create', {})"));
+        assert!(html.contains("host('storage.bindings.save', {"));
     }
 }

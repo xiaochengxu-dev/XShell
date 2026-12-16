@@ -4,6 +4,8 @@
 > 定位：**规范性文档**。§3–§12 的接口签名、错误码、配额、审计事件、验收用例是对外契约；
 > 实现方式可自行决定，但不得裁剪契约里的安全约束。
 > 状态：**v0.2 已实现**（待手工验收；实现偏差登记见 §18）｜初稿 draft-2 据 `src/*` 与 `wry-0.57.4` / `tao-0.37.3` 源码实测校正
+> 当前实现的桥版本是 **bridge 0.6**（v0.9，含 `storage.*` 与 `window.__XSHELL__.config` 增量）；
+> 本文保留 v0.2 基线语义，后续增量以对应版本文档为准。
 > 上游需求：`D:\xiaochengxu-dev\music-player\docs\XShell-v0.2-能力扩展需求文档.md`（R1–R9 出处）
 > 基线契约：`docs/xshell-v0-设计与实施计划.md` §8.4（bridge 0.1）
 > 测试台已迁至独立仓 `xiaochengxu-dev/xshell-test`（线上 <https://xshell-test.xiaochengxu.dev/>）；
@@ -670,6 +672,7 @@ call("hotkey.unbind", { binding_id }) → { ok: true }
 | **新增** `win.chrome` | 主窗口 `minimize` / `toggle_maximize` / `restore` / `state`（只读） / `hide_to_tray` / `close` / `start_drag` / `start_resize`（8 方向）/ `set_size`（`width`+`height` 逻辑像素，可选 `anchor:"east"` 保右边缘；改完夹进当前显示器并写回 `window_prefs`）；`toggle_maximize` 与 `state` 的返回里带 `maximized`；**系统改最大化**（Win+↑ / 拖到屏幕边缘 / 双击原生标题栏）时壳推 `win.state` 事件 `{maximized: bool}`，页面据此画「最大化 / 还原」；权限 `window.frameless`；只接受 `window_key="main"` | 无边框窗口的自绘标题栏、边缘 resize、以及「迷你播放器就是应用窗口」需要按档位改整窗尺寸；JS 无法最小化/改原生窗口尺寸。主窗最小内尺寸下调到 320×240 才装得下 360×560 的迷你档位（2026-12-01 增补；`state` / `win.state` 2026-12-04 增补，实现见 `src/main.rs` 的 `Resized` 分支与 `toggle_maximize`/`state`） |
 | **新增** 窗口图标 | `open_app` 读安装时缓存的 manifest 图标（PNG）→ `png` 解码 → `tao::window::Icon::from_rgba`；失败回退 exe 图标 | 之前所有 App 共用 exe 图标（README 已知限制） |
 | **新增** 注入字段 | `window.__XSHELL__.chrome = { frameless, window_id, controls }`，页面据此决定是否启用自绘标题栏、控制哪个窗口 | 浮层页需要知道自己的 `window_id` 才能 `win.set` 点击穿透/位置 |
+| **新增** 注入字段 | `window.__XSHELL__.config = <AppData>/config.json` 的 JSON（或 `null`），在文档开始时注入；不注入 `secrets.json` | App 配置标准需要同步读初值；凭据不进页面注入 |
 | §4 R2 `fs.readRange` | `offset` 缺省按 0；`len` 必填且 >0；`offset>=size` 返回 `len:0` | 与契约一致 |
 | 迁移 | `PRAGMA user_version` 0→1；迁移前备份 `shell.db.bak-v0`；失败回滚 | 按契约 |
 | 审计 | 新增事件全部落地：`dir.pick`/`dir.pick.cancel`/`dir.revoke`/`media.open`(经 bridge.call)/`media.deny`/`win.create`/`win.set`/`win.close`/`ev.publish`(经 bridge.call)/`hotkey.bind`/`hotkey.deny`/`hotkey.fire`/`hotkey.unbind` | 按契约 |

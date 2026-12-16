@@ -18,7 +18,7 @@ pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 桥协议版本（与发布版本**解耦**，见 `docs/xshell-v0.2-实施规划.md` ADR-2）。
 ///
 /// 能力探测只看 `sys.info.caps`；`caps[].since` 用这里的语义。
-pub const BRIDGE_VERSION: &str = "0.5";
+pub const BRIDGE_VERSION: &str = "0.6";
 
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
@@ -64,6 +64,10 @@ pub const REQUESTABLE_PERMS: &[(&str, &str)] = &[
     (
         "pkg.install",
         "从 https 链接安装经过签名的插件包（壳负责下载、验签、sha256 与原子落位；默认不启用）",
+    ),
+    (
+        "storage",
+        "用壳内置的云存储保存本应用的配置 / 小状态（只访问本应用命名空间；凭据与桶由壳面板绑定）",
     ),
 ];
 
@@ -287,6 +291,38 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.5",
         perm: Some("pkg.read"),
     },
+    // ---- bridge 0.6：壳内置 COS 的对象存储 ----
+    CapDescriptor {
+        name: "storage.info",
+        since: "0.6",
+        perm: Some("storage"),
+    },
+    CapDescriptor {
+        name: "storage.list",
+        since: "0.6",
+        perm: Some("storage"),
+    },
+    CapDescriptor {
+        name: "storage.read",
+        since: "0.6",
+        perm: Some("storage"),
+    },
+    CapDescriptor {
+        name: "storage.write",
+        since: "0.6",
+        perm: Some("storage"),
+    },
+    CapDescriptor {
+        name: "storage.remove",
+        since: "0.6",
+        perm: Some("storage"),
+    },
+    // ---- bridge 0.6：App 报告随版本发布的 L1 插件清单（只记元数据，不装/不执行） ----
+    CapDescriptor {
+        name: "plugin.report",
+        since: "0.6",
+        perm: None,
+    },
 ];
 
 /// 一个权限族：面板「权限详情」按域分组展示用的标签。
@@ -329,6 +365,10 @@ pub const PERM_FAMILIES: &[PermFamily] = &[
         id: "plugin",
         label: "插件包",
     },
+    PermFamily {
+        id: "storage",
+        label: "壳内置存储",
+    },
 ];
 
 /// 未登记族的兜底分组：新增权限忘了登记时仍然出现在面板上，不会静默消失。
@@ -348,6 +388,7 @@ pub fn family_of(perm: &str) -> &'static str {
         "kv" | "notify" | "clipboard" => "system",
         "svc.local" => "svc",
         "pkg.read" | "pkg.install" => "plugin",
+        "storage" => "storage",
         _ => FAMILY_OTHER,
     }
 }
@@ -612,6 +653,19 @@ pub struct NetType {
     pub app_id: String,
     pub kind: String,
     pub approved_at: i64,
+}
+
+/// 壳内置 COS 给某个 App 的存储绑定（v0.9）。
+///
+/// 只存凭据档案 id 与桶/地域，**不存密钥值**；值仍只在 Windows 凭据管理器里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageBinding {
+    pub app_id: String,
+    pub profile_id: String,
+    pub bucket: String,
+    pub region: String,
+    pub enabled: bool,
+    pub updated_at: i64,
 }
 
 /// 安装 / 更新审批时用户指定的共享目录申请（§6.5-3）。

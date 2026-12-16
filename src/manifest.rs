@@ -110,6 +110,9 @@ pub struct SvcDecl {
     pub artifact_package: Option<String>,
     /// 随包程序的包内相对路径（`svc/xxx.exe`）。
     pub artifact_path: Option<String>,
+    /// v0.9：随包程序来自 App 私有插件目录（`<app>/data/plugins/<package>/`），
+    /// 而不是共享插件目录（`<data_root>/plugins/<package>/`）。
+    pub artifact_app_private: bool,
     pub artifact_sha256: String,
     pub artifact_size: Option<u64>,
     pub args: Vec<String>,
@@ -391,7 +394,6 @@ pub fn fetch_manifest(input_url: &str) -> Result<FetchedManifest, String> {
     // bridge 0.5：应用声明的本机服务（artifact 必须同 origin）。坏声明在安装时就失败，
     // 不在运行期才发现；声明本体保存于 snapshot，安装/启动时由 `parse_declarations` 再读。
     let _svc = parse_svc_decls(raw.x_shell.as_ref(), &origin)?;
-
     let icon_url = pick_icon(&raw, &murl);
     let snapshot = manifest_text.clone();
     let hash = sha256_hex(snapshot.as_bytes());
@@ -579,6 +581,7 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             artifact_url,
             artifact_package,
             artifact_path,
+            artifact_app_private: false,
             artifact_sha256: sha,
             artifact_size: art.size,
             args: raw.args.clone(),
@@ -845,6 +848,7 @@ pub fn parse_plugin_service(
         artifact_url: String::new(),
         artifact_package: Some(package_id.to_string()),
         artifact_path: Some(path),
+        artifact_app_private: false,
         artifact_sha256: exe_sha256.to_ascii_lowercase(),
         artifact_size: None,
         args: svc.args,

@@ -6,14 +6,17 @@
 //! 以及 §7.3 校验链中依赖运行态的三项（token 合法 / origin 匹配 / 窗口实例匹配）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 
 mod audit;
 mod autostart;
+mod backup;
 mod bridge;
 mod build_info;
 mod capability;
 mod console;
 mod core;
+mod cos;
 mod credstore;
 mod db;
 mod hotkey;
@@ -122,6 +125,10 @@ const UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(5
 const SELF_UPDATE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// 之后的检查间隔。
 const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// 自动快照调度首次检查延迟（启动后）。
+const BACKUP_TICK_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+/// 自动快照调度检查间隔；真正的“是否到点”由设置里的 interval_hours 决定。
+const BACKUP_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// 同一 App 两次检查的最小间隔（与 `UPDATE_INTERVAL` 对应，单位毫秒）。
 const UPDATE_CHECK_INTERVAL_MS: i64 = 24 * 3600 * 1000;
 
@@ -196,12 +203,25 @@ enum UserEvent {
         call_id: String,
         result: Box<Result<Value, CapError>>,
     },
+    /// 壳内置 COS 的 App 存储操作完成（v0.9 `storage.*` 的异步回包）。
+    StorageDone {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        cap: String,
+        profile_id: String,
+        /// 审计摘要（key / prefix / 大小），不含对象内容。
+        args: Value,
+        result: Box<Result<Value, CapError>>,
+    },
     /// 外部拉起：浏览器 / 脚本通过 `xshell://` 或 `--url` 送进来的安装链接。
     ExternalUrl {
         raw: String,
     },
     /// 自更新定时检查（启动后一次 + 每 24h）。
     SelfUpdateTick,
+    /// 自动快照调度（启动后一次 + 每 30 分钟检查）。
+    BackupTick,
     /// 自更新清单检查结果（`manual` = 用户主动点的「检查更新」）。
     SelfUpdateChecked {
         manual: bool,
@@ -894,6 +914,78 @@ fn resolve_data_root(at_login: bool) -> Option<std::path::PathBuf> {
     Some(chosen)
 }
 
+/// 打开 App 窗口前读固定 `config.json`，作为文档开始时的只读初始值注入页面。
+/// 不读取/不注入 `secrets.json`；`config.json` 按规范不含凭据，原样注入。文件缺失、越界、
+/// 过大或非法 JSON 时让 App 自己走空配置。
+fn app_config_for_bootstrap(core: &Core, app_id: &str) -> Option<Value> {
+    let root = core.data_root.app_data_dir(app_id);
+    let path = root.join("config.json");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > backup::MAX_APP_CONFIG_BYTES {
+        return None;
+    }
+    let root_real = root.canonicalize().ok()?;
+    let real = path.canonicalize().ok()?;
+    if !real.starts_with(&root_real) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() as u64 > backup::MAX_APP_CONFIG_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 壳备份与 App 存储的隔离检查：凭据目标不能与 App 可用档案重叠，桶/地域不能与 App 绑定重叠。
+fn backup_isolation_error(
+    cfg: &cos::Config,
+    profile: &secrets::Profile,
+    profiles: &[secrets::Profile],
+    bindings: &[model::StorageBinding],
+) -> Option<String> {
+    if !profile.allowed_apps.is_empty() {
+        return Some("壳备份必须使用未授权给任何 App 的独立 COS 凭据档案".into());
+    }
+    let targets = |p: &secrets::Profile| {
+        [
+            p.access_target.trim().to_string(),
+            p.secret_target.trim().to_string(),
+        ]
+    };
+    let mine = targets(profile);
+    for other in profiles {
+        if other.id == profile.id || other.allowed_apps.is_empty() {
+            continue;
+        }
+        let theirs = targets(other);
+        for a in &mine {
+            if a.is_empty() {
+                continue;
+            }
+            for b in &theirs {
+                if !b.is_empty() && a == b {
+                    return Some(format!(
+                        "备份凭据档案的目标名与授权给 App 的档案「{}」重叠；请使用独立的 Windows 凭据目标",
+                        other.id
+                    ));
+                }
+            }
+        }
+    }
+    for binding in bindings {
+        if binding.enabled
+            && binding.bucket.eq_ignore_ascii_case(&cfg.bucket)
+            && binding.region.eq_ignore_ascii_case(&cfg.region)
+        {
+            return Some(format!(
+                "备份桶/地域与 App「{}」的存储绑定重叠；请为壳备份使用独立桶",
+                binding.app_id
+            ));
+        }
+    }
+    None
+}
+
 impl Shell {
     fn new(
         core: Core,
@@ -928,7 +1020,21 @@ impl Shell {
                     std::thread::sleep(UPDATE_INTERVAL);
                 }
             });
-        } // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
+        }
+        // 自动快照调度：每隔半小时检查一次设置与上次自动快照时间。
+        {
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(BACKUP_TICK_FIRST_DELAY);
+                loop {
+                    if proxy.send_event(UserEvent::BackupTick).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(BACKUP_TICK_INTERVAL);
+                }
+            });
+        }
+        // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
         let _ = core.db.prune_expired_media(util::now_ms());
         // v0.3：上次异常退出残留的下载 → 标记 interrupted + 删 .part；顺手清 30 天前记录。
         let now = util::now_ms();
@@ -1120,6 +1226,10 @@ impl Shell {
             UserEvent::ExternalUrl { raw } => self.on_external_url(raw, elwt),
             UserEvent::UpdateFetched { app_id, result } => self.on_update_fetched(&app_id, *result),
             UserEvent::UpdateTick => self.run_update_tick(),
+            UserEvent::BackupTick => {
+                self.run_backup_tick();
+                self.run_sync_tick();
+            }
             UserEvent::NavBlocked { app_id, url } => self.on_nav_blocked(&app_id, &url),
             UserEvent::DirPicked {
                 app_id,
@@ -1149,6 +1259,23 @@ impl Shell {
                 call_id,
                 result,
             } => self.on_pkg_catalog(&app_id, &window_key, &call_id, *result),
+            UserEvent::StorageDone {
+                app_id,
+                window_key,
+                call_id,
+                cap,
+                profile_id,
+                args,
+                result,
+            } => self.on_storage_done(
+                &app_id,
+                &window_key,
+                &call_id,
+                &cap,
+                &profile_id,
+                &args,
+                *result,
+            ),
             UserEvent::SelfUpdateTick => self.run_self_update_tick(),
             UserEvent::SelfUpdateChecked { manual, result } => {
                 self.on_self_update_checked(manual, *result)
@@ -1645,11 +1772,11 @@ impl Shell {
     }
 
     fn save_panel_pref(&self) {
-        let cfg = paths::ShellConfig {
-            data_root: Some(self.core.data_root.root.clone()),
-            panel: self.panel_pref,
-            autostart: self.autostart,
-        };
+        // 保留自动快照设置等其它字段，不能因为拖动面板把备份策略重置。
+        let mut cfg = paths::load_config();
+        cfg.data_root = Some(self.core.data_root.root.clone());
+        cfg.panel = self.panel_pref;
+        cfg.autostart = self.autostart;
         let _ = paths::save_config(&cfg);
     }
 
@@ -1846,8 +1973,11 @@ impl Shell {
                         let mut val = serde_json::to_value(v).unwrap_or_else(|_| json!({}));
                         val["pending_update"] = json!(self.update_pending(&v.app_id));
                         // v0.8.2：面板「插件…」菜单要知道哪些应用声明了本机插件。
-                        val["svc_count"] =
-                            json!(self.svc_decls(&v.app_id).map(|d| d.len()).unwrap_or(0));
+                        val["svc_count"] = json!(
+                            self.svc_decls_owned(&v.app_id)
+                                .map(|d| d.len())
+                                .unwrap_or(0)
+                        );
                         val
                     })
                     .collect();
@@ -1866,7 +1996,7 @@ impl Shell {
             // ---------- v0.8：插件管理面（面板「插件…」） ----------
             "apps.svc_state" => {
                 let app_id = str_arg(args, "app_id")?;
-                let decls = self.svc_decls(&app_id)?;
+                let decls = self.svc_decls_owned(&app_id)?;
                 let bindings: std::collections::HashMap<String, String> = self
                     .core
                     .db
@@ -1916,7 +2046,7 @@ impl Shell {
                 let views = self.core.list_views(&self.running_set()).map_err(ioe)?;
                 let mut plugins = Vec::new();
                 for v in &views {
-                    let decls = match self.svc_decls(&v.app_id) {
+                    let decls = match self.svc_decls_owned(&v.app_id) {
                         Ok(d) => d,
                         Err(_) => continue,
                     };
@@ -1971,7 +2101,10 @@ impl Shell {
                         }));
                     }
                 }
-                Ok(json!({ "plugins": plugins }))
+                Ok(json!({
+                    "plugins": plugins,
+                    "shared_plugins": self.shared_plugin_list(),
+                }))
             }
             "apps.svc_start" => {
                 let app_id = str_arg(args, "app_id")?;
@@ -2011,6 +2144,480 @@ impl Shell {
                     .arg(dir.as_os_str())
                     .spawn();
                 Ok(json!({ "ok": true }))
+            }
+            // ---------- v0.9：壳内置插件（凭据管理 / 腾讯云 COS） ----------
+            "builtins.list" => {
+                let cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+                let profile_count = secrets::Profiles::new(&self.core.data_root.root)
+                    .load()
+                    .len();
+                let enabled_bindings = self
+                    .core
+                    .db
+                    .list_storage_bindings()
+                    .map_err(ioe)?
+                    .into_iter()
+                    .filter(|b| b.enabled)
+                    .count();
+                Ok(json!({
+                    "builtins": [
+                        {
+                            "id": "credentials",
+                            "name": "凭据管理",
+                            "enabled": true,
+                            "configured": true,
+                            "detail": format!("{profile_count} 个凭据档案"),
+                        },
+                        {
+                            "id": "cos",
+                            "name": "腾讯云 COS",
+                            "enabled": cfg.enabled,
+                            "configured": cfg.is_ready(),
+                            "detail": if cfg.enabled {
+                                format!("已启用 · {enabled_bindings} 个应用已绑定")
+                            } else {
+                                "未启用".to_string()
+                            },
+                        },
+                    ]
+                }))
+            }
+            "cos.state" => {
+                let cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+                let profiles: Vec<Value> = secrets::Profiles::new(&self.core.data_root.root)
+                    .load()
+                    .into_iter()
+                    .map(|p| {
+                        json!({
+                            "id": p.id,
+                            "kind": p.kind,
+                            "note": p.note,
+                            "allowed_apps": p.allowed_apps,
+                        })
+                    })
+                    .collect();
+                let views = self.core.list_views(&self.running_set()).map_err(ioe)?;
+                let apps: Vec<Value> = views
+                    .iter()
+                    .map(|v| json!({ "app_id": v.app_id, "name": v.name }))
+                    .collect();
+                let bindings = self.core.db.list_storage_bindings().map_err(ioe)?;
+                Ok(json!({
+                    "config": cfg,
+                    "profiles": profiles,
+                    "apps": apps,
+                    "bindings": bindings,
+                    "backup": crate::paths::load_config().backup.sanitized(),
+                    "backupLastError": self
+                        .core
+                        .db
+                        .get_meta("backup.last_error")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty()),
+                    "backupSyncError": self
+                        .core
+                        .db
+                        .get_meta(backup::META_SYNC_ERROR)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty()),
+                }))
+            }
+            "cos.save" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let profile_id = args
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let bucket = args
+                    .get("bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let region = args
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !bucket.is_empty() && !cos::valid_bucket(&bucket) {
+                    return Err(CapError::new("EINVAL", "桶名不合法"));
+                }
+                if !region.is_empty() && !cos::valid_region(&region) {
+                    return Err(CapError::new("EINVAL", "地域不合法"));
+                }
+                if enabled {
+                    if profile_id.is_empty() {
+                        return Err(CapError::new("EINVAL", "启用 COS 需要选择一个凭据档案"));
+                    }
+                    let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                    let profile = profiles
+                        .get(&profile_id)
+                        .ok_or_else(|| CapError::new("EINVAL", "凭据档案不存在"))?;
+                    if !profile.allowed_apps.is_empty() {
+                        return Err(CapError::new(
+                            "EINVAL",
+                            "壳备份必须使用独立的 COS 凭据档案（不能授权给任何 App）；请新建专用档案",
+                        ));
+                    }
+                    if !cos::valid_bucket(&bucket) {
+                        return Err(CapError::new("EINVAL", "启用 COS 需要填写合法的桶名"));
+                    }
+                    if !cos::valid_region(&region) {
+                        return Err(CapError::new("EINVAL", "启用 COS 需要填写合法的地域"));
+                    }
+                }
+                let cfg = cos::Config {
+                    enabled,
+                    profile_id,
+                    bucket,
+                    region,
+                };
+                if cfg.enabled {
+                    self.ensure_backup_isolation_from_cfg(&cfg)?;
+                }
+                cos::ConfigStore::new(&self.core.data_root.root)
+                    .save(&cfg)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                self.core.audit.record(
+                    "cos.config",
+                    None,
+                    json!({ "enabled": cfg.enabled, "profile": cfg.profile_id, "bucket": cfg.bucket, "region": cfg.region }),
+                );
+                Ok(json!({ "ok": true, "config": cfg }))
+            }
+            "cos.list_buckets" => {
+                let profile_id = str_arg(args, "profile_id")?;
+                let region = args
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !cos::valid_region(&region) {
+                    return Err(CapError::new("EINVAL", "先填写合法的地域再列桶"));
+                }
+                let profile = secrets::Profiles::new(&self.core.data_root.root)
+                    .get(&profile_id)
+                    .ok_or_else(|| CapError::new("EINVAL", "凭据档案不存在"))?;
+                let (access_key, secret_key) = match profile.read_values() {
+                    Ok(v) => {
+                        self.core.audit.record(
+                            "secret.read",
+                            None,
+                            json!({ "profile": profile_id, "caller": "cos.list_buckets", "ok": true }),
+                        );
+                        v
+                    }
+                    Err(e) => {
+                        self.core.audit.record(
+                            "secret.read",
+                            None,
+                            json!({ "profile": profile_id, "caller": "cos.list_buckets", "ok": false }),
+                        );
+                        return Err(CapError::new("EIO", e));
+                    }
+                };
+                let creds = cos::Creds {
+                    access_key,
+                    secret_key,
+                };
+                let buckets = cos::Client::new()
+                    .list_buckets(&creds, &region)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                Ok(json!({ "buckets": buckets }))
+            }
+            "storage.bindings.save" => {
+                let app_id = str_arg(args, "app_id")?;
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let profile_id = args
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let bucket = args
+                    .get("bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let region = args
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                let profile = profiles
+                    .get(&profile_id)
+                    .ok_or_else(|| CapError::new("EINVAL", "凭据档案不存在"))?;
+                if !profile.allows(&app_id) {
+                    return Err(CapError::new("EPERM", "该凭据档案没有授权给这个应用"));
+                }
+                if !cos::valid_bucket(&bucket) || !cos::valid_region(&region) {
+                    return Err(CapError::new("EINVAL", "桶名或地域不合法"));
+                }
+                let b = model::StorageBinding {
+                    app_id: app_id.clone(),
+                    profile_id,
+                    bucket,
+                    region,
+                    enabled,
+                    updated_at: util::now_ms(),
+                };
+                self.core.db.upsert_storage_binding(&b).map_err(ioe)?;
+                self.core.audit.record(
+                    "storage.bind",
+                    Some(&app_id),
+                    json!({ "profile": b.profile_id, "bucket": b.bucket, "region": b.region, "enabled": b.enabled }),
+                );
+                Ok(json!({ "ok": true, "binding": b }))
+            }
+            "storage.bindings.remove" => {
+                let app_id = str_arg(args, "app_id")?;
+                let removed = self.core.db.delete_storage_binding(&app_id).map_err(ioe)?;
+                self.core.audit.record(
+                    "storage.bind.remove",
+                    Some(&app_id),
+                    json!({ "removed": removed }),
+                );
+                Ok(json!({ "ok": true, "removed": removed }))
+            }
+            "backup.create" => {
+                let (cfg, creds) = self.cos_shell_ctx("backup.create")?;
+                let result =
+                    backup::create(&self.core, &cos::Client::new(), &creds, &cfg, "manual")
+                        .map_err(|e| CapError::new("EIO", e))?;
+                self.core.audit.record(
+                    "backup.create",
+                    None,
+                    json!({ "id": result.get("id"), "files": result.get("files") }),
+                );
+                Ok(result)
+            }
+            "backup.list" => {
+                let (cfg, creds) = self.cos_shell_ctx("backup.list")?;
+                let mut v = backup::list(&cos::Client::new(), &creds, &cfg)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                if let Some(obj) = v.as_object_mut() {
+                    let pending = self
+                        .core
+                        .db
+                        .get_meta(backup::META_PENDING_SYNC)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                    let err = self
+                        .core
+                        .db
+                        .get_meta(backup::META_SYNC_ERROR)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty());
+                    obj.insert("pendingSync".into(), pending.unwrap_or(Value::Null));
+                    obj.insert("syncError".into(), json!(err));
+                }
+                Ok(v)
+            }
+            "backup.delete" => {
+                let id = str_arg(args, "id")?;
+                if !backup::valid_backup_id(&id) {
+                    return Err(CapError::new("EINVAL", "备份 id 不合法"));
+                }
+                let (cfg, creds) = self.cos_shell_ctx("backup.delete")?;
+                let result = backup::delete(&cos::Client::new(), &creds, &cfg, &id)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                // 只清理“当前最后一份 auto”的去重依据；删旧快照不应让下一轮重复上传。
+                // 同时清 last_auto_at，下一次调度无需等满间隔即可重建。
+                if id.ends_with("-auto") {
+                    let last_id = self
+                        .core
+                        .db
+                        .get_meta(backup::META_LAST_AUTO_ID)
+                        .ok()
+                        .flatten();
+                    if last_id.as_deref() == Some(id.as_str()) {
+                        let _ = self.core.db.delete_meta(backup::META_LAST_AUTO_ID);
+                        let _ = self.core.db.delete_meta(backup::META_LAST_AUTO_HASH);
+                        let _ = self.core.db.delete_meta(backup::META_LAST_AUTO_AT);
+                    }
+                }
+                self.core
+                    .audit
+                    .record("backup.delete", None, json!({ "id": id }));
+                Ok(result)
+            }
+            "backup.sync.ack" => {
+                let id = str_arg(args, "id")?;
+                backup::ack_pending_sync(&self.core, &id).map_err(|e| CapError::new("EIO", e))?;
+                self.core
+                    .audit
+                    .record("backup.sync.ack", None, json!({ "id": id }));
+                Ok(json!({ "ok": true }))
+            }
+            "backup.settings.save" => {
+                let mut shell = crate::paths::load_config();
+                let mut prefs = shell.backup;
+                if let Some(v) = args.get("auto").and_then(|v| v.as_bool()) {
+                    prefs.auto = v;
+                }
+                if let Some(v) = args.get("interval_hours").and_then(|v| v.as_u64()) {
+                    prefs.interval_hours = v.min(u32::MAX as u64) as u32;
+                }
+                if let Some(v) = args.get("keep").and_then(|v| v.as_u64()) {
+                    prefs.keep = v.min(u32::MAX as u64) as u32;
+                }
+                if let Some(v) = args.get("sync_auto").and_then(|v| v.as_bool()) {
+                    prefs.sync_auto = v;
+                }
+                let prefs = prefs.sanitized();
+                if prefs.auto || prefs.sync_auto {
+                    let cos_cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+                    if !cos_cfg.is_ready() {
+                        return Err(CapError::new(
+                            "EINVAL",
+                            "开启自动快照/自动同步检查前先配置并启用壳内置 COS",
+                        ));
+                    }
+                    let profile = secrets::Profiles::new(&self.core.data_root.root)
+                        .get(&cos_cfg.profile_id)
+                        .ok_or_else(|| CapError::new("EINVAL", "COS 配置引用的凭据档案不存在"))?;
+                    self.ensure_backup_isolation(&cos_cfg, &profile)?;
+                }
+                shell.backup = prefs;
+                crate::paths::save_config(&shell)
+                    .map_err(|e| CapError::new("EIO", format!("保存自动快照设置失败：{e}")))?;
+                if !prefs.auto {
+                    let _ = self.core.db.delete_meta("backup.last_error");
+                }
+                if !prefs.sync_auto {
+                    let _ = self.core.db.delete_meta(backup::META_PENDING_SYNC);
+                    let _ = self.core.db.delete_meta(backup::META_SYNC_ERROR);
+                }
+                self.core.audit.record(
+                    "backup.settings",
+                    None,
+                    json!({
+                        "auto": prefs.auto,
+                        "intervalHours": prefs.interval_hours,
+                        "keep": prefs.keep,
+                        "syncAuto": prefs.sync_auto,
+                    }),
+                );
+                Ok(json!({ "ok": true, "backup": prefs }))
+            }
+            "backup.preview" => {
+                let id = str_arg(args, "id")?;
+                let (cfg, creds) = self.cos_shell_ctx("backup.preview")?;
+                backup::preview(
+                    &self.core,
+                    &cos::Client::new(),
+                    &creds,
+                    &cfg,
+                    &id,
+                    &self.running_set(),
+                )
+                .map_err(|e| CapError::new("EIO", e))
+            }
+            "backup.restore" => {
+                let id = str_arg(args, "id")?;
+                let acknowledge_privileges = args
+                    .get("acknowledgePrivileges")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let state_hash = args
+                    .get("stateHash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let allow_unsigned = args
+                    .get("allowUnsigned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !backup::valid_backup_id(&id) {
+                    return Err(CapError::new("EINVAL", "备份 id 不合法"));
+                }
+                if state_hash.is_empty() {
+                    return Err(CapError::new("EINVAL", "缺少预览哈希，请先查看备份预览"));
+                }
+                let (cfg, creds) = self.cos_shell_ctx("backup.restore")?;
+                backup::preflight_restore(
+                    &cos::Client::new(),
+                    &creds,
+                    &cfg,
+                    &id,
+                    &self.running_set(),
+                    &state_hash,
+                    acknowledge_privileges,
+                    allow_unsigned,
+                )
+                .map_err(|e| CapError::new("EIO", e))?;
+                // 恢复前先把当前状态打一份快照，失败可回退（设计稿 §7.4）。
+                let safety =
+                    backup::create(&self.core, &cos::Client::new(), &creds, &cfg, "safety")
+                        .map_err(|e| {
+                            CapError::new("EIO", format!("恢复前备份当前状态失败：{e}"))
+                        })?;
+                let safety_id = safety.get("id").cloned().unwrap_or(Value::Null);
+                let mut result = match backup::restore(
+                    &self.core,
+                    &cos::Client::new(),
+                    &creds,
+                    &cfg,
+                    &id,
+                    &self.running_set(),
+                    &state_hash,
+                    acknowledge_privileges,
+                    allow_unsigned,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.core.audit.record(
+                            "backup.restore",
+                            None,
+                            json!({
+                                "id": id,
+                                "safety": safety_id,
+                                "ok": false,
+                                "error": e,
+                            }),
+                        );
+                        return Err(CapError::new(
+                            "EIO",
+                            format!(
+                                "{e}（恢复前快照：{}）",
+                                safety_id.as_str().unwrap_or("unknown")
+                            ),
+                        ));
+                    }
+                };
+                let _ = backup::ack_pending_sync(&self.core, &id);
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("safetySnapshotId".into(), safety_id.clone());
+                }
+                self.panel_pref = crate::paths::load_config().panel.sanitized();
+                self.core.audit.record(
+                    "backup.restore",
+                    None,
+                    json!({
+                        "id": id,
+                        "safety": safety_id,
+                        "permissions": result.get("permissions"),
+                        "configFiles": result.get("configFiles"),
+                    }),
+                );
+                Ok(result)
             }
             // ---------- v0.8：机器级凭据档案（面板「凭据档案」） ----------
             "secrets.list" => {
@@ -2896,6 +3503,116 @@ impl Shell {
 
     /// 定时更新检查（启动后 5 分钟 + 每 24h）：只拉 manifest，不弹窗；
     /// 需要重新审批时由 `apply_update` 打「待确认」标记，面板上给个点。
+    fn run_backup_tick(&mut self) {
+        let prefs = crate::paths::load_config().backup.sanitized();
+        if !prefs.auto {
+            return;
+        }
+        let now = util::now_ms();
+        let last = self
+            .core
+            .db
+            .get_meta(backup::META_LAST_AUTO_AT)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let interval_ms = prefs.interval_hours as i64 * 3600 * 1000;
+        if last > 0 && now.saturating_sub(last) < interval_ms {
+            return;
+        }
+        let cos_cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+        if !cos_cfg.is_ready() {
+            return;
+        }
+        let (cfg, creds) = match self.cos_shell_ctx("backup.auto") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self
+                    .core
+                    .db
+                    .set_meta("backup.last_error", &format!("{now}: {}", e.msg));
+                return;
+            }
+        };
+        match backup::create(&self.core, &cos::Client::new(), &creds, &cfg, "auto") {
+            Ok(v) => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let skipped = v.get("skipped").and_then(|x| x.as_bool()).unwrap_or(false);
+                self.core.audit.record(
+                    "backup.auto",
+                    None,
+                    json!({
+                        "id": if id.is_empty() { Value::Null } else { json!(id) },
+                        "skipped": skipped,
+                        "contentHash": v.get("contentHash"),
+                    }),
+                );
+                let _ = self.core.db.delete_meta("backup.last_error");
+                if let Err(e) = backup::prune_auto(&cos::Client::new(), &creds, &cfg, prefs.keep) {
+                    let _ = self.core.db.set_meta(
+                        "backup.last_error",
+                        &format!("{now}: 清理旧自动快照失败：{e}"),
+                    );
+                }
+                let _ = backup::gc_orphans(&cos::Client::new(), &creds, &cfg);
+            }
+            Err(e) => {
+                let _ = self
+                    .core
+                    .db
+                    .set_meta("backup.last_error", &format!("{now}: {e}"));
+                self.core
+                    .audit
+                    .record("backup.auto", None, json!({ "error": e }));
+            }
+        }
+    }
+
+    /// 定时检查其他设备是否已有更新快照；只写 pending，不覆盖本机。
+    fn run_sync_tick(&mut self) {
+        let prefs = crate::paths::load_config().backup.sanitized();
+        if !prefs.sync_auto {
+            return;
+        }
+        let cos_cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+        if !cos_cfg.is_ready() {
+            return;
+        }
+        let now = util::now_ms();
+        let (cfg, creds) = match self.cos_shell_ctx("backup.sync") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self
+                    .core
+                    .db
+                    .set_meta(backup::META_SYNC_ERROR, &format!("{now}: {}", e.msg));
+                return;
+            }
+        };
+        match backup::sync_check(&self.core, &cos::Client::new(), &creds, &cfg) {
+            Ok(v) => {
+                let _ = self.core.db.delete_meta(backup::META_SYNC_ERROR);
+                if v.get("available").and_then(|x| x.as_bool()) == Some(true) {
+                    self.core.audit.record(
+                        "backup.sync",
+                        None,
+                        json!({ "id": v.get("pending").and_then(|p| p.get("id")) }),
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = self
+                    .core
+                    .db
+                    .set_meta(backup::META_SYNC_ERROR, &format!("{now}: {e}"));
+                self.core
+                    .audit
+                    .record("backup.sync", None, json!({ "error": e }));
+            }
+        }
+    }
+
     fn run_update_tick(&self) {
         let now = util::now_ms();
         for app in self.core.db.list_apps().unwrap_or_default() {
@@ -3390,19 +4107,24 @@ impl Shell {
             "pkg.read" => self.pkg_read(app_id, args).map(Some),
             "pkg.install" => self.pkg_install(app_id, window_key, args, call_id),
             "pkg.catalog" => self.pkg_catalog(app_id, window_key, args, call_id),
+            "storage.info" | "storage.list" | "storage.read" | "storage.write"
+            | "storage.remove" => self.storage_call(app_id, window_key, cap, args, call_id),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
         match &result {
             Ok(Some(v)) => self.core.audit_bridge(app_id, cap, args, &Ok(v.clone())),
             Ok(None) => {
-                let mut detail = json!({ "cap": cap, "ok": true, "pending": true });
-                for key in ["dir", "rel", "slug", "mode", "host", "port", "scheme"] {
-                    if let Some(val) = args.get(key) {
-                        detail[key] = val.clone();
+                // storage.* 的完成回包由 on_storage_done 记审计，这里不重复记 pending。
+                if !cap.starts_with("storage.") {
+                    let mut detail = json!({ "cap": cap, "ok": true, "pending": true });
+                    for key in ["dir", "rel", "slug", "mode", "host", "port", "scheme"] {
+                        if let Some(val) = args.get(key) {
+                            detail[key] = val.clone();
+                        }
                     }
+                    self.core.audit.record("bridge.call", Some(app_id), detail);
                 }
-                self.core.audit.record("bridge.call", Some(app_id), detail);
             }
             Err(e) => self.core.audit_bridge(app_id, cap, args, &Err(e.clone())),
         }
@@ -3665,8 +4387,9 @@ impl Shell {
 
     // ---------- v0.5：manifest 声明的本机服务（下载/校验/声明式启停） ----------
 
-    /// 读该 App manifest 里的服务声明（唯一来源；数据库不另存一份）。
-    fn svc_decls(&self, app_id: &str) -> Result<Vec<manifest::SvcDecl>, CapError> {
+    /// 读「属于该 App」的 service 声明：manifest `x_shell.svc` + 该 App 私有插件包内
+    /// `plugin.json.service`。共享插件的 service 不算入归属口径（面板 / svc_count 用这个）。
+    fn svc_decls_owned(&self, app_id: &str) -> Result<Vec<manifest::SvcDecl>, CapError> {
         let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
         let rec = self
             .core
@@ -3676,13 +4399,67 @@ impl Shell {
             .ok_or_else(|| CapError::new("ENOENT", "应用不存在"))?;
         let mut out = manifest::parse_declarations(&rec.manifest_snapshot, &rec.origin)
             .map_err(|e| CapError::new("EINVAL", format!("manifest 的 x_shell.svc 非法：{e}")))?;
-        // 共享插件自声明的服务（包内程序）：manifest 优先，同 id 不重复
+        for d in self.app_plugin_services(app_id) {
+            if !out.iter().any(|x| x.id == d.id) {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 读「可用于该 App」的 service 声明（App 侧 `svc.*` 用这个）：归属口径 +
+    /// 该 App 能读到的共享插件自声明服务。共享 service 仍按 `(app_id, service_id)`
+    /// 单独批准，这里只负责「能看见 / 能申请」。
+    fn svc_decls(&self, app_id: &str) -> Result<Vec<manifest::SvcDecl>, CapError> {
+        let mut out = self.svc_decls_owned(app_id)?;
+        if self.core.check_perm(app_id, "pkg.read").is_err() {
+            return Ok(out);
+        }
         for d in self.shared_plugin_services() {
             if !out.iter().any(|x| x.id == d.id) {
                 out.push(d);
             }
         }
         Ok(out)
+    }
+
+    /// 扫描 `<app data>/plugins/*/plugin.json` 里声明的本机服务（专有插件带进程）。
+    fn app_plugin_services(&self, app_id: &str) -> Vec<manifest::SvcDecl> {
+        let mut out = Vec::new();
+        let dir = self.core.data_root.app_data_dir(app_id).join("plugins");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let pkg = e.file_name().to_string_lossy().to_string();
+            if !valid_pkg_id(&pkg) || !e.path().is_dir() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path().join("plugin.json")) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if meta.get("id").and_then(|v| v.as_str()) != Some(pkg.as_str()) {
+                continue; // 目录名必须等于 id
+            }
+            let Some(art) = meta
+                .get("service")
+                .and_then(|s| s.get("artifact"))
+                .and_then(|a| a.as_str())
+            else {
+                continue;
+            };
+            let Ok(sha) = svcinstall::file_sha256(&e.path().join(art)) else {
+                continue; // 程序没落位（包不完整）→ 不声明
+            };
+            if let Ok(Some(mut d)) = manifest::parse_plugin_service(&text, &pkg, &sha) {
+                d.artifact_app_private = true;
+                out.push(d);
+            }
+        }
+        out
     }
 
     /// 扫描 `<data_root>/plugins/*/plugin.json` 里声明的本机服务（artifact 为包内 `svc/*.exe`）。
@@ -3703,6 +4480,9 @@ impl Shell {
             let Ok(meta) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
+            if meta.get("id").and_then(|v| v.as_str()) != Some(pkg.as_str()) {
+                continue; // 目录名必须等于 id
+            }
             let Some(art) = meta
                 .get("service")
                 .and_then(|s| s.get("artifact"))
@@ -3717,6 +4497,46 @@ impl Shell {
                 out.push(d);
             }
         }
+        out
+    }
+
+    /// 面板「共享插件」区：只读列出 `<DataRoot>/plugins/*`，不把它们算到任何 App 名下。
+    fn shared_plugin_list(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.core.data_root.plugins_dir()) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let pkg = e.file_name().to_string_lossy().to_string();
+            if !valid_pkg_id(&pkg) || !e.path().is_dir() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path().join("plugin.json")) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if meta.get("id").and_then(|v| v.as_str()) != Some(pkg.as_str()) {
+                continue;
+            }
+            out.push(json!({
+                "id": pkg,
+                "name": meta.get("name").cloned().unwrap_or(Value::Null),
+                "version": meta.get("version").cloned().unwrap_or(Value::Null),
+                "unofficial": meta.get("unofficial").and_then(|v| v.as_bool()).unwrap_or(false),
+                "service_id": meta
+                    .get("service")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|id| id.as_str()),
+            }));
+        }
+        out.sort_by(|a, b| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        });
         out
     }
 
@@ -3742,7 +4562,16 @@ impl Shell {
     fn svc_exe_path(&self, app_id: &str, decl: &manifest::SvcDecl) -> std::path::PathBuf {
         // 随包程序：直接指向共享插件目录里那份（由 `xshell plugin install` 校验落位）
         if let (Some(pkg), Some(path)) = (&decl.artifact_package, &decl.artifact_path) {
-            return self.core.data_root.plugins_dir().join(pkg).join(path);
+            return if decl.artifact_app_private {
+                self.core
+                    .data_root
+                    .app_data_dir(app_id)
+                    .join("plugins")
+                    .join(pkg)
+                    .join(path)
+            } else {
+                self.core.data_root.plugins_dir().join(pkg).join(path)
+            };
         }
         self.core
             .data_root
@@ -3939,7 +4768,11 @@ impl Shell {
                     let line = format!(
                         "{}\n\n位置：{}\nSHA256：{}\n\n插件：{}（{}）\n启动参数：{}\n\n程序来自应用 manifest 的声明；只有你在这里确认后才会运行。{}",
                         if is_package {
-                            "将运行共享插件包内的程序（带本机进程）"
+                            if decl_for_thread.artifact_app_private {
+                                "将运行本应用私有插件包内的程序（带本机进程）"
+                            } else {
+                                "将运行共享插件包内的程序（带本机进程）"
+                            }
                         } else {
                             "将下载并运行专有插件（带本机进程）"
                         },
@@ -4329,6 +5162,208 @@ impl Shell {
             ),
         }
         self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    // ---------- v0.9：壳内置 COS / App 存储 ----------
+
+    fn storage_call(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        cap: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        if cap == "storage.info" {
+            let cos_on = cos::ConfigStore::new(&self.core.data_root.root)
+                .load()
+                .enabled;
+            let binding = self
+                .core
+                .db
+                .get_storage_binding(app_id)
+                .map_err(|e| CapError::new("EIO", e.to_string()))?;
+            let enabled = cos_on && binding.as_ref().is_some_and(|b| b.enabled);
+            return Ok(Some(json!({
+                "enabled": enabled,
+                "prefix": cos::app_prefix(app_id),
+                "maxBytes": cos::MAX_OBJECT_BYTES,
+            })));
+        }
+
+        let cos_cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+        if !cos_cfg.enabled {
+            return Err(CapError::new("EPERM", "壳内置 COS 未启用"));
+        }
+        let binding = self
+            .core
+            .db
+            .get_storage_binding(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+            .filter(|b| b.enabled)
+            .ok_or_else(|| CapError::new("EPERM", "未在壳面板为此应用绑定存储桶"))?;
+        let profile = secrets::Profiles::new(&self.core.data_root.root)
+            .get(&binding.profile_id)
+            .ok_or_else(|| CapError::new("EPERM", "存储绑定引用的凭据档案不存在"))?;
+        if !profile.allows(app_id) {
+            return Err(CapError::new("EPERM", "凭据档案未授权给此应用"));
+        }
+
+        let (op, audit_args) = match cap {
+            "storage.list" => {
+                let prefix = match args.get("prefix").and_then(|v| v.as_str()) {
+                    Some(p) if !p.is_empty() => normalize_storage_prefix(p)?,
+                    _ => String::new(),
+                };
+                (
+                    StorageOp::List {
+                        prefix: prefix.clone(),
+                    },
+                    json!({ "prefix": prefix }),
+                )
+            }
+            "storage.read" => {
+                let key = storage_key_arg(args)?;
+                (StorageOp::Read { key: key.clone() }, json!({ "key": key }))
+            }
+            "storage.write" => {
+                let key = storage_key_arg(args)?;
+                let data = args
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少 data 字符串"))?;
+                if data.len() > cos::MAX_OBJECT_BYTES {
+                    return Err(CapError::new(
+                        "ETOOLARGE",
+                        format!("对象超过 {} MiB 上限", cos::MAX_OBJECT_BYTES / 1024 / 1024),
+                    ));
+                }
+                (
+                    StorageOp::Write {
+                        key: key.clone(),
+                        data: data.to_string(),
+                    },
+                    json!({ "key": key, "bytes": data.len() }),
+                )
+            }
+            "storage.remove" => {
+                let key = storage_key_arg(args)?;
+                (
+                    StorageOp::Remove { key: key.clone() },
+                    json!({ "key": key }),
+                )
+            }
+            other => return Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
+        };
+
+        let proxy = self.proxy.clone();
+        let th_app = app_id.to_string();
+        let th_key = window_key.to_string();
+        let th_call = call_id.to_string();
+        let th_cap = cap.to_string();
+        let th_profile = binding.profile_id.clone();
+        let bucket = binding.bucket.clone();
+        let region = binding.region.clone();
+        let app_prefix = cos::app_prefix(app_id);
+        std::thread::spawn(move || {
+            let result = run_storage_op(&op, &profile, &bucket, &region, &app_prefix);
+            let _ = proxy.send_event(UserEvent::StorageDone {
+                app_id: th_app,
+                window_key: th_key,
+                call_id: th_call,
+                cap: th_cap,
+                profile_id: th_profile,
+                args: audit_args,
+                result: Box::new(result),
+            });
+        });
+        Ok(None)
+    }
+
+    fn on_storage_done(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        cap: &str,
+        profile_id: &str,
+        args: &Value,
+        result: Result<Value, CapError>,
+    ) {
+        self.core.audit.record(
+            "secret.read",
+            Some(app_id),
+            json!({
+                "profile": profile_id,
+                "caller": cap,
+                "ok": result.is_ok(),
+            }),
+        );
+        self.core.audit_bridge(app_id, cap, args, &result);
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    fn ensure_backup_isolation(
+        &self,
+        cfg: &cos::Config,
+        profile: &secrets::Profile,
+    ) -> Result<(), CapError> {
+        let profiles = secrets::Profiles::new(&self.core.data_root.root).load();
+        let bindings = self
+            .core
+            .db
+            .list_storage_bindings()
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        if let Some(msg) = backup_isolation_error(cfg, profile, &profiles, &bindings) {
+            return Err(CapError::new("EPERM", msg));
+        }
+        Ok(())
+    }
+
+    fn ensure_backup_isolation_from_cfg(&self, cfg: &cos::Config) -> Result<(), CapError> {
+        let profile = secrets::Profiles::new(&self.core.data_root.root)
+            .get(&cfg.profile_id)
+            .ok_or_else(|| CapError::new("EPERM", "COS 配置引用的凭据档案不存在"))?;
+        self.ensure_backup_isolation(cfg, &profile)
+    }
+
+    fn cos_shell_ctx(&self, caller: &str) -> Result<(cos::Config, cos::Creds), CapError> {
+        let cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+        if !cfg.is_ready() {
+            return Err(CapError::new(
+                "EPERM",
+                "壳内置 COS 尚未配置（需要启用并填写档案、桶、地域）",
+            ));
+        }
+        let profile = secrets::Profiles::new(&self.core.data_root.root)
+            .get(&cfg.profile_id)
+            .ok_or_else(|| CapError::new("EPERM", "COS 配置引用的凭据档案不存在"))?;
+        self.ensure_backup_isolation(&cfg, &profile)?;
+        let (access_key, secret_key) = match profile.read_values() {
+            Ok(v) => {
+                self.core.audit.record(
+                    "secret.read",
+                    None,
+                    json!({ "profile": cfg.profile_id, "caller": caller, "ok": true }),
+                );
+                v
+            }
+            Err(e) => {
+                self.core.audit.record(
+                    "secret.read",
+                    None,
+                    json!({ "profile": cfg.profile_id, "caller": caller, "ok": false }),
+                );
+                return Err(CapError::new("EIO", e));
+            }
+        };
+        Ok((
+            cfg,
+            cos::Creds {
+                access_key,
+                secret_key,
+            },
+        ))
     }
 
     fn svc_stop(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
@@ -5837,7 +6872,9 @@ impl Shell {
 
         let token = util::new_token();
         let window_key = format!("overlay:{name}");
-        let bootstrap = bridge::app_bootstrap_js(&token, opts.frameless, &window_key);
+        let app_config = app_config_for_bootstrap(&self.core, app_id);
+        let bootstrap =
+            bridge::app_bootstrap_js(&token, opts.frameless, &window_key, app_config.as_ref());
         let ipc_proxy = self.proxy.clone();
         let ipc_app = app_id.to_string();
         let ipc_key = window_key.clone();
@@ -6544,7 +7581,8 @@ impl Shell {
         let token = util::new_token();
         std::fs::create_dir_all(self.core.data_root.app_webview_dir(app_id))?;
         let mut ctx = WebContext::new(Some(self.core.data_root.app_webview_dir(app_id)));
-        let bootstrap = bridge::app_bootstrap_js(&token, frameless, "main");
+        let app_config = app_config_for_bootstrap(&self.core, app_id);
+        let bootstrap = bridge::app_bootstrap_js(&token, frameless, "main", app_config.as_ref());
 
         // 权限处理器读取的授权集合：与运行态共享，撤销 / 授权即时生效。
         let perms = Arc::new(RwLock::new(granted.clone()));
@@ -6839,7 +7877,111 @@ fn is_shell_cap(cap: &str) -> bool {
             | "pkg.read"
             | "pkg.install"
             | "pkg.catalog"
+            | "storage.info"
+            | "storage.list"
+            | "storage.read"
+            | "storage.write"
+            | "storage.remove"
     )
+}
+
+enum StorageOp {
+    List { prefix: String },
+    Read { key: String },
+    Write { key: String, data: String },
+    Remove { key: String },
+}
+
+fn storage_key_arg(args: &Value) -> Result<String, CapError> {
+    let key = args
+        .get("key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| CapError::new("EINVAL", "缺少 key"))?;
+    if !cos::valid_key(key) {
+        return Err(CapError::new("EINVAL", "对象 key 不合法"));
+    }
+    Ok(key.to_string())
+}
+
+fn normalize_storage_prefix(prefix: &str) -> Result<String, CapError> {
+    if prefix.len() > 512
+        || prefix.starts_with('/')
+        || prefix.contains('\\')
+        || prefix.chars().any(|c| c.is_control())
+    {
+        return Err(CapError::new("EINVAL", "prefix 不合法"));
+    }
+    let segs: Vec<&str> = prefix.split('/').collect();
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.is_empty() && i + 1 == segs.len() {
+            continue;
+        }
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(CapError::new("EINVAL", "prefix 不合法"));
+        }
+    }
+    Ok(prefix.to_string())
+}
+
+fn run_storage_op(
+    op: &StorageOp,
+    profile: &secrets::Profile,
+    bucket: &str,
+    region: &str,
+    app_prefix: &str,
+) -> Result<Value, CapError> {
+    let (access_key, secret_key) = profile
+        .read_values()
+        .map_err(|e| CapError::new("EIO", format!("读取凭据档案失败：{e}")))?;
+    let creds = cos::Creds {
+        access_key,
+        secret_key,
+    };
+    let client = cos::Client::new();
+    let eio = |e: String| CapError::new("EIO", e);
+    match op {
+        StorageOp::List { prefix } => {
+            let full = format!("{app_prefix}{prefix}");
+            let objs = client
+                .list_objects(&creds, bucket, region, &full)
+                .map_err(eio)?;
+            let items: Vec<Value> = objs
+                .into_iter()
+                .map(|o| {
+                    let key = o.key.strip_prefix(app_prefix).unwrap_or(&o.key).to_string();
+                    json!({ "key": key, "size": o.size, "lastModified": o.last_modified })
+                })
+                .collect();
+            Ok(json!({ "objects": items }))
+        }
+        StorageOp::Read { key } => {
+            let full = format!("{app_prefix}{key}");
+            let got = client
+                .get_object(&creds, bucket, region, &full)
+                .map_err(eio)?;
+            let Some(bytes) = got else {
+                return Err(CapError::new("ENOENT", "对象不存在"));
+            };
+            let len = bytes.len();
+            let text = String::from_utf8(bytes)
+                .map_err(|_| CapError::new("EINVAL", "对象不是 UTF-8 文本"))?;
+            Ok(json!({ "key": key, "data": text, "size": len }))
+        }
+        StorageOp::Write { key, data } => {
+            let full = format!("{app_prefix}{key}");
+            client
+                .put_object(&creds, bucket, region, &full, data.as_bytes())
+                .map_err(eio)?;
+            Ok(json!({ "ok": true, "key": key, "size": data.len() }))
+        }
+        StorageOp::Remove { key } => {
+            let full = format!("{app_prefix}{key}");
+            client
+                .delete_object(&creds, bucket, region, &full)
+                .map_err(eio)?;
+            Ok(json!({ "ok": true, "key": key }))
+        }
+    }
 }
 
 fn map_hotkey_err(e: hotkey::HotkeyError) -> CapError {
@@ -7166,6 +8308,40 @@ fn scale_factor_at(elwt: &EventLoopWindowTarget<UserEvent>, x: i32, y: i32) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_isolation_rejects_shared_target_and_bucket() {
+        let cfg = cos::Config {
+            enabled: true,
+            profile_id: "backup".into(),
+            bucket: "backup-bucket".into(),
+            region: "ap-guangzhou".into(),
+        };
+        let backup = secrets::Profile {
+            id: "backup".into(),
+            access_target: "backup-target".into(),
+            ..Default::default()
+        };
+        let app_profile = secrets::Profile {
+            id: "app-profile".into(),
+            access_target: "backup-target".into(),
+            allowed_apps: vec!["app-1".into()],
+            ..Default::default()
+        };
+        assert!(
+            backup_isolation_error(&cfg, &backup, &[backup.clone(), app_profile], &[]).is_some()
+        );
+        let bindings = vec![model::StorageBinding {
+            app_id: "app-1".into(),
+            profile_id: "app-profile".into(),
+            bucket: "backup-bucket".into(),
+            region: "ap-guangzhou".into(),
+            enabled: true,
+            updated_at: 0,
+        }];
+        assert!(backup_isolation_error(&cfg, &backup, &[backup.clone()], &bindings).is_some());
+        assert!(backup_isolation_error(&cfg, &backup, &[backup.clone()], &[]).is_none());
+    }
 
     #[test]
     fn net_caps_route_to_the_shell_not_the_generic_capability_layer() {

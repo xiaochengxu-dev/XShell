@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "XShell App Config v1",
+  "description": "每个 App 的固定配置文件：<DataRoot>/apps/<app_id>/data/config.json",
+  "type": "object",
+  "required": ["schemaVersion", "theme"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "theme": {
+      "type": "object",
+      "required": ["mode", "skin", "customAccent", "density", "motion"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": ["dark", "light", "system"]
+        },
+        "skin": {
+          "enum": ["amber", "jade", "azure", "violet", "crimson", "slate", "custom"]
+        },
+        "customAccent": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^#[0-9A-Fa-f]{6}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "density": {
+          "enum": ["compact", "default", "comfortable"]
+        },
+        "motion": {
+          "enum": ["full", "subtle", "reduced", "none"]
+        }
+      }
+    },
+    "plugins": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["enabled"],
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "config": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "app": {
+      "type": "object"
+    }
+  }
+}

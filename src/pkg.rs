@@ -116,7 +116,7 @@ fn check_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
         && id
@@ -368,6 +368,23 @@ pub fn install(
         }
     }
 
+    // 持久化安装记录：给备份/恢复提示用，不参与包签名校验。
+    // 写进 stage 后再 rename，避免“插件已装但记录丢失”的半状态。
+    let signed = v.signed_key.is_some();
+    let record = serde_json::json!({
+        "id": id,
+        "version": v.lock.version,
+        "scope": scope,
+        "keyId": v.signed_key,
+        "signed": signed,
+        "dev": dev,
+        "source": if dev { "dev" } else { "package" },
+        "installedAt": crate::util::now_ms(),
+    });
+    let record_text =
+        serde_json::to_vec_pretty(&record).map_err(|e| format!("序列化安装记录失败：{e}"))?;
+    fs::write(stage_root.join(".xshell-install.json"), record_text)
+        .map_err(|e| format!("写入安装记录失败：{e}"))?;
     if dest.exists() {
         let prev = data_root.join("plugins").join(".prev").join(&id);
         if let Some(p) = prev.parent() {

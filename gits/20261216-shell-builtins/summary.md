@@ -1,0 +1,61 @@
+# v0.9：壳内置插件（凭据 / COS）与插件归属整理
+
+## 做了什么
+
+- 插件归属拆成 **壳内置 / 共享插件 / 专有插件** 三条线；共享插件自声明的 service 不再被
+  写进每个 App 的 `svc_count` / 面板归属，面板单独显示「共享插件」。
+- 专有插件支持包内 `service`：扫描 `<AppData>/plugins/<id>/plugin.json`，只挂到该 App；
+  为把 `gomusicdl` 引擎迁出共享目录做准备。
+- 壳内置插件清单 + 面板「壳内置」区：`credentials`（凭据管理）、`cos`（腾讯云 COS）。
+- COS：`src/cos.rs`（SigV4、ListBuckets/ListObjectsV2/GetObject/PutObject/DeleteObject）；
+  壳自己的备份配置 + 每 App 绑定；App `storage.info/list/read/write/remove`（bridge 0.6）。
+- 壳状态备份 / 恢复：`src/backup.rs`；元数据 + App 固定 `config.json`（密码 / 密钥字段剥离后再上传），
+  恢复时与本地 JSON 合并、保留本地凭据值，并可为缺失 App 预置配置；恢复前自动建当前快照、预览、
+  拒绝写运行中 App 的配置。
+- 新增 **App 配置规范 v1**（`docs/应用配置规范.md`）：固定文件、XUI 主题映射（颜色 / 白天黑夜 /
+  皮肤 / 密度 / 动效）、插件配置信封；模板与 Schema 在 `assets/`。
+- 新增 **应用数据、插件与备份同步方案 v1**（`docs/应用数据与插件备份同步方案.md`），已做两份
+  独立审查并修订；M1 记录壳内置 COS 配置（只记录不自动恢复），旧 state 兼容，敏感字段按分词规则加固。
+- M2a：恢复预览列出权限/网络/凭据引用/档案/存储绑定/服务批准，需用户确认；服务批准不再自动恢复；
+  凭据引用与存储绑定校验档案与授权；本地可读插件清单按 `secret` / `password` 过滤字段；
+  `stateHash` 绑定预览/恢复；新增档案不恢复 allowed_apps；恢复后复核 1 MiB 上限。
+- M2b：壳备份 COS 档案必须独立（`allowed_apps=[]`）；`state.sig` HMAC 来源签名；自动快照
+  （`kind/device_id/content_hash`、默认关、去重、按设备保留 auto、删除/GC、失败清理）；
+  `backup.delete`、自动设置与上次错误面板入口；`sync_auto` 自动检查其他设备较新快照
+  （验签后只写 pending，面板提示，不自动覆盖）。
+- M3 壳侧：主窗/浮层注入 `window.__XSHELL__.config`；页面级凭据固定 `secrets.json`；恢复预览列出
+  壳已知的缺失插件 / 版本差异；新增 `plugin.report` 让 App 上报 L1 插件清单；包安装写
+  `.xshell-install.json`；`plugin-data/<id>/backup.json` 插件数据协议与恢复。App 侧：
+  音匣/墨匣/云匣页面配置迁到 `config.json`，音匣/墨匣页面凭据进 `secrets.json`，音匣
+  `ctx.storage` 镜像到 `plugin-data/<id>/`；云匣服务配置 `xdrive/config.json` 仍归插件。
+- DB schema 6 → 7（`storage_bindings`）；版本 0.8.5 → 0.9.0；build 出本地 0.9.0。
+
+## 关键取舍
+
+- 应用内选桶 / `storage.options` / `storage.bind` 留到后续；v0.9 由壳面板维护每 App 绑定。
+- 备份不含凭据值、未声明的 App 私有数据、目录授权；声明 `backup.data` 的插件数据可按
+  manual/auto 进入；凭据档案元数据（不含值）进备份。
+- 恢复不自动安装缺失 App，但会把其配置预置到数据目录；权限/网络/凭据引用由面板确认后恢复；
+  服务批准不再自动恢复，需重新确认；恢复是叠加式。
+- App 配置固定为 `<AppData>/config.json`；壳不按文件名扫描、不依赖 manifest 声明。音匣 / 墨匣 /
+  云匣页面配置已迁移；含页面级凭据的应用把凭据放同目录 `secrets.json`，不进壳备份。
+- 本机 `gomusicdl` 数据迁移没有在运行的 0.8.5 上直接做（避免打断当前进程）；等新壳接管后
+  迁到 app scope。因为 spec hash 含 exe 路径，需要用户在音匣里重新确认一次插件参数。
+
+## 验证
+
+- `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
+- `cargo test --locked --all-targets`：262 passed（example 6 passed）。
+- `cargo build --release --locked`：0.9.0（bridge 0.6）；`tools/check-exe.ps1` 0 失败。
+- 根仓 `doc-check --strict` / `terms-check`：通过；面板内嵌 JS `node --check`：通过。
+- 音匣/墨匣/云匣迁移检查：各自语法、门禁、单测通过（音匣 plugin L1 / UI / store；墨匣
+  `npm test` + `npm run test:store`；云匣 `check-web` + Go 测试）。
+- 面板用 mock host 渲染了插件页与 COS 页；**未做真机 COS 联调**。
+
+## 还没做
+
+- 本机 `gomusicdl` 实际迁移；`private-plugins` 带引擎 app scope 安装脚本。
+- 墨匣 / 云匣接入 `storage`；应用内选桶。
+- 真实 COS 读写验证；L1 插件签名上报；自动覆盖 / 冲突合并与每 App 自动快照开关。
+
+真源与完整实现记录见 `docs/xshell-v0.9-壳内置插件与云存储.md`。

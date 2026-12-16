@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "theme": {
+    "mode": "dark",
+    "skin": "amber",
+    "customAccent": null,
+    "density": "default",
+    "motion": "full"
+  },
+  "plugins": {},
+  "app": {}
+}

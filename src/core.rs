@@ -710,6 +710,8 @@ impl Core {
         // 目录申请是写操作，单独处理（§5.3 申请型目录）
         let result = if cap == "fs.dir.request" {
             self.dir_request(app_id, args)
+        } else if cap == "plugin.report" {
+            self.report_plugin_inventory(app_id, args)
         } else {
             let eio = |e: anyhow::Error| CapError::new("EIO", e.to_string());
             let grants = self.db.list_dir_grants(app_id).map_err(eio)?;
@@ -746,6 +748,46 @@ impl Core {
 
         self.audit_bridge(app_id, cap, args, &result);
         result
+    }
+
+    /// App 报告的 L1（随 App 发版）插件清单；只保存 id/版本，用于备份恢复的缺失插件提示。
+    fn report_plugin_inventory(&self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let items = args
+            .get("plugins")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CapError::new("EINVAL", "缺少 plugins 数组"))?;
+        if items.len() > 64 {
+            return Err(CapError::new("ETOOLARGE", "L1 插件清单最多 64 项"));
+        }
+        let mut out: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CapError::new("EINVAL", "插件清单项缺少 id"))?;
+            if !crate::pkg::valid_id(id) {
+                return Err(CapError::new("EINVAL", format!("插件 id 不合法: {id}")));
+            }
+            if !seen.insert(id.to_string()) {
+                return Err(CapError::new("EINVAL", format!("插件 id 重复: {id}")));
+            }
+            let version = item
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if version.len() > 64 {
+                return Err(CapError::new("EINVAL", "插件版本号过长"));
+            }
+            out.push(json!({ "id": id, "version": version }));
+        }
+        let raw = serde_json::to_string(&out).map_err(|e| CapError::new("EIO", e.to_string()))?;
+        self.db
+            .set_meta(&format!("plugin.inventory.{app_id}"), &raw)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        Ok(json!({ "count": out.len() }))
     }
 
     /// §7.3-4：目标能力 ∈ granted_perms（**每次现查**授权表，撤销实时生效）。
@@ -1658,5 +1700,42 @@ mod tests {
         let views = env.core.list_views(&HashSet::new()).unwrap();
         let other = views.iter().find(|v| v.app_id == "app-2").unwrap();
         assert_eq!(other.label, "完整名字");
+    }
+
+    #[test]
+    fn plugin_report_persists_l1_inventory_and_validates() {
+        let env = Env::new();
+        let r = env
+            .core
+            .report_plugin_inventory(
+                "app-1",
+                &json!({
+                    "plugins": [
+                        { "id": "subsonic", "version": "1.0.0" },
+                        { "id": "itunes" }
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["count"], 2);
+        let raw = env
+            .core
+            .db
+            .get_meta("plugin.inventory.app-1")
+            .unwrap()
+            .unwrap();
+        let items: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(items[0]["id"], "subsonic");
+        assert_eq!(items[1]["id"], "itunes");
+        assert!(
+            env.core
+                .report_plugin_inventory("app-1", &json!({"plugins": [{"id": "Bad Id"}]}))
+                .is_err()
+        );
+        assert!(
+            env.core
+                .report_plugin_inventory("app-1", &json!({"plugins": [{"id": "x"}, {"id": "x"}]}))
+                .is_err()
+        );
     }
 }

@@ -16,11 +16,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::model::{
     AppRecord, DirGrant, DownloadRecord, HotkeyBinding, MediaHandle, NetHost, NetType, OverlayPref,
-    WindowPref,
+    StorageBinding, WindowPref,
 };
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 pub struct Db {
     conn: Connection,
@@ -231,6 +231,17 @@ impl Db {
                 profile_id TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (app_id, purpose),
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+
+            -- v7 新增：壳内置 COS 给每个 App 的存储绑定（只存档案 id / 桶 / 地域）
+            CREATE TABLE IF NOT EXISTS storage_bindings (
+                app_id     TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                bucket     TEXT NOT NULL,
+                region     TEXT NOT NULL,
+                enabled    INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
                 FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
             );
             "#,
@@ -934,6 +945,189 @@ impl Db {
         }
         Ok(out)
     }
+
+    // ---------- storage_bindings（v7）：壳内置 COS 的 App 绑定 ----------
+
+    pub fn upsert_storage_binding(&self, b: &StorageBinding) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO storage_bindings (app_id, profile_id, bucket, region, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(app_id) DO UPDATE SET profile_id = excluded.profile_id,
+                 bucket = excluded.bucket, region = excluded.region,
+                 enabled = excluded.enabled, updated_at = excluded.updated_at",
+            params![
+                b.app_id,
+                b.profile_id,
+                b.bucket,
+                b.region,
+                i64::from(b.enabled),
+                b.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_storage_binding(&self, app_id: &str) -> Result<Option<StorageBinding>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT app_id, profile_id, bucket, region, enabled, updated_at
+                 FROM storage_bindings WHERE app_id = ?1",
+                params![app_id],
+                |r| {
+                    Ok(StorageBinding {
+                        app_id: r.get(0)?,
+                        profile_id: r.get(1)?,
+                        bucket: r.get(2)?,
+                        region: r.get(3)?,
+                        enabled: r.get::<_, i64>(4)? != 0,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_storage_bindings(&self) -> Result<Vec<StorageBinding>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, profile_id, bucket, region, enabled, updated_at
+             FROM storage_bindings ORDER BY app_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(StorageBinding {
+                app_id: r.get(0)?,
+                profile_id: r.get(1)?,
+                bucket: r.get(2)?,
+                region: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_storage_binding(&self, app_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM storage_bindings WHERE app_id = ?1",
+            params![app_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ---------- v0.9 备份导出：全表元数据（不含凭据值 / 目录授权 / 下载 / 审计） ----------
+
+    pub fn list_all_grants(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT app_id, perm FROM perm_grants ORDER BY app_id, perm")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_window_prefs(&self) -> Result<Vec<WindowPref>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, width, height, x, y, topmost, frameless FROM window_prefs ORDER BY app_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WindowPref {
+                app_id: r.get(0)?,
+                width: r.get(1)?,
+                height: r.get(2)?,
+                x: r.get(3)?,
+                y: r.get(4)?,
+                topmost: r.get::<_, i64>(5)? != 0,
+                frameless: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_overlay_prefs(&self) -> Result<Vec<OverlayPref>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, name, x, y, width, height, topmost, click_through, visible
+             FROM overlay_prefs ORDER BY app_id, name",
+        )?;
+        let rows = stmt.query_map([], row_to_overlay)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_net_hosts(&self) -> Result<Vec<NetHost>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, host, port, scheme, approved_at FROM net_hosts
+             ORDER BY app_id, host, port, scheme",
+        )?;
+        let rows = stmt.query_map([], row_to_net_host)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_net_types(&self) -> Result<Vec<NetType>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT app_id, kind, approved_at FROM net_types ORDER BY app_id, kind")?;
+        let rows = stmt.query_map([], row_to_net_type)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_svc_secrets(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, purpose, profile_id FROM svc_secrets ORDER BY app_id, purpose",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_svc_approvals(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, service_id, spec_hash FROM svc_approvals ORDER BY app_id, service_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     // ---------- 通用 KV（meta 表）：更新检查节流 / 待确认标记 ----------
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -1881,6 +2075,30 @@ mod tests {
         assert_eq!((back.x, back.y), (Some(10), Some(20)));
         assert!(back.topmost);
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn storage_bindings_roundtrip_and_cascade() {
+        let path = temp_db("storage-binding");
+        let db = Db::open(&path).unwrap();
+        db.insert_app(&sample_app("a1")).unwrap();
+        let binding = StorageBinding {
+            app_id: "a1".into(),
+            profile_id: "cos-main".into(),
+            bucket: "bucket-1".into(),
+            region: "ap-guangzhou".into(),
+            enabled: true,
+            updated_at: 1,
+        };
+        db.upsert_storage_binding(&binding).unwrap();
+        assert_eq!(db.get_storage_binding("a1").unwrap(), Some(binding.clone()));
+        assert_eq!(db.list_storage_bindings().unwrap(), vec![binding]);
+
+        db.delete_app("a1").unwrap();
+        assert!(db.get_storage_binding("a1").unwrap().is_none());
+        assert!(db.list_storage_bindings().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

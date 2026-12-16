@@ -13,7 +13,16 @@ use crate::capability::CapError;
 /// 注入到 App 窗口的桥引导脚本（携带本次窗口的 `session_token`）。
 ///
 /// `token` 会以字符串字面量嵌入；调用方保证其为高熵随机串（无引号/反斜杠等）。
-pub fn app_bootstrap_js(token: &str, frameless: bool, window_id: &str) -> String {
+pub fn app_bootstrap_js(
+    token: &str,
+    frameless: bool,
+    window_id: &str,
+    config: Option<&Value>,
+) -> String {
+    let config_expr = config
+        .and_then(|c| serde_json::to_string(c).ok())
+        .map(|json| format!("JSON.parse({})", js_str_lit(&json)))
+        .unwrap_or_else(|| "null".into());
     format!(
         r#"(function () {{
   // WebView2 会把初始化脚本注入所有子框架（含跨源 iframe）；桥只应存在主框架（§8.1）。
@@ -21,6 +30,8 @@ pub fn app_bootstrap_js(token: &str, frameless: bool, window_id: &str) -> String
   try {{ if (window.top !== window.self) {{ return; }} }} catch (e) {{ return; }}
   if (window.__XSHELL__) {{ return; }}
   var TOKEN = {token_lit};
+  // App 固定配置（<AppData>/config.json）：文档开始时同步注入，App 可直接读。
+  var CONFIG = {config_expr};
   var seq = 0;
   var pending = Object.create(null);
   function deliver(id, ok, data, code, msg) {{
@@ -37,6 +48,7 @@ pub fn app_bootstrap_js(token: &str, frameless: bool, window_id: &str) -> String
   var api = {{
     version: {version_lit},
     platform: 'windows',
+    config: CONFIG,
     chrome: {{ frameless: {frameless_lit}, window_id: {window_lit}, controls: ['minimize', 'toggle_maximize', 'close', 'start_drag', 'start_resize'] }},
     call: function (cap, args) {{
       return new Promise(function (resolve, reject) {{
@@ -208,4 +220,29 @@ pub fn shell_result_js(id: &str, r: &Result<Value, CapError>) -> String {
 /// 把 Rust 字符串转成 JS 字符串字面量（复用 JSON 转义，JSON 是 JS 的子集）。
 fn js_str_lit(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bootstrap_injects_app_config() {
+        let js = app_bootstrap_js(
+            "token-123",
+            false,
+            "main",
+            Some(&json!({ "schemaVersion": 1, "app": { "x": 1 } })),
+        );
+        assert!(js.contains("var CONFIG = JSON.parse("));
+        assert!(js.contains("config: CONFIG"));
+        assert!(js.contains("schemaVersion"));
+    }
+
+    #[test]
+    fn bootstrap_uses_null_without_config() {
+        let js = app_bootstrap_js("token-123", false, "main", None);
+        assert!(js.contains("var CONFIG = null;"));
+    }
 }

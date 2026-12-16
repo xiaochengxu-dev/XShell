@@ -19,6 +19,41 @@ pub struct ShellConfig {
     /// 旧版本配置里没有该字段，按「未开启」处理。
     #[serde(default)]
     pub autostart: bool,
+    /// 自动快照设置；不进入备份/恢复（换机后保持关闭，需重新开启）。
+    #[serde(default)]
+    pub backup: BackupPref,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupPref {
+    /// 是否开启自动快照。默认关闭。
+    pub auto: bool,
+    /// 自动快照间隔，单位小时；保存时收敛到 1..168。
+    pub interval_hours: u32,
+    /// 仅保留最近 N 份自动快照；手动/安全快照不自动删。
+    pub keep: u32,
+    /// 是否定时检查其他设备的新快照；只提示，不自动覆盖本机。
+    pub sync_auto: bool,
+}
+
+impl Default for BackupPref {
+    fn default() -> Self {
+        Self {
+            auto: false,
+            interval_hours: 24,
+            keep: 10,
+            sync_auto: false,
+        }
+    }
+}
+
+impl BackupPref {
+    pub fn sanitized(mut self) -> Self {
+        self.interval_hours = self.interval_hours.clamp(1, 168);
+        self.keep = self.keep.clamp(1, 100);
+        self
+    }
 }
 
 /// 面板主题偏好。
@@ -231,6 +266,10 @@ mod tests {
         assert_eq!(cfg.panel.theme, ThemePref::Auto);
         // 引入开机自启之前的配置：默认不开启，不能因为加了字段就给自己写注册表。
         assert!(!cfg.autostart);
+        // 自动快照默认关闭；旧配置没有该节时也一样。
+        assert!(!cfg.backup.auto);
+        assert_eq!(cfg.backup.interval_hours, 24);
+        assert_eq!(cfg.backup.keep, 10);
     }
 
     #[test]
@@ -239,6 +278,7 @@ mod tests {
             data_root: None,
             panel: PanelPref::default(),
             autostart: true,
+            backup: BackupPref::default(),
         };
         let s = serde_json::to_string(&cfg).unwrap();
         let back: ShellConfig = serde_json::from_str(&s).unwrap();
@@ -273,5 +313,20 @@ mod tests {
             assert_eq!(ThemePref::parse(t.as_str()), Some(t));
         }
         assert_eq!(ThemePref::parse("sepia"), None);
+    }
+
+    #[test]
+    fn backup_pref_is_sanitized() {
+        let p = BackupPref {
+            auto: true,
+            interval_hours: 0,
+            keep: 999,
+            sync_auto: true,
+        }
+        .sanitized();
+        assert!(p.auto);
+        assert!(p.sync_auto);
+        assert_eq!(p.interval_hours, 1);
+        assert_eq!(p.keep, 100);
     }
 }
