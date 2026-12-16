@@ -146,6 +146,11 @@ pub const CAPS: &[CapDescriptor] = &[
         perm: Some("fs.own"),
     },
     CapDescriptor {
+        name: "media.openUrl",
+        since: "0.7",
+        perm: Some("net.fetch"),
+    },
+    CapDescriptor {
         name: "media.close",
         since: "0.2",
         perm: Some("fs.own"),

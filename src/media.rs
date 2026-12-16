@@ -7,8 +7,10 @@
 //! - 每次请求都复查：句柄存在 → 未过期 → app 一致 → grant 仍有效 → 文件仍存在。
 //! - Range 语义按 RFC 9110：206 / `Content-Range` / 416，以及 `HEAD` 与 `OPTIONS`。
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -27,6 +29,7 @@ pub const MEDIA_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 pub const MAX_MEDIA_PER_APP: i64 = 64;
 /// 无 Range 的全量响应上限（64MB），超过要求用 Range 分段。
 const MAX_FULL_BODY: u64 = 64 * 1024 * 1024;
+const MAX_REMOTE_BODY: u64 = 256 * 1024 * 1024;
 /// 协议名（页面侧真实主机名是 `music.localhost`）。
 pub const PROTOCOL: &str = "music";
 
@@ -37,6 +40,79 @@ pub struct MediaCtx {
     pub origin: String,
     pub db_path: PathBuf,
     pub data_root: PathBuf,
+}
+
+/// 远程媒体句柄：URL 已在壳内完成凭据替换，只存在内存；不写日志、不写 DB。
+struct RemoteMedia {
+    app_id: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    mime: String,
+    created_at: i64,
+    expires_at: i64,
+}
+
+static REMOTE_MEDIA: OnceLock<Mutex<HashMap<String, RemoteMedia>>> = OnceLock::new();
+
+fn remote_map() -> &'static Mutex<HashMap<String, RemoteMedia>> {
+    REMOTE_MEDIA.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remote_sweep(map: &mut HashMap<String, RemoteMedia>, now: i64) {
+    map.retain(|_, m| m.expires_at > now);
+}
+
+/// 登记一个已在壳内完成凭据替换的远程媒体 URL。返回 media_id 与过期时间。
+pub fn open_remote(
+    app_id: &str,
+    url: String,
+    headers: Vec<(String, String)>,
+    mime: String,
+) -> (String, i64) {
+    let now = now_ms();
+    let media_id = new_token();
+    let expires_at = now + MEDIA_TTL_MS;
+    let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
+    remote_sweep(&mut map, now);
+    let mut mine: Vec<(String, i64)> = map
+        .iter()
+        .filter(|(_, m)| m.app_id == app_id)
+        .map(|(id, m)| (id.clone(), m.created_at))
+        .collect();
+    if mine.len() >= MAX_MEDIA_PER_APP as usize {
+        mine.sort_by_key(|(_, created)| *created);
+        if let Some((id, _)) = mine.first() {
+            map.remove(id);
+        }
+    }
+    map.insert(
+        media_id.clone(),
+        RemoteMedia {
+            app_id: app_id.to_string(),
+            url,
+            headers,
+            mime,
+            created_at: now,
+            expires_at,
+        },
+    );
+    (media_id, expires_at)
+}
+
+fn remote_remove(app_id: &str, media_id: &str) -> bool {
+    let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(media_id).is_some_and(|m| m.app_id == app_id) {
+        map.remove(media_id);
+        true
+    } else {
+        false
+    }
+}
+
+/// App 关闭/卸载时清掉该 App 的远程媒体句柄，避免 URL（含已替换的凭据）滞留内存。
+pub fn forget_app(app_id: &str) {
+    let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, m| m.app_id != app_id);
 }
 
 // ---------------------------------------------------------------- media.open
@@ -115,6 +191,9 @@ pub fn close(db: &Db, app_id: &str, args: &Value) -> Result<Value, CapError> {
         .get("media_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| CapError::new("EINVAL", "缺少 media_id"))?;
+    if remote_remove(app_id, media_id) {
+        return Ok(serde_json::json!({ "ok": true }));
+    }
     let handle = db
         .get_media(media_id)
         .map_err(|e| CapError::new("EIO", e.to_string()))?;
@@ -150,6 +229,26 @@ pub fn serve(ctx: &MediaCtx, req: &Request<Vec<u8>>, data_root: &Path) -> Respon
     else {
         return build(404, cors_headers(&ctx.origin, None), Vec::new());
     };
+
+    let remote = {
+        let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        remote_sweep(&mut map, now);
+        match map.get_mut(media_id) {
+            Some(m) if m.app_id == ctx.app_id => {
+                m.expires_at = now + MEDIA_TTL_MS;
+                Some((m.url.clone(), m.headers.clone(), m.mime.clone()))
+            }
+            Some(_) => {
+                deny(ctx, data_root, media_id, "app_mismatch");
+                return build(404, cors_headers(&ctx.origin, None), Vec::new());
+            }
+            None => None,
+        }
+    };
+    if let Some((url, headers, mime)) = remote {
+        return serve_remote(ctx, &method, range.as_deref(), &url, &headers, &mime);
+    }
 
     let Some(conn) = connect(&ctx.db_path) else {
         return build(500, cors_headers(&ctx.origin, None), Vec::new());
@@ -262,6 +361,85 @@ fn content_headers(origin: &str, mime: &str, size: u64) -> Vec<(String, String)>
     h.push(("Content-Length".into(), size.to_string()));
     h.push(("Cache-Control".into(), "no-store".into()));
     h
+}
+
+fn serve_remote(
+    ctx: &MediaCtx,
+    method: &str,
+    range: Option<&str>,
+    url: &str,
+    headers: &[(String, String)],
+    mime: &str,
+) -> Response<Vec<u8>> {
+    if method != "GET" && method != "HEAD" {
+        return build(405, cors_headers(&ctx.origin, None), Vec::new());
+    }
+    let cfg = ureq::config::Config::builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build();
+    let agent = ureq::Agent::new_with_config(cfg);
+    let mut rb = if method == "HEAD" {
+        agent.head(url)
+    } else {
+        agent.get(url)
+    };
+    for (name, value) in headers {
+        rb = rb.header(name.as_str(), value.as_str());
+    }
+    if let Some(range) = range {
+        rb = rb.header("range", range);
+    }
+    let response = match rb.call() {
+        Ok(r) => r,
+        Err(_) => return build(502, cors_headers(&ctx.origin, None), Vec::new()),
+    };
+    let status = response.status().as_u16();
+    let upstream_length = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let mut out = cors_headers(&ctx.origin, None);
+    for name in [
+        "content-type",
+        "content-range",
+        "accept-ranges",
+        "etag",
+        "last-modified",
+        "cache-control",
+    ] {
+        if let Some(v) = response.headers().get(name).and_then(|v| v.to_str().ok()) {
+            out.push((name.to_string(), v.to_string()));
+        }
+    }
+    let has_type = out
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if !has_type && !mime.is_empty() {
+        out.push(("content-type".into(), mime.to_string()));
+    }
+    let body = if method == "HEAD" || status == 204 || status == 304 {
+        Vec::new()
+    } else {
+        match response
+            .into_body()
+            .with_config()
+            .limit(MAX_REMOTE_BODY + 1)
+            .read_to_vec()
+        {
+            Ok(bytes) if bytes.len() as u64 <= MAX_REMOTE_BODY => bytes,
+            _ => return build(502, cors_headers(&ctx.origin, None), Vec::new()),
+        }
+    };
+    if method == "HEAD" {
+        if let Some(len) = upstream_length {
+            out.push(("content-length".into(), len));
+        }
+    } else if method != "HEAD" {
+        out.push(("content-length".into(), body.len().to_string()));
+    }
+    build(status, out, body)
 }
 
 fn cors_headers(origin: &str, extra: Option<(&str, &str)>) -> Vec<(String, String)> {
@@ -673,6 +851,75 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(serve(&ctx, &req, &root).status(), 404);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_media_proxies_range_requests() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break 0;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            assert!(
+                head.to_ascii_lowercase().contains("range: bytes=2-5"),
+                "{head}"
+            );
+            stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\ncontent-type: audio/mpeg\r\ncontent-range: bytes 2-5/10\r\ncontent-length: 4\r\nconnection: close\r\n\r\n2345",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let root = std::env::temp_dir().join(format!("xshell-media-remote-{}", new_token()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (media_id, _) = open_remote(
+            "remote-test-app",
+            format!("http://{addr}/song.mp3"),
+            vec![],
+            "audio/mpeg".into(),
+        );
+        let ctx = MediaCtx {
+            app_id: "remote-test-app".into(),
+            origin: "https://example.com".into(),
+            db_path: root.join("shell.db"),
+            data_root: root.clone(),
+        };
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/m/{media_id}"))
+            .header("range", "bytes=2-5")
+            .body(Vec::new())
+            .unwrap();
+        let resp = serve(&ctx, &req, &root);
+        assert_eq!(resp.status(), 206);
+        assert_eq!(resp.body().as_slice(), b"2345");
+        assert_eq!(
+            resp.headers()
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bytes 2-5/10"
+        );
+        server.join().unwrap();
+        forget_app("remote-test-app");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

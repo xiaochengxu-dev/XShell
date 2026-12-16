@@ -560,6 +560,42 @@ fn url_replacement(value: &str) -> String {
     encoded.replace('+', "%20")
 }
 
+fn resolve_credential_replacements(
+    root: &std::path::Path,
+    app_id: &str,
+    value: Option<&Value>,
+) -> Result<Vec<(String, String)>, CapError> {
+    let Some(spec) = value.and_then(|v| v.as_object()) else {
+        return Ok(Vec::new());
+    };
+    if spec.len() > 32 {
+        return Err(CapError::new("EINVAL", "replace 最多 32 项"));
+    }
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(spec.len());
+    for (token, target) in spec {
+        if token.is_empty() || token.len() > 200 || token.chars().any(|c| c.is_control()) {
+            return Err(CapError::new("EINVAL", "replace token 不合法"));
+        }
+        let id = target
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "replace 缺少 id"))?;
+        let field = target
+            .get("field")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CapError::new("EINVAL", "replace 缺少 field"))?;
+        let fields =
+            page_secrets::read_fields(root, app_id, id).map_err(|e| CapError::new("EINVAL", e))?;
+        let value = fields
+            .get(field)
+            .cloned()
+            .ok_or_else(|| CapError::new("EINVAL", format!("凭据 {id} 缺少字段 {field}")))?;
+        pairs.push((token.clone(), value));
+    }
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    Ok(pairs)
+}
+
 fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return haystack.to_vec();
@@ -4521,6 +4557,7 @@ impl Shell {
                 .map(Some)
             }
             "media.close" => media::close(&self.core.db, app_id, args).map(Some),
+            "media.openUrl" => self.media_open_url(app_id, args).map(Some),
             "ev.publish" => self.ev_publish(app_id, window_key, args).map(Some),
             "win.chrome" => self.win_chrome(app_id, window_key, args).map(Some),
             "win.create" => self.win_create(app_id, window_key, args, elwt).map(Some),
@@ -6165,6 +6202,67 @@ impl Shell {
 
     /// v0.9 / bridge 0.7：页面凭据代理。页面传 credential id 与字段名，壳读取值并
     /// 在壳内发请求；字段值从不返回页面。
+    fn media_open_url(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
+        let mut url = str_arg(args, "url")?;
+        let mut headers = net::headers_from_value(args.get("headers"), true)?;
+        let pairs = resolve_credential_replacements(
+            &self.core.data_root.root,
+            app_id,
+            args.get("replace"),
+        )?;
+        let used = !pairs.is_empty();
+        for (token, value) in &pairs {
+            url = url.replace(token, &url_replacement(value));
+            for (_, v) in headers.iter_mut() {
+                *v = v.replace(token, value);
+            }
+        }
+        let policy = self.net_policy(app_id)?;
+        let parsed = policy.check(&url, true)?;
+        let has_auth = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        if (used || has_auth) && !policy.is_trusted(&parsed) {
+            return Err(CapError::new(
+                "EPERM",
+                "带凭据的媒体地址只允许发给自身 origin 或用户批准的主机",
+            ));
+        }
+        if !self.allow_net_rate(app_id) {
+            return Err(CapError::new("EBUSY", "网络请求超过 20 次/秒"));
+        }
+        let mime = args
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (media_id, expires_at) = media::open_remote(app_id, url, headers, mime);
+        let host = if used {
+            "<redacted>".to_string()
+        } else {
+            parsed.host_str().unwrap_or("").to_string()
+        };
+        let path = if used {
+            "<redacted>".to_string()
+        } else {
+            truncate_chars(parsed.path(), 40)
+        };
+        self.core.audit.record(
+            "media.openUrl",
+            Some(app_id),
+            json!({
+                "media_id": truncate_chars(&media_id, 8),
+                "host": host,
+                "path": path,
+            }),
+        );
+        Ok(json!({
+            "media_id": media_id,
+            "url": format!("https://{}.localhost/m/{}", media::PROTOCOL, media_id),
+            "expires_at": expires_at,
+        }))
+    }
+
     fn credential_request(
         &mut self,
         app_id: &str,
@@ -6208,40 +6306,18 @@ impl Shell {
             return Err(CapError::new("ETOOLARGE", "请求体超过 16MiB"));
         }
 
-        let mut used_replacements = false;
-        if let Some(spec) = args.get("replace").and_then(|v| v.as_object()) {
-            if spec.len() > 32 {
-                return Err(CapError::new("EINVAL", "replace 最多 32 项"));
+        let pairs = resolve_credential_replacements(
+            &self.core.data_root.root,
+            app_id,
+            args.get("replace"),
+        )?;
+        let used_replacements = !pairs.is_empty();
+        for (token, value) in &pairs {
+            url = url.replace(token, &url_replacement(value));
+            for (_, v) in headers.iter_mut() {
+                *v = v.replace(token, value);
             }
-            let mut pairs: Vec<(String, String)> = Vec::with_capacity(spec.len());
-            for (token, target) in spec {
-                if token.is_empty() || token.len() > 200 || token.chars().any(|c| c.is_control()) {
-                    return Err(CapError::new("EINVAL", "replace token 不合法"));
-                }
-                let id = target
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CapError::new("EINVAL", "replace 缺少 id"))?;
-                let field = target
-                    .get("field")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| CapError::new("EINVAL", "replace 缺少 field"))?;
-                let fields = page_secrets::read_fields(&self.core.data_root.root, app_id, id)
-                    .map_err(|e| CapError::new("EINVAL", e))?;
-                let value = fields.get(field).cloned().ok_or_else(|| {
-                    CapError::new("EINVAL", format!("凭据 {id} 缺少字段 {field}"))
-                })?;
-                pairs.push((token.clone(), value));
-            }
-            pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-            for (token, value) in &pairs {
-                url = url.replace(token, &url_replacement(value));
-                for (_, v) in headers.iter_mut() {
-                    *v = v.replace(token, value);
-                }
-                body = replace_all_bytes(&body, token.as_bytes(), value.as_bytes());
-                used_replacements = true;
-            }
+            body = replace_all_bytes(&body, token.as_bytes(), value.as_bytes());
         }
 
         let auth = args.get("auth").and_then(|v| v.as_object());
@@ -8654,6 +8730,7 @@ impl Shell {
             let prefix = format!("{app_id}|");
             self.host_denied.retain(|k, _| !k.starts_with(&prefix));
             let _ = self.core.db.delete_media_for_app(app_id);
+            media::forget_app(app_id);
             let mut pref = self
                 .core
                 .get_pref(app_id)
@@ -8780,6 +8857,7 @@ fn is_shell_cap(cap: &str) -> bool {
         cap,
         "fs.dir.pick"
             | "media.open"
+            | "media.openUrl"
             | "media.close"
             | "win.chrome"
             | "win.create"
@@ -9288,6 +9366,7 @@ mod tests {
             "credential.request",
             "credential.encrypt",
             "credential.decrypt",
+            "media.openUrl",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }

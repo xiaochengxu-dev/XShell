@@ -365,6 +365,7 @@ impl Core {
                 }
             }
             self.db.delete_media_for_app(app_id)?;
+            crate::media::forget_app(app_id);
         }
 
         // 4. 更新注册表内容
@@ -553,6 +554,10 @@ impl Core {
                 }
             }
             self.db.delete_media_for_app(app_id)?;
+            crate::media::forget_app(app_id);
+        }
+        if perm == "net.fetch" && !granted {
+            crate::media::forget_app(app_id);
         }
         self.audit.record(
             if granted { "perm.grant" } else { "perm.revoke" },
