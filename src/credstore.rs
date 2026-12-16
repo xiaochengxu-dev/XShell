@@ -1,7 +1,7 @@
-//! Windows 凭据管理器读取（通用凭据 / `CRED_TYPE_GENERIC`）。
+//! Windows 凭据管理器读取/写入（通用凭据 / `CRED_TYPE_GENERIC`）。
 //!
-//! 只**读**，不写、不删、不打印。值只在内存里活一次（启动插件时拿去做环境量注入）。
-//! 不依赖第三方 crate：直接 `#[link(advapi32)]` 声明两个函数。
+//! **不打印**。值只在内存里活一次；写入由用户在壳面板显式填写后发起。
+//! 不依赖第三方 crate：直接 `#[link(advapi32)]` 声明函数。
 
 use std::ffi::c_void;
 
@@ -38,6 +38,8 @@ mod imp {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn CredReadW(target: *const u16, typ: u32, flags: u32, cred: *mut *mut CredentialW) -> i32;
+        fn CredWriteW(cred: *const CredentialW, flags: u32) -> i32;
+        fn CredDeleteW(target: *const u16, typ: u32, flags: u32) -> i32;
         fn CredFree(buffer: *mut c_void);
     }
 
@@ -85,6 +87,51 @@ mod imp {
         Ok((user, pass))
     }
 
+    /// 写一条通用凭据（当前用户、本机持久化）。用户名放 SecretId，密码体放 SecretKey。
+    pub fn write_generic(target: &str, user: &str, secret: &str) -> Result<(), String> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err("凭据目标名为空".to_string());
+        }
+        let target_w = wide(target);
+        let user_w = wide(user);
+        let blob = secret.as_bytes();
+        let cred = CredentialW {
+            flags: 0,
+            typ: CRED_TYPE_GENERIC,
+            target_name: target_w.as_ptr() as *mut u16,
+            comment: null_mut(),
+            last_written: Filetime { low: 0, high: 0 },
+            credential_blob_size: blob.len() as u32,
+            credential_blob: blob.as_ptr() as *mut u8,
+            persist: 2, // CRED_PERSIST_LOCAL_MACHINE
+            attribute_count: 0,
+            attributes: null_mut(),
+            target_alias: null_mut(),
+            user_name: user_w.as_ptr() as *mut u16,
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("写入系统凭据 {target:?} 失败：{err}"));
+        }
+        Ok(())
+    }
+
+    pub fn delete_generic(target: &str) -> Result<(), String> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err("凭据目标名为空".to_string());
+        }
+        let target_w = wide(target);
+        let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("删除系统凭据 {target:?} 失败：{err}"));
+        }
+        Ok(())
+    }
+
     /// 凭据体可能是裸 UTF-8，也可能是 UTF-16LE（PowerShell SecureString 路线）。
     /// 判据：偶数长度且过半的奇数位是 0 → UTF-16LE。（2026-12-06 实测：COS 的
     /// SecretId/SecretKey 是裸 UTF-8，误按 UTF-16 解会变成乱码却不报错。）
@@ -115,11 +162,22 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::read_generic;
+#[allow(unused_imports)]
+pub use imp::{delete_generic, read_generic, write_generic};
 
 #[cfg(not(windows))]
 pub fn read_generic(_target: &str) -> Result<(String, String), String> {
     Err("系统凭据读取只在 Windows 上可用".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn write_generic(_target: &str, _user: &str, _secret: &str) -> Result<(), String> {
+    Err("系统凭据写入只在 Windows 上可用".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn delete_generic(_target: &str) -> Result<(), String> {
+    Err("系统凭据删除只在 Windows 上可用".to_string())
 }
 
 #[cfg(test)]
@@ -145,5 +203,17 @@ mod tests {
         // 不存在的目标名必须返回 Err（不 panic、不阻塞）。
         let target = format!("xshell-test-missing-{}", std::process::id());
         assert!(super::read_generic(&target).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn write_read_delete_generic_roundtrip() {
+        let target = format!("xshell-test-roundtrip-{}", std::process::id());
+        let _ = super::delete_generic(&target);
+        super::write_generic(&target, "AK-test", "SK-test").unwrap();
+        let (user, pass) = super::read_generic(&target).unwrap();
+        assert_eq!(user, "AK-test");
+        assert_eq!(pass, "SK-test");
+        super::delete_generic(&target).unwrap();
     }
 }

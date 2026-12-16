@@ -2185,21 +2185,14 @@ impl Shell {
                             "id": p.id,
                             "kind": p.kind,
                             "note": p.note,
+                            "app_id": p.app_id,
                             "allowed_apps": p.allowed_apps,
                         })
                     })
                     .collect();
-                let views = self.core.list_views(&self.running_set()).map_err(ioe)?;
-                let apps: Vec<Value> = views
-                    .iter()
-                    .map(|v| json!({ "app_id": v.app_id, "name": v.name }))
-                    .collect();
-                let bindings = self.core.db.list_storage_bindings().map_err(ioe)?;
                 Ok(json!({
                     "config": cfg,
                     "profiles": profiles,
-                    "apps": apps,
-                    "bindings": bindings,
                     "backup": crate::paths::load_config().backup.sanitized(),
                     "backupLastError": self
                         .core
@@ -2222,8 +2215,9 @@ impl Shell {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let profile_id = args
-                    .get("profile_id")
+                let connection_id = args
+                    .get("connection_id")
+                    .or_else(|| args.get("profile_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()
@@ -2246,14 +2240,63 @@ impl Shell {
                 if !region.is_empty() && !cos::valid_region(&region) {
                     return Err(CapError::new("EINVAL", "地域不合法"));
                 }
+                let secret_id = args
+                    .get("secret_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let secret_key = args
+                    .get("secret_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !connection_id.is_empty() && !secrets::valid_id(&connection_id) {
+                    return Err(CapError::new(
+                        "EINVAL",
+                        "连接 id 只能是小写字母/数字/-/_，长度 1..40",
+                    ));
+                }
+                if secret_id.is_empty() != secret_key.is_empty() {
+                    return Err(CapError::new(
+                        "EINVAL",
+                        "SecretId 和 SecretKey 必须一起填写",
+                    ));
+                }
+                if !secret_id.is_empty() && connection_id.is_empty() {
+                    return Err(CapError::new(
+                        "EINVAL",
+                        "填写 SecretId/SecretKey 前先填写连接 id",
+                    ));
+                }
+                let key_target = format!("xshell/cos/{connection_id}");
+                let mut credentials_saved = false;
+                if !secret_id.is_empty() {
+                    crate::credstore::write_generic(&key_target, &secret_id, &secret_key)
+                        .map_err(|e| CapError::new("EIO", e))?;
+                    let profiles = secrets::Profiles::new(&self.core.data_root.root);
+                    let mut p = profiles.get(&connection_id).unwrap_or_default();
+                    p.id = connection_id.clone();
+                    if p.kind.is_empty() {
+                        p.kind = "cos".into();
+                    }
+                    p.access_target = key_target.clone();
+                    p.secret_target.clear();
+                    if p.note.trim().is_empty() {
+                        p.note = "壳 COS 连接".into();
+                    }
+                    profiles.upsert(p).map_err(|e| CapError::new("EIO", e))?;
+                    credentials_saved = true;
+                }
                 if enabled {
-                    if profile_id.is_empty() {
-                        return Err(CapError::new("EINVAL", "启用 COS 需要选择一个凭据档案"));
+                    if connection_id.is_empty() {
+                        return Err(CapError::new("EINVAL", "启用 COS 需要填写连接 id"));
                     }
                     let profiles = secrets::Profiles::new(&self.core.data_root.root);
-                    profiles
-                        .get(&profile_id)
-                        .ok_or_else(|| CapError::new("EINVAL", "凭据档案不存在"))?;
+                    profiles.get(&connection_id).ok_or_else(|| {
+                        CapError::new("EINVAL", "连接不存在；新连接需要填写 SecretId/SecretKey")
+                    })?;
                     if !cos::valid_bucket(&bucket) {
                         return Err(CapError::new("EINVAL", "启用 COS 需要填写合法的桶名"));
                     }
@@ -2263,7 +2306,7 @@ impl Shell {
                 }
                 let cfg = cos::Config {
                     enabled,
-                    profile_id,
+                    profile_id: connection_id,
                     bucket,
                     region,
                 };
@@ -2273,9 +2316,15 @@ impl Shell {
                 self.core.audit.record(
                     "cos.config",
                     None,
-                    json!({ "enabled": cfg.enabled, "profile": cfg.profile_id, "bucket": cfg.bucket, "region": cfg.region }),
+                    json!({
+                        "enabled": cfg.enabled,
+                        "connection": cfg.profile_id,
+                        "bucket": cfg.bucket,
+                        "region": cfg.region,
+                        "credentialsSaved": credentials_saved,
+                    }),
                 );
-                Ok(json!({ "ok": true, "config": cfg }))
+                Ok(json!({ "ok": true, "config": cfg, "credentialsSaved": credentials_saved }))
             }
             "cos.list_buckets" => {
                 let profile_id = str_arg(args, "profile_id")?;
@@ -2317,6 +2366,58 @@ impl Shell {
                     .list_buckets(&creds, &region)
                     .map_err(|e| CapError::new("EIO", e))?;
                 Ok(json!({ "buckets": buckets }))
+            }
+            "cos.create_bucket" => {
+                let profile_id = str_arg(args, "profile_id")?;
+                let bucket = args
+                    .get("bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let region = args
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !cos::valid_bucket(&bucket) || !cos::valid_region(&region) {
+                    return Err(CapError::new("EINVAL", "桶名或地域不合法"));
+                }
+                let profile = secrets::Profiles::new(&self.core.data_root.root)
+                    .get(&profile_id)
+                    .ok_or_else(|| CapError::new("EINVAL", "连接不存在，请先保存连接"))?;
+                let (access_key, secret_key) = match profile.read_values() {
+                    Ok(v) => {
+                        self.core.audit.record(
+                            "secret.read",
+                            None,
+                            json!({ "profile": profile_id, "caller": "cos.create_bucket", "ok": true }),
+                        );
+                        v
+                    }
+                    Err(e) => {
+                        self.core.audit.record(
+                            "secret.read",
+                            None,
+                            json!({ "profile": profile_id, "caller": "cos.create_bucket", "ok": false }),
+                        );
+                        return Err(CapError::new("EIO", e));
+                    }
+                };
+                let creds = cos::Creds {
+                    access_key,
+                    secret_key,
+                };
+                cos::Client::new()
+                    .create_bucket(&creds, &bucket, &region)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                self.core.audit.record(
+                    "cos.create_bucket",
+                    None,
+                    json!({ "connection": profile_id, "bucket": bucket, "region": region }),
+                );
+                Ok(json!({ "ok": true, "bucket": bucket, "region": region }))
             }
             "storage.bindings.save" => {
                 let app_id = str_arg(args, "app_id")?;
@@ -5181,13 +5282,13 @@ impl Shell {
         if cap == "storage.info" {
             let cos_on = cos::ConfigStore::new(&self.core.data_root.root)
                 .load()
-                .enabled;
+                .is_ready();
             let binding = self
                 .core
                 .db
                 .get_storage_binding(app_id)
                 .map_err(|e| CapError::new("EIO", e.to_string()))?;
-            let enabled = cos_on && binding.as_ref().is_some_and(|b| b.enabled);
+            let enabled = cos_on && binding.as_ref().map(|b| b.enabled).unwrap_or(true);
             return Ok(Some(json!({
                 "enabled": enabled,
                 "prefix": cos::app_prefix(app_id),
@@ -5203,13 +5304,26 @@ impl Shell {
             .core
             .db
             .get_storage_binding(app_id)
-            .map_err(|e| CapError::new("EIO", e.to_string()))?
-            .filter(|b| b.enabled)
-            .ok_or_else(|| CapError::new("EPERM", "未在壳面板为此应用绑定存储桶"))?;
+            .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        let using_default = binding.is_none();
+        let (profile_id, bucket, region) = match binding {
+            Some(b) if b.enabled => (b.profile_id, b.bucket, b.region),
+            Some(_) => return Err(CapError::new("EPERM", "此应用的存储绑定已停用")),
+            None => {
+                if !cos_cfg.is_ready() {
+                    return Err(CapError::new("EPERM", "壳 COS 连接尚未配置完整"));
+                }
+                (
+                    cos_cfg.profile_id.clone(),
+                    cos_cfg.bucket.clone(),
+                    cos_cfg.region.clone(),
+                )
+            }
+        };
         let profile = secrets::Profiles::new(&self.core.data_root.root)
-            .get(&binding.profile_id)
-            .ok_or_else(|| CapError::new("EPERM", "存储绑定引用的凭据档案不存在"))?;
-        if !profile.allows(app_id) {
+            .get(&profile_id)
+            .ok_or_else(|| CapError::new("EPERM", "COS 连接引用的凭据不存在"))?;
+        if !using_default && !profile.allows(app_id) {
             return Err(CapError::new("EPERM", "凭据档案未授权给此应用"));
         }
 
@@ -5265,9 +5379,7 @@ impl Shell {
         let th_key = window_key.to_string();
         let th_call = call_id.to_string();
         let th_cap = cap.to_string();
-        let th_profile = binding.profile_id.clone();
-        let bucket = binding.bucket.clone();
-        let region = binding.region.clone();
+        let th_profile = profile_id.clone();
         let app_prefix = cos::app_prefix(app_id);
         std::thread::spawn(move || {
             let result = run_storage_op(&op, &profile, &bucket, &region, &app_prefix);

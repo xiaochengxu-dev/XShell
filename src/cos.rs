@@ -181,6 +181,25 @@ impl Client {
         Ok(parse_buckets(&String::from_utf8_lossy(&body.bytes)))
     }
 
+    /// 创建桶。地域在 bucket 域名里，body 按 S3 CreateBucket 兼容口带 LocationConstraint。
+    pub fn create_bucket(&self, creds: &Creds, bucket: &str, region: &str) -> Result<(), String> {
+        if !valid_bucket(bucket) || !valid_region(region) {
+            return Err("COS 桶名或地域不合法".into());
+        }
+        let host = bucket_host(bucket, region)?;
+        let now = unix_now();
+        let auth = authorize("PUT", &host, "/", "", creds, region, "s3", &amz_date(now));
+        let body = format!(
+            "<CreateBucketConfiguration><LocationConstraint>{region}</LocationConstraint></CreateBucketConfiguration>"
+        );
+        let url = format!("https://{host}/");
+        let resp = self.send("PUT", &url, &auth, Some(body.as_bytes()), 2 * 1024 * 1024)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(http_error("创建桶", resp.status, &resp.bytes));
+        }
+        Ok(())
+    }
+
     pub fn list_objects(
         &self,
         creds: &Creds,

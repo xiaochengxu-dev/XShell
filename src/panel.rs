@@ -1372,24 +1372,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     host('cos.state', {}).then(function (r) {
       var cfg = (r && r.config) || {};
       var profiles = (r && r.profiles) || [];
-      var apps = (r && r.apps) || [];
-      var bindings = (r && r.bindings) || [];
       var backupPrefs = (r && r.backup) || {};
       var backupLastError = (r && r.backupLastError) || '';
       var backupSyncError = (r && r.backupSyncError) || '';
-      var byApp = {};
-      for (var q0 = 0; q0 < bindings.length; q0++) { byApp[bindings[q0].app_id] = bindings[q0]; }
-      function profileOptions(selected, allowApp, shellOnly) {
-        var out = '<option value="">（不选择）</option>';
-        for (var i = 0; i < profiles.length; i++) {
-          var p = profiles[i];
-          if (shellOnly && (p.allowed_apps || []).length) { continue; }
-          if (allowApp && (p.allowed_apps || []).indexOf(allowApp) < 0) { continue; }
-          out += '<option value="' + esc(p.id) + '"' + (p.id === selected ? ' selected' : '') + '>' +
-            esc(p.id) + (p.note ? ' · ' + esc(p.note) : '') + '</option>';
-        }
-        return out;
-      }
       var html = '<div class="section">壳自身使用</div>' +
         '<div class="card"><div class="perm"><div class="grow">' +
         '<div class="pname">备份用的桶</div>' +
@@ -1398,14 +1383,18 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         '</div></div>' +
         '<label class="field"><span>启用壳内置 COS</span>' +
         '<input type="checkbox" id="cosEnabled"' + (cfg.enabled ? ' checked' : '') + ' style="width:auto"></label>' +
-        '<label class="field"><span>凭据档案</span><select id="cosProfile">' +
-          profileOptions(cfg.profile_id || '', '', false) + '</select></label>' +
+        '<label class="field"><span>连接 id</span><input type="text" id="cosConnectionId" value="' +
+          esc(cfg.profile_id || '') + '" placeholder="cos-base" autocomplete="off"></label>' +
+        '<label class="field"><span>SecretId（留空 = 保持已保存）</span><input type="password" id="cosSecretId" autocomplete="off"></label>' +
+        '<label class="field"><span>SecretKey（留空 = 保持已保存）</span><input type="password" id="cosSecretKey" autocomplete="off"></label>' +
         '<label class="field"><span>桶</span><input type="text" id="cosBucket" list="cosBucketList" value="' +
           esc(cfg.bucket || '') + '" placeholder="xiaochengxu-xshell-<APPID>"></label>' +
         '<datalist id="cosBucketList"></datalist>' +
         '<label class="field"><span>地域</span><input type="text" id="cosRegion" value="' +
           esc(cfg.region || '') + '" placeholder="ap-guangzhou"></label>' +
+        '<div class="pdesc">App 默认继承此 COS 连接，不需要每个 App 单独配置 COS。</div>' +
         '<div class="ops"><button class="ghost" id="cosList">列出我的桶</button>' +
+        '<button class="ghost" id="cosCreateBucket">新建桶</button>' +
         '<button class="primary" id="cosSave">保存</button></div></div>';
 
       html += '<div class="section">壳状态备份（元数据 + App 配置）</div>' +
@@ -1436,36 +1425,6 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           ' style="width:auto"></label>' +
         '<div class="ops"><button class="ghost" id="backupSettingsSave">保存自动快照设置</button></div></div>';
 
-      html += '<div class="section">App 存储绑定</div>';
-      if (!apps.length) {
-        html += '<div class="empty"><b>还没有安装应用</b></div>';
-      }
-      for (var ai = 0; ai < apps.length; ai++) {
-        var a = apps[ai];
-        var bd = byApp[a.app_id] || {};
-        var allowed = false;
-        for (var pk = 0; pk < profiles.length; pk++) {
-          if ((profiles[pk].allowed_apps || []).indexOf(a.app_id) >= 0) { allowed = true; break; }
-        }
-        html += '<div class="card"><div class="perm"><div class="grow">' +
-          '<div class="pname">' + esc(a.name || a.app_id) + ' <span class="muted">(' + esc(a.app_id) + ')</span>' +
-            '<span class="badge' + (bd.enabled ? ' ok' : '') + '">' + (bd.enabled ? '已绑定' : '未绑定') + '</span></div>' +
-          '<div class="pdesc">' + (allowed
-            ? '只显示已授权给这个应用的凭据档案；App 只能访问自己的 apps/&lt;app_id&gt;/ 前缀。'
-            : '没有授权给这个应用的凭据档案；先去「凭据档案」里把它加入 allowed_apps。') + '</div>' +
-          '</div></div>' +
-          '<label class="field"><span>凭据档案</span><select data-cos-profile="' + esc(a.app_id) + '">' +
-            profileOptions(bd.profile_id || '', a.app_id) + '</select></label>' +
-          '<label class="field"><span>桶</span><input type="text" data-cos-bucket="' + esc(a.app_id) +
-            '" value="' + esc(bd.bucket || '') + '"></label>' +
-          '<label class="field"><span>地域</span><input type="text" data-cos-region="' + esc(a.app_id) +
-            '" value="' + esc(bd.region || '') + '"></label>' +
-          '<label class="field"><span>启用</span><input type="checkbox" data-cos-enabled="' + esc(a.app_id) +
-            '"' + (bd.enabled ? ' checked' : '') + ' style="width:auto"></label>' +
-          '<div class="ops"><button class="ghost" data-cos-save="' + esc(a.app_id) + '">保存绑定</button>' +
-          (bd.profile_id ? '<button class="ghost" data-cos-remove="' + esc(a.app_id) + '">解除绑定</button>' : '') +
-          '</div></div>';
-      }
       $('main').innerHTML = html;
 
       function reloadList() {
@@ -1576,11 +1535,15 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       $('cosSave').onclick = function () {
         host('cos.save', {
           enabled: $('cosEnabled').checked,
-          profile_id: $('cosProfile').value,
+          connection_id: $('cosConnectionId').value.trim(),
+          secret_id: $('cosSecretId').value.trim(),
+          secret_key: $('cosSecretKey').value.trim(),
           bucket: $('cosBucket').value.trim(),
           region: $('cosRegion').value.trim()
-        }).then(function () {
-          toastInfo('已保存 COS 配置');
+        }).then(function (res) {
+          $('cosSecretId').value = '';
+          $('cosSecretKey').value = '';
+          toastInfo('已保存 COS 连接' + (res && res.credentialsSaved ? '（凭据已写入 Windows 凭据管理器）' : ''));
           renderCos();
         }).catch(function (e) { toastErr(e); });
       };
@@ -1603,9 +1566,9 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         }).catch(function (e) { toastErr(e); });
       };
       $('cosList').onclick = function () {
-        var profileId = $('cosProfile').value;
+        var profileId = $('cosConnectionId').value.trim();
         var region = $('cosRegion').value.trim();
-        if (!profileId || !region) { toastErr('先选择凭据档案并填写地域'); return; }
+        if (!profileId || !region) { toastErr('先保存连接并填写地域'); return; }
         host('cos.list_buckets', { profile_id: profileId, region: region }).then(function (res) {
           var list = (res && res.buckets) || [];
           var dl = $('cosBucketList');
@@ -1618,8 +1581,37 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
             $('cosBucket').value = list[0].name;
             if (list[0].location) { $('cosRegion').value = list[0].location; }
           }
-          toastInfo(list.length ? '找到 ' + list.length + ' 个桶（已填入下拉候选）' : '账号下没有桶');
+          if (!list.length) {
+            toastInfo('账号下没有桶');
+            if (window.confirm('账号下没有桶，是否现在新建？')) {
+              promptCreateBucket(profileId, region);
+            }
+            return;
+          }
+          toastInfo('找到 ' + list.length + ' 个桶（已填入下拉候选）');
         }).catch(function (e) { toastErr(e); });
+      };
+      function promptCreateBucket(profileId, region) {
+        var appid = '';
+        for (var i = 0; i < profiles.length; i++) {
+          if (profiles[i].id === profileId && profiles[i].app_id) { appid = String(profiles[i].app_id); break; }
+        }
+        var suggested = appid ? 'xshell-' + appid : '';
+        var name = window.prompt('输入新桶名（必须全局唯一并带 APPID）', suggested);
+        if (!name) { return; }
+        name = name.trim();
+        if (!name) { return; }
+        if (!window.confirm('新建桶 ' + name + '？')) { return; }
+        host('cos.create_bucket', { profile_id: profileId, bucket: name, region: region }).then(function () {
+          $('cosBucket').value = name;
+          toastInfo('已新建桶 ' + name);
+        }).catch(function (e) { toastErr(e); });
+      }
+      $('cosCreateBucket').onclick = function () {
+        var profileId = $('cosConnectionId').value.trim();
+        var region = $('cosRegion').value.trim();
+        if (!profileId || !region) { toastErr('先保存连接并填写地域'); return; }
+        promptCreateBucket(profileId, region);
       };
       $('backupCreate').onclick = function () {
         host('backup.create', {}).then(function (res) {
@@ -1634,40 +1626,6 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       };
       $('backupListBtn').onclick = reloadList;
 
-      var sb = $('main').querySelectorAll('button[data-cos-save]');
-      for (var s = 0; s < sb.length; s++) {
-        (function (el) {
-          el.onclick = function () {
-            var appId = el.getAttribute('data-cos-save');
-            var profile = $('main').querySelector('select[data-cos-profile="' + appId + '"]');
-            var bucket = $('main').querySelector('input[data-cos-bucket="' + appId + '"]');
-            var region = $('main').querySelector('input[data-cos-region="' + appId + '"]');
-            var enabled = $('main').querySelector('input[data-cos-enabled="' + appId + '"]');
-            host('storage.bindings.save', {
-              app_id: appId,
-              profile_id: profile ? profile.value : '',
-              bucket: bucket ? bucket.value.trim() : '',
-              region: region ? region.value.trim() : '',
-              enabled: !!(enabled && enabled.checked)
-            }).then(function () {
-              toastInfo('已保存绑定');
-              renderCos();
-            }).catch(function (e) { toastErr(e); });
-          };
-        })(sb[s]);
-      }
-      var rb = $('main').querySelectorAll('button[data-cos-remove]');
-      for (var rr = 0; rr < rb.length; rr++) {
-        (function (el) {
-          el.onclick = function () {
-            var appId = el.getAttribute('data-cos-remove');
-            host('storage.bindings.remove', { app_id: appId }).then(function () {
-              toastInfo('已解除绑定');
-              renderCos();
-            }).catch(function (e) { toastErr(e); });
-          };
-        })(rb[rr]);
-      }
     }).catch(function (e) { toastErr(e); });
   }
   // ---------- v0.8：凭据档案（机器级，一次登记，多应用复用） ----------
@@ -3414,6 +3372,10 @@ mod tests {
         assert!(html.contains("data-builtin=\"cos\""));
         assert!(html.contains("host('cos.save', {"));
         assert!(html.contains("host('backup.create', {})"));
-        assert!(html.contains("host('storage.bindings.save', {"));
+        assert!(html.contains("id=\"cosConnectionId\""));
+        assert!(html.contains("id=\"cosSecretId\""));
+        assert!(html.contains("id=\"cosSecretKey\""));
+        assert!(html.contains("id=\"cosCreateBucket\""));
+        assert!(!html.contains("data-cos-save"));
     }
 }
