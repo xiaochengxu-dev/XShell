@@ -950,6 +950,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           var purposes = s.purposes || [];
           for (var q = 0; q < purposes.length; q++) {
             var pur = purposes[q];
+            if (pur.gateway) {
+              body += '<div class="perm" style="border-bottom:none"><div class="grow">' +
+                '<div class="pdesc">凭据用途 <b>' + esc(pur.purpose) + '</b> → 壳 COS 网关</div>' +
+                '<div class="pdesc">使用壳的默认 COS 连接；密钥只在壳里，不再交给这个插件。</div>' +
+              '</div></div>';
+              continue;
+            }
             var opts = '<option value="">（未选择）</option>';
             for (var k = 0; k < profiles.length; k++) {
               var pf = profiles[k];
@@ -1194,6 +1201,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           '</div></div>';
           for (var q = 0; q < refs.length; q++) {
             var pur = refs[q];
+            if (pur.gateway) {
+              html += '<div class="perm" style="border-bottom:none"><div class="grow">' +
+                '<div class="pdesc">凭据用途 <b>' + esc(pur.purpose) + '</b> → 壳 COS 网关</div>' +
+                '<div class="pdesc">使用壳的默认 COS 连接；密钥只在壳里。</div>' +
+              '</div></div>';
+              continue;
+            }
             var opts = '<option value="">（未选择）</option>';
             for (var k = 0; k < profiles.length; k++) {
               var pf = profiles[k];

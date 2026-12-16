@@ -69,6 +69,9 @@ struct RawSvc {
     /// v0.8：插件需要的凭据用途（purpose + 环境量名）。值由壳经 stdin 注入。
     #[serde(default)]
     secrets: Vec<RawSecret>,
+    /// v0.9：服务侧 COS 网关声明。旧壳忽略这个未知字段，继续走 `secrets` 的旧路径。
+    #[serde(default)]
+    cos_gateway: Option<RawSecret>,
 }
 
 /// manifest 里的一个凭据用途声明（只有名字，**不允许出现值**）。
@@ -122,6 +125,26 @@ pub struct SvcDecl {
     pub auth: crate::service::SvcAuth,
     /// v0.8：凭据用途（只有名字；值启动时经 stdin 注入）。
     pub secrets: Vec<crate::service::SvcSecret>,
+    /// v0.9：服务侧 COS 网关；与同名 `secrets` 用途二选一（新壳优先网关）。
+    pub cos_gateway: Option<crate::service::SvcSecret>,
+}
+
+impl SvcDecl {
+    /// 给 UI / 启动逻辑看的有效凭据用途：网关覆盖同名 `secrets`，并带上 gateway 标记。
+    pub fn effective_secrets(&self) -> Vec<(&crate::service::SvcSecret, bool)> {
+        let gateway_purpose = self.cos_gateway.as_ref().map(|g| g.purpose.as_str());
+        let mut out = Vec::new();
+        for s in &self.secrets {
+            if gateway_purpose == Some(s.purpose.as_str()) {
+                continue;
+            }
+            out.push((s, false));
+        }
+        if let Some(g) = &self.cos_gateway {
+            out.push((g, true));
+        }
+        out
+    }
 }
 
 /// 单个 App 最多声明的服务数。
@@ -575,6 +598,7 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
         };
 
         let secrets = parse_secrets(&id, &raw.secrets)?;
+        let cos_gateway = parse_cos_gateway(&id, raw.cos_gateway.as_ref())?;
         out.push(SvcDecl {
             id,
             name,
@@ -589,6 +613,7 @@ fn parse_svc_decls(x: Option<&XShellExt>, origin: &str) -> Result<Vec<SvcDecl>, 
             start_on_open: raw.start_on_open,
             auth,
             secrets,
+            cos_gateway,
         });
     }
     Ok(out)
@@ -632,9 +657,18 @@ fn parse_secrets(
         let mut env: Vec<(String, String)> = Vec::with_capacity(r.env.len());
         for (role, name) in &r.env {
             let role = role.trim().to_ascii_lowercase();
-            if !matches!(role.as_str(), "access_key" | "secret_key") {
+            if !matches!(
+                role.as_str(),
+                "access_key"
+                    | "secret_key"
+                    | "endpoint"
+                    | "bucket"
+                    | "region"
+                    | "path_style"
+                    | "driver"
+            ) {
                 return Err(format!(
-                    "svc.{svc_id} 的凭据 {purpose} 里角色 {role:?} 不认识（只支持 access_key / secret_key）"
+                    "svc.{svc_id} 的凭据 {purpose} 里角色 {role:?} 不认识（只支持 access_key / secret_key / endpoint / bucket / region / path_style / driver）"
                 ));
             }
             if !valid_env_name(name) {
@@ -655,6 +689,64 @@ fn parse_secrets(
         out.push(crate::service::SvcSecret { purpose, env });
     }
     Ok(out)
+}
+
+/// 解析服务侧 COS 网关声明。旧壳不认这个字段；新壳按它把默认连接注入服务。
+fn parse_cos_gateway(
+    svc_id: &str,
+    raw: Option<&RawSecret>,
+) -> Result<Option<crate::service::SvcSecret>, String> {
+    let Some(r) = raw else {
+        return Ok(None);
+    };
+    let purpose = r.purpose.as_deref().unwrap_or("").trim().to_string();
+    if purpose.is_empty()
+        || purpose.len() > 32
+        || !purpose
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "svc.{svc_id} 的 cos_gateway purpose 必须是 slug（小写字母/数字/-/_）"
+        ));
+    }
+    if r.env.is_empty() || r.env.len() > MAX_SECRET_ENV {
+        return Err(format!(
+            "svc.{svc_id} 的 cos_gateway {purpose} 需要 1..{MAX_SECRET_ENV} 个环境量名"
+        ));
+    }
+    let mut env: Vec<(String, String)> = Vec::with_capacity(r.env.len());
+    for (role, name) in &r.env {
+        let role = role.trim().to_ascii_lowercase();
+        if !matches!(
+            role.as_str(),
+            "access_key"
+                | "secret_key"
+                | "endpoint"
+                | "bucket"
+                | "region"
+                | "path_style"
+                | "driver"
+        ) {
+            return Err(format!(
+                "svc.{svc_id} 的 cos_gateway 里角色 {role:?} 不认识（只支持 access_key / secret_key / endpoint / bucket / region / path_style / driver）"
+            ));
+        }
+        if !valid_env_name(name) {
+            return Err(format!(
+                "svc.{svc_id} 的 cos_gateway 里环境量名不合法：{name:?}（大写字母/数字/_，以字母开头）"
+            ));
+        }
+        env.push((role, name.clone()));
+    }
+    env.sort();
+    env.dedup();
+    if !env.iter().any(|(role, _)| role == "endpoint") {
+        return Err(format!(
+            "svc.{svc_id} 的 cos_gateway 必须声明 endpoint 角色"
+        ));
+    }
+    Ok(Some(crate::service::SvcSecret { purpose, env }))
 }
 
 /// 环境量名：大写字母开头，只含大写字母/数字/_，≤64。
@@ -857,6 +949,7 @@ pub fn parse_plugin_service(
         // v0.7 的壳会话目前只由 manifest 的 `x_shell.svc[].auth` 声明；包内 service 块沿用老行为。
         auth: crate::service::SvcAuth::None,
         secrets: Vec::new(),
+        cos_gateway: None,
     }))
 }
 
@@ -1123,6 +1216,7 @@ mod tests {
             health: "/h".into(),
             auth: SvcAuth::Shell,
             secrets: Vec::new(),
+            cos_gateway: None,
             artifact_sha256: None,
             cwd: None,
         };
@@ -1135,6 +1229,29 @@ mod tests {
         let mut renamed = with.clone();
         renamed.secrets[0].env = vec![("access_key".to_string(), "OTHER_KEY".to_string())];
         assert_ne!(with.hash(), renamed.hash(), "换环境量名也要换 hash");
+    }
+
+    #[test]
+    fn svc_cos_gateway_replaces_same_purpose_secret() {
+        let decl = concat!(
+            r#""health":"/api/healthz","auth":"shell","#,
+            r#""secrets":[{"purpose":"storage","env":{"access_key":"XDRIVE_S3_ACCESS_KEY","secret_key":"XDRIVE_S3_SECRET_KEY"}}],"#,
+            r#""cos_gateway":{"purpose":"storage","env":{"endpoint":"XDRIVE_S3_ENDPOINT","bucket":"XDRIVE_S3_BUCKET"}}"#
+        );
+        let ok = good_svc().replace(r#""health":"/api/healthz""#, decl);
+        let decls = parse_declarations(&svc_json(&ok), "https://netdisk.xiaochengxu.dev").unwrap();
+        let gateway = decls[0].cos_gateway.as_ref().unwrap();
+        assert_eq!(gateway.purpose, "storage");
+        assert_eq!(
+            gateway.env,
+            vec![
+                ("bucket".to_string(), "XDRIVE_S3_BUCKET".to_string()),
+                ("endpoint".to_string(), "XDRIVE_S3_ENDPOINT".to_string())
+            ]
+        );
+        let effective = decls[0].effective_secrets();
+        assert_eq!(effective.len(), 1);
+        assert!(effective[0].1);
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub struct Spec {
     pub auth: SvcAuth,
     /// v0.8：插件声明的凭据用途（只有名字，**没有值**）。
     pub secrets: Vec<SvcSecret>,
+    /// v0.9：服务侧 COS 网关声明（只有名字；旧壳没有这个字段）。
+    pub cos_gateway: Option<SvcSecret>,
     /// 声明里的 artifact sha256：换插件版本必须重新确认。
     pub artifact_sha256: Option<String>,
     /// 子进程工作目录。壳自启时 cwd 是 System32，服务在 cwd 下建 `data/` 会直接失败；
@@ -114,6 +116,18 @@ impl Spec {
             feed(&s.purpose);
             feed("\u{1e}");
             for (role, name) in &s.env {
+                feed(role);
+                feed("\u{1c}");
+                feed(name);
+                feed("\u{1d}");
+            }
+            feed("\u{1f}");
+        }
+        if let Some(gw) = &self.cos_gateway {
+            feed("cos-gateway:");
+            feed(&gw.purpose);
+            feed("\u{1e}");
+            for (role, name) in &gw.env {
                 feed(role);
                 feed("\u{1c}");
                 feed(name);
@@ -520,6 +534,7 @@ mod tests {
             health: "/h".into(),
             auth: SvcAuth::None,
             secrets: Vec::new(),
+            cos_gateway: None,
             artifact_sha256: None,
             cwd: None,
         };
@@ -710,6 +725,7 @@ while ($true) {
             health: "/health".into(),
             auth: SvcAuth::None,
             secrets: Vec::new(),
+            cos_gateway: None,
             artifact_sha256: None,
             cwd: None,
         }

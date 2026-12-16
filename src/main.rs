@@ -17,6 +17,7 @@ mod capability;
 mod console;
 mod core;
 mod cos;
+mod cos_gateway;
 mod credstore;
 mod db;
 mod hotkey;
@@ -2003,13 +2004,14 @@ impl Shell {
                     let exe = exe_path.to_string_lossy().to_string();
                     let approved = self.svc_approval_matches(&app_id, d, exe).unwrap_or(false);
                     let purposes: Vec<Value> = d
-                        .secrets
+                        .effective_secrets()
                         .iter()
-                        .map(|s| {
+                        .map(|(s, gateway)| {
                             json!({
                                 "purpose": s.purpose,
                                 "profile": bindings.get(&s.purpose),
                                 "env": s.env,
+                                "gateway": gateway,
                             })
                         })
                         .collect();
@@ -2060,13 +2062,14 @@ impl Shell {
                             .svc_approval_matches(&v.app_id, d, exe)
                             .unwrap_or(false);
                         let purposes: Vec<Value> = d
-                            .secrets
+                            .effective_secrets()
                             .iter()
-                            .map(|s| {
+                            .map(|(s, gateway)| {
                                 json!({
                                     "purpose": s.purpose,
                                     "profile": bindings.get(&s.purpose),
                                     "env": s.env,
+                                    "gateway": gateway,
                                 })
                             })
                             .collect();
@@ -4719,6 +4722,7 @@ impl Shell {
             health: decl.health.clone(),
             auth: decl.auth,
             secrets: decl.secrets.clone(),
+            cos_gateway: decl.cos_gateway.clone(),
             artifact_sha256: Some(decl.artifact_sha256.clone()),
             cwd: None,
         }
@@ -4734,13 +4738,21 @@ impl Shell {
         app_id: &str,
         decl: &manifest::SvcDecl,
     ) -> Result<Option<service::SpawnSecrets>, String> {
-        if decl.secrets.is_empty() {
+        if decl.secrets.is_empty() && decl.cos_gateway.is_none() {
             return Ok(None);
         }
         let profiles = secrets::Profiles::new(&self.core.data_root.root);
         let mut purposes = Vec::with_capacity(decl.secrets.len());
         let mut lines = Vec::with_capacity(decl.secrets.len());
         for want in &decl.secrets {
+            if decl
+                .cos_gateway
+                .as_ref()
+                .is_some_and(|g| g.purpose == want.purpose)
+            {
+                // 新壳优先用网关；同名的旧 secrets 声明留给旧壳兼容，不再向档案取值。
+                continue;
+            }
             let profile_id = self
                 .core
                 .db
@@ -4792,6 +4804,57 @@ impl Shell {
                     ));
                 }
             }
+        }
+        if let Some(gw) = &decl.cos_gateway {
+            let cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
+            if !cfg.is_ready() {
+                return Err(
+                    "这个应用的插件需要壳 COS，但壳内置 COS 未启用或默认连接不完整".to_string(),
+                );
+            }
+            let profile = profiles.get(&cfg.profile_id).ok_or_else(|| {
+                format!(
+                    "壳 COS 默认连接 {:?} 的凭据档案不存在；请先在壳面板重新保存连接",
+                    cfg.profile_id
+                )
+            })?;
+            profile.check_readable().map_err(|e| {
+                format!(
+                    "壳 COS 默认连接 {:?} 的凭据不可读：{e}；请在壳面板重新填写",
+                    cfg.profile_id
+                )
+            })?;
+            let endpoint = crate::cos_gateway::endpoint_for(&self.core.data_root.root, app_id)?;
+            let mut values = serde_json::Map::new();
+            for (role, name) in &gw.env {
+                let value = match role.as_str() {
+                    "access_key" => "xshell-gateway".to_string(),
+                    "secret_key" => "xshell-gateway".to_string(),
+                    "endpoint" => endpoint.clone(),
+                    "bucket" => cfg.bucket.clone(),
+                    "region" => cfg.region.clone(),
+                    "path_style" => "true".to_string(),
+                    "driver" => "cos".to_string(),
+                    other => {
+                        return Err(format!(
+                            "cos_gateway 用途 {} 的角色 {other:?} 不支持",
+                            gw.purpose
+                        ));
+                    }
+                };
+                values.insert(name.clone(), Value::String(value));
+            }
+            lines.push(serde_json::json!({ "purpose": gw.purpose, "values": values }).to_string());
+            purposes.push(gw.purpose.clone());
+            self.core.audit.record(
+                "cos.gateway.grant",
+                Some(app_id),
+                json!({
+                    "connection": cfg.profile_id,
+                    "bucket": cfg.bucket,
+                    "region": cfg.region,
+                }),
+            );
         }
         Ok(Some(service::SpawnSecrets { purposes, lines }))
     }

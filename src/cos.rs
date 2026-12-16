@@ -458,6 +458,65 @@ fn bucket_host(bucket: &str, region: &str) -> Result<String, String> {
     Ok(format!("{bucket}.cos.{region}.myqcloud.com"))
 }
 
+/// 服务侧 COS 网关使用：把壳默认连接解析成 COS 虚拟主机名。
+pub fn gateway_host(bucket: &str, region: &str) -> Result<String, String> {
+    bucket_host(bucket, region)
+}
+
+/// 服务侧 COS 网关使用：为转发的 S3 请求生成 SigV4 头（不含 host 头本身）。
+pub fn gateway_auth_headers(
+    method: &str,
+    host: &str,
+    canonical_path: &str,
+    canonical_query: &str,
+    creds: &Creds,
+    region: &str,
+    extra: &[(&'static str, String)],
+) -> Result<Vec<(String, String)>, String> {
+    if !matches!(method, "GET" | "HEAD" | "PUT" | "DELETE") {
+        return Err(format!("不支持的网关方法：{method}"));
+    }
+    let now = unix_now();
+    let amz_date = amz_date(now);
+    let mut headers: BTreeMap<&str, String> = BTreeMap::from([
+        ("host", host.to_string()),
+        ("x-amz-content-sha256", UNSIGNED_PAYLOAD.to_string()),
+        ("x-amz-date", amz_date.clone()),
+    ]);
+    for (name, value) in extra {
+        headers.insert(name, value.trim().to_string());
+    }
+    let signed: Vec<&str> = headers.keys().copied().collect();
+    let canonical = canonical_request(
+        method,
+        canonical_path,
+        canonical_query,
+        &headers,
+        &signed,
+        UNSIGNED_PAYLOAD,
+    );
+    let day = &amz_date[..8];
+    let scope = format!("{day}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical.as_bytes())
+    );
+    let signing_key = signing_key(&creds.secret_key, day, region, "s3");
+    let signature = hex(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    Ok(vec![
+        ("x-amz-content-sha256".into(), UNSIGNED_PAYLOAD.into()),
+        ("x-amz-date".into(), amz_date),
+        (
+            "authorization".into(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={}, Signature={signature}",
+                creds.access_key,
+                signed.join(";")
+            ),
+        ),
+    ])
+}
+
 fn http_error(what: &str, status: u16, body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let code = extract_tag(&text, "Code").unwrap_or_default();
@@ -819,6 +878,35 @@ mod tests {
         ));
         assert!(got.ends_with(
             "Signature=ef032834beec1bb27b3dc9783e693c88a4c9978c1b7cd658c14c4afc7da20d69"
+        ));
+    }
+
+    #[test]
+    fn gateway_signs_copy_source_and_content_type() {
+        let creds = Creds {
+            access_key: ACCESS.into(),
+            secret_key: SECRET.into(),
+        };
+        let headers = gateway_auth_headers(
+            "PUT",
+            "bucket-1250000000.cos.ap-guangzhou.myqcloud.com",
+            "/dst.txt",
+            "",
+            &creds,
+            "ap-guangzhou",
+            &[
+                ("content-type", "text/plain".into()),
+                ("x-amz-copy-source", "/bucket-1250000000/src.txt".into()),
+            ],
+        )
+        .unwrap();
+        let auth = headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(auth.contains(
+            "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-copy-source;x-amz-date"
         ));
     }
 
