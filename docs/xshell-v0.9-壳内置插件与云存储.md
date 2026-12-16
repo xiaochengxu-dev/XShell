@@ -249,12 +249,22 @@
   `id` 是 App 自己生成的 credential id，`kind` 由 App 定义（如 `webdav` / `cos`）。
 - 索引只存元数据：`<DataRoot>/secrets/page/<app_id>.json`（id、kind、label、字段名、更新时间）；
   字段值在 Windows 凭据管理器，目标名 `xshell/page/<app_id>/<id>`。
-- **没有 `credential.read`**：页面拿不到字段值；当前的 `credential.save/list/delete` 是壳侧凭据代理的基础，
-  页面远程请求代理与 `secrets.json` 迁移是下一阶段。
+- **没有 `credential.read`**：页面拿不到字段值；`credential.request` 是壳侧凭据代理，
+  `secrets.json` 迁移是下一阶段。
 - 字段总量超过 Windows 凭据管理器单条上限时拒绝（要求拆成多个 credential id）；审计只记 id / kind / 字段名，
   不记值。
 - App 卸载保留数据时保留页面凭据；彻底删除 App 数据（`purge_data` / 清理残留数据）时删除元数据与对应
   Windows 凭据。
+- `credential.request`（需要 `net.fetch` 权限）接受 `{id, method, url, headers?, body?, bodyEncoding?,
+  timeoutMs?, auth?}`；请求仍走同一套网络主机白名单，`Authorization` 只发给自身 origin 或用户批准的主机，
+  不跟随重定向，请求/响应体上限 16 MiB。支持 `auth.type`：
+  - `basic`：`password_field`，`user_field` 或字面 `user`；
+  - `bearer`：`field`；
+  - `header`：`name`、`field`、可选 `prefix`；
+  - `query`：`name`、`field`；
+  - `cos-s3`：`access_key_field` / `secret_key_field` 与可选 `region`（默认从 COS 域名推导），壳内生成 S3 SigV4；
+  - `none`：无认证。
+  返回 `{status, headers, body, bodyEncoding:"base64", bytes}`；壳只按字段名取凭据，字段值不返回页面。
 
 ## 7. 壳状态备份（元数据 + App 配置）
 
@@ -365,6 +375,7 @@
 | manifest | 申请权限新增 `storage`；App 配置固定为 `config.json`，不在 manifest 声明 | 旧壳忽略未知字段；不声明 `storage` 的 App 行为不变；配置由固定文件约定 |
 | bridge | 新增 `storage.info/list/read/write/remove` 与 `plugin.report`；`BRIDGE_VERSION` 0.5 → 0.6 | 旧 App 不调用即不受影响；新 App 用 `sys.info.caps` 探测 |
 | bridge | 增补 `credential.save/list/delete`；`BRIDGE_VERSION` 0.6 → 0.7 | 新能力无读取值接口；旧 App 不调用即不受影响 |
+| bridge | 增补 `credential.request`（需要 `net.fetch` 权限） | 页面只按字段名取用；受同一套网络白名单约束 |
 | 权限 | 新请求权限 `storage`（归属「壳内置」）；能力 → 权限映射 | 未批准 fail-closed |
 | 面板 IPC | 壳内置列表 / 配置；storage 绑定管理；备份列表 / 创建 / 恢复；插件归属口径 | 面板与壳同版本 |
 | DB | 新增 `storage_bindings`（app_id, profile_id, bucket, region, enabled, updated_at）；`SCHEMA_VERSION` 6 → 7 | 迁移前自动备份旧库 |
@@ -494,7 +505,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：274 passed（另有 example 6 passed）。
+- `cargo test --locked --all-targets`：275 passed（另有 example 6 passed）。
 - `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

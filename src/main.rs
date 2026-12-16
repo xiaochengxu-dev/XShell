@@ -244,6 +244,16 @@ enum UserEvent {
         path: String,
         result: Box<Result<Value, CapError>>,
     },
+    /// `credential.request` 完成（v0.9 / bridge 0.7）。
+    CredentialFetched {
+        app_id: String,
+        window_key: String,
+        call_id: String,
+        credential_id: String,
+        host: String,
+        path: String,
+        result: Box<Result<Value, CapError>>,
+    },
     /// 下载进度（壳侧合并 200ms 后转发给页面）。
     DownloadProgress {
         app_id: String,
@@ -534,6 +544,25 @@ fn migrate_legacy_cos_duplicate(core: &Core) -> Result<Option<Value>, String> {
         "connectionRewritten": connection_rewritten,
         "profileRemoved": true,
     })))
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn cos_region_from_host(host: &str) -> Option<String> {
+    let rest = host.strip_suffix(".myqcloud.com")?;
+    let idx = rest.find(".cos.")?;
+    let region = &rest[idx + 5..];
+    if region.is_empty() {
+        None
+    } else {
+        Some(region.to_string())
+    }
 }
 
 struct Shell {
@@ -1386,6 +1415,23 @@ impl Shell {
                 path,
                 result,
             } => self.on_net_fetched(&app_id, &window_key, &call_id, &host, &path, *result),
+            UserEvent::CredentialFetched {
+                app_id,
+                window_key,
+                call_id,
+                credential_id,
+                host,
+                path,
+                result,
+            } => self.on_credential_fetched(
+                &app_id,
+                &window_key,
+                &call_id,
+                &credential_id,
+                &host,
+                &path,
+                *result,
+            ),
             UserEvent::DownloadProgress {
                 app_id,
                 window_key,
@@ -4534,6 +4580,7 @@ impl Shell {
                 );
                 Ok(Some(json!({ "ok": true, "removed": removed })))
             }
+            "credential.request" => self.credential_request(app_id, window_key, args, call_id),
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -6005,6 +6052,238 @@ impl Shell {
             .map(|t| (crate::svcsession::HEADER.to_string(), t))
     }
 
+    /// v0.9 / bridge 0.7：页面凭据代理。页面传 credential id 与字段名，壳读取值并
+    /// 在壳内发请求；字段值从不返回页面。
+    fn credential_request(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Option<Value>, CapError> {
+        let credential_id = str_arg(args, "id")?;
+        let method = args
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE") {
+            return Err(CapError::new(
+                "EINVAL",
+                "method 只支持 GET/HEAD/POST/PUT/DELETE",
+            ));
+        }
+        let mut url = str_arg(args, "url")?;
+        let mut headers = net::headers_from_value(args.get("headers"), true)?;
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("x-amz-date")
+                && !k.eq_ignore_ascii_case("x-amz-content-sha256")
+        });
+        let body_text = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let body = match args
+            .get("bodyEncoding")
+            .and_then(|v| v.as_str())
+            .unwrap_or("utf8")
+        {
+            "base64" => util::b64_decode(body_text).map_err(|e| CapError::new("EINVAL", e))?,
+            _ => body_text.as_bytes().to_vec(),
+        };
+        if matches!(method.as_str(), "GET" | "HEAD") && !body.is_empty() {
+            return Err(CapError::new("EINVAL", "GET/HEAD 不接受 body"));
+        }
+        if body.len() > net::MAX_CREDENTIAL_BODY {
+            return Err(CapError::new("ETOOLARGE", "请求体超过 16MiB"));
+        }
+
+        let auth = args.get("auth").and_then(|v| v.as_object());
+        let auth_type = auth
+            .and_then(|a| a.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+        if !matches!(
+            auth_type,
+            "none" | "basic" | "bearer" | "header" | "query" | "cos-s3"
+        ) {
+            return Err(CapError::new("EINVAL", "未知的凭据认证类型"));
+        }
+        if auth_type != "none" {
+            let fields =
+                page_secrets::read_fields(&self.core.data_root.root, app_id, &credential_id)
+                    .map_err(|e| CapError::new("EINVAL", e))?;
+            let field = |name: &str| {
+                fields
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| CapError::new("EINVAL", format!("凭据缺少字段 {name}")))
+            };
+            let a = auth.ok_or_else(|| CapError::new("EINVAL", "缺少 auth 对象"))?;
+            match auth_type {
+                "basic" => {
+                    let password_field = a
+                        .get("password_field")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pass");
+                    let password = field(password_field)?;
+                    let user = if let Some(name) = a.get("user_field").and_then(|v| v.as_str()) {
+                        field(name)?
+                    } else {
+                        a.get("user")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    headers.push((
+                        "authorization".into(),
+                        format!(
+                            "Basic {}",
+                            util::b64(format!("{user}:{password}").as_bytes())
+                        ),
+                    ));
+                }
+                "bearer" => {
+                    let name = a.get("field").and_then(|v| v.as_str()).unwrap_or("token");
+                    headers.push(("authorization".into(), format!("Bearer {}", field(name)?)));
+                }
+                "header" => {
+                    let name = a
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| CapError::new("EINVAL", "header 认证缺少 name"))?;
+                    if !valid_header_name(name) {
+                        return Err(CapError::new("EINVAL", "header 名称不合法"));
+                    }
+                    let field_name = a
+                        .get("field")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| CapError::new("EINVAL", "header 认证缺少 field"))?;
+                    let prefix = a.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                    headers.push((name.to_string(), format!("{prefix}{}", field(field_name)?)));
+                }
+                "query" => {
+                    let name = a
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| CapError::new("EINVAL", "query 认证缺少 name"))?;
+                    let field_name = a
+                        .get("field")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| CapError::new("EINVAL", "query 认证缺少 field"))?;
+                    let mut u = url::Url::parse(&url)
+                        .map_err(|e| CapError::new("EINVAL", format!("URL 非法：{e}")))?;
+                    u.query_pairs_mut().append_pair(name, &field(field_name)?);
+                    url = u.to_string();
+                }
+                "cos-s3" => {
+                    let field_name = a
+                        .get("access_key_field")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("secretId");
+                    let secret_field = a
+                        .get("secret_key_field")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("secretKey");
+                    let creds = cos::Creds {
+                        access_key: field(field_name)?,
+                        secret_key: field(secret_field)?,
+                    };
+                    let u = url::Url::parse(&url)
+                        .map_err(|e| CapError::new("EINVAL", format!("URL 非法：{e}")))?;
+                    let host = u
+                        .host_str()
+                        .ok_or_else(|| CapError::new("EINVAL", "URL 缺少主机名"))?;
+                    let region = a
+                        .get("region")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| cos_region_from_host(host))
+                        .ok_or_else(|| CapError::new("EINVAL", "无法从 URL 推导 COS region"))?;
+                    let mut extra: Vec<(&'static str, String)> = Vec::new();
+                    if let Some((_, value)) = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        extra.push(("content-type", value.clone()));
+                    }
+                    let signed = cos::gateway_auth_headers(
+                        &method,
+                        host,
+                        u.path(),
+                        u.query().unwrap_or(""),
+                        &creds,
+                        &region,
+                        &extra,
+                    )
+                    .map_err(|e| CapError::new("EINVAL", e))?;
+                    headers.extend(signed);
+                }
+                _ => {}
+            }
+        }
+
+        let policy = self.net_policy(app_id)?;
+        let parsed = policy.check(&url, true)?;
+        if auth_type != "none" && !policy.is_trusted(&parsed) {
+            return Err(CapError::new(
+                "EPERM",
+                "凭据只允许发给自身 origin 或已批准的主机",
+            ));
+        }
+        if !self.allow_net_rate(app_id) {
+            return Err(CapError::new("EBUSY", "网络请求超过 20 次/秒"));
+        }
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let path = truncate_chars(parsed.path(), 40);
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(net::DEFAULT_FETCH_TIMEOUT_MS);
+        if !(1000..=net::MAX_FETCH_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(CapError::new("EINVAL", "timeoutMs 超出范围"));
+        }
+        let spec = net::CredentialRequestSpec {
+            url,
+            method,
+            headers,
+            body,
+            timeout: Duration::from_millis(timeout_ms),
+        };
+        let proxy = self.proxy.clone();
+        let app = app_id.to_string();
+        let key = window_key.to_string();
+        let call = call_id.to_string();
+        let th_credential = credential_id.clone();
+        let th_host = host.clone();
+        let th_path = path.clone();
+        std::thread::spawn(move || {
+            let result = net::request_credential(&policy, &spec).map(|o| {
+                let headers: serde_json::Map<String, Value> = o
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                json!({
+                    "status": o.status,
+                    "headers": headers,
+                    "body": util::b64(&o.body),
+                    "bodyEncoding": "base64",
+                    "bytes": o.body.len(),
+                })
+            });
+            let _ = proxy.send_event(UserEvent::CredentialFetched {
+                app_id: app,
+                window_key: key,
+                call_id: call,
+                credential_id: th_credential,
+                host: th_host,
+                path: th_path,
+                result: Box::new(result),
+            });
+        });
+        Ok(None)
+    }
+
     fn net_fetch(
         &mut self,
         app_id: &str,
@@ -6811,6 +7090,38 @@ impl Shell {
             Err(e) => json!({ "host": host, "path": path, "code": e.code }),
         };
         self.core.audit.record("net.fetch", Some(app_id), detail);
+        self.resolve_window(app_id, window_key, call_id, &result);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_credential_fetched(
+        &mut self,
+        app_id: &str,
+        window_key: &str,
+        call_id: &str,
+        credential_id: &str,
+        host: &str,
+        path: &str,
+        result: Result<Value, CapError>,
+    ) {
+        let detail = match &result {
+            Ok(v) => json!({
+                "credential": credential_id,
+                "host": host,
+                "path": path,
+                "status": v.get("status"),
+                "bytes": v.get("bytes"),
+            }),
+            Err(e) => json!({
+                "credential": credential_id,
+                "host": host,
+                "path": path,
+                "code": e.code,
+            }),
+        };
+        self.core
+            .audit
+            .record("credential.request", Some(app_id), detail);
         self.resolve_window(app_id, window_key, call_id, &result);
     }
 
@@ -8347,6 +8658,10 @@ fn is_shell_cap(cap: &str) -> bool {
             | "storage.read"
             | "storage.write"
             | "storage.remove"
+            | "credential.save"
+            | "credential.list"
+            | "credential.delete"
+            | "credential.request"
     )
 }
 
@@ -8795,6 +9110,10 @@ mod tests {
             "pkg.read",
             "pkg.install",
             "pkg.catalog",
+            "credential.save",
+            "credential.list",
+            "credential.delete",
+            "credential.request",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }

@@ -339,6 +339,11 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.7",
         perm: None,
     },
+    CapDescriptor {
+        name: "credential.request",
+        since: "0.7",
+        perm: Some("net.fetch"),
+    },
 ];
 
 /// 一个权限族：面板「权限详情」按域分组展示用的标签。

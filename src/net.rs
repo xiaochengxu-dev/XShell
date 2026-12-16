@@ -30,6 +30,8 @@ use crate::util::normalize_rel_path;
 pub const MAX_FETCH_BODY: u64 = 4 * 1024 * 1024;
 /// `net.fetch` POST body 上限（64KB）。
 pub const MAX_POST_BODY: usize = 64 * 1024;
+/// 页面凭据代理的单次请求/响应体上限。
+pub const MAX_CREDENTIAL_BODY: usize = 16 * 1024 * 1024;
 /// URL 长度上限。
 pub const MAX_URL_LEN: usize = 2048;
 /// manifest 静态 hosts 上限。
@@ -426,6 +428,13 @@ fn header_str<'a>(res: &'a ureq::http::Response<ureq::Body>, name: &str) -> Opti
     res.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
+fn response_headers(res: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
+    FETCH_RESPONSE_HEADERS
+        .iter()
+        .filter_map(|name| header_str(res, name).map(|v| ((*name).to_string(), v.to_string())))
+        .collect()
+}
+
 /// GET 并手动跟随重定向（≤3 跳，每跳重做 `policy.check`）。
 fn get_following(
     agent: &ureq::Agent,
@@ -480,6 +489,78 @@ pub struct FetchOutcome {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+}
+
+pub struct CredentialRequestSpec {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub timeout: Duration,
+}
+
+pub struct CredentialRequestOutcome {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// 页面凭据代理使用：任意受支持方法、二进制请求/响应体，最多 16 MiB。
+///
+/// 仍走同一个 `NetPolicy`（自身 origin / 声明 hosts / 用户批准 hosts）和同一套
+/// `Authorization` 主机限制；不跟随重定向，避免跨主机转发凭据。
+pub fn request_credential(
+    policy: &NetPolicy,
+    spec: &CredentialRequestSpec,
+) -> Result<CredentialRequestOutcome, CapError> {
+    let method = spec.method.trim().to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "DELETE") {
+        return Err(CapError::new(
+            "EINVAL",
+            "method 只支持 GET/HEAD/POST/PUT/DELETE",
+        ));
+    }
+    if spec.body.len() > MAX_CREDENTIAL_BODY {
+        return Err(CapError::new(
+            "ETOOLARGE",
+            format!("请求体超过 {}MiB", MAX_CREDENTIAL_BODY / 1024 / 1024),
+        ));
+    }
+    let url = policy.check(&spec.url, true)?;
+    if has_auth_header(&spec.headers) && !policy.is_trusted(&url) {
+        return Err(deny(
+            "EPERM",
+            "凭据/Authorization 只允许发给自身 origin 或已批准的主机",
+            "auth",
+        ));
+    }
+    let agent = build_agent(spec.timeout);
+    let mut request = ureq::http::Request::builder()
+        .method(method.as_str())
+        .uri(url.as_str());
+    for (k, v) in &spec.headers {
+        request = request.header(k.as_str(), v.as_str());
+    }
+    let request = request
+        .body(spec.body.clone())
+        .map_err(|e| deny("EIO", format!("构造请求失败：{e}"), "request"))?;
+    let response = agent.run(request).map_err(map_ureq_error)?;
+    let status = response.status().as_u16();
+    let headers = response_headers(&response);
+    let mut body = response.into_body();
+    let bytes = body
+        .with_config()
+        .limit(MAX_CREDENTIAL_BODY as u64 + 1)
+        .read_to_vec()
+        .map_err(|e| deny("EIO", format!("读取响应失败：{e}"), "network"))?;
+    if bytes.len() > MAX_CREDENTIAL_BODY {
+        return Err(CapError::new("ETOOLARGE", "响应体超过 16MiB"));
+    }
+    Ok(CredentialRequestOutcome {
+        status,
+        headers,
+        body: bytes,
+    })
 }
 
 const FETCH_RESPONSE_HEADERS: &[&str] = &[
@@ -2704,5 +2785,69 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.code, "EPERM");
+    }
+
+    #[test]
+    fn credential_request_forwards_method_body_and_headers() {
+        use std::io::{Read as _, Write as _};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            assert!(head.starts_with("PUT /x HTTP/1.1"), "{head}");
+            assert!(
+                head.to_ascii_lowercase().contains("content-length: 5"),
+                "{head}"
+            );
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("authorization: bearer test"),
+                "{head}"
+            );
+            let mut body = buf[header_end + 4..].to_vec();
+            while body.len() < 5 {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(&body[..5], b"hello");
+            stream
+                .write_all(b"HTTP/1.1 201 Created\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let url = format!("http://{addr}/x");
+        let policy = local_policy(&url);
+        let out = request_credential(
+            &policy,
+            &CredentialRequestSpec {
+                url,
+                method: "PUT".into(),
+                headers: vec![("authorization".into(), "Bearer test".into())],
+                body: b"hello".to_vec(),
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status, 201);
+        assert_eq!(out.body, b"ok");
+        assert!(
+            out.headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "text/plain")
+        );
+        server.join().unwrap();
     }
 }
