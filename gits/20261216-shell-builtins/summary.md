@@ -45,7 +45,7 @@
 ## 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：276 passed（example 6 passed）。
+- `cargo test --locked --all-targets`：279 passed（example 6 passed）。
 - `cargo build --release --locked`：0.9.0（bridge 0.6）；`tools/check-exe.ps1` 0 失败。
 - 根仓 `doc-check --strict` / `terms-check`：通过；面板内嵌 JS `node --check`：通过。
 - 音匣/墨匣/云匣迁移检查：各自语法、门禁、单测通过（音匣 plugin L1 / UI / store；墨匣
@@ -63,12 +63,14 @@
 - COS 连接模型：一个壳可维护多个连接（id / 桶 / 地域），密钥进 Windows 凭据管理器；默认连接 +
   App 按连接覆盖（`storage_overrides`，schema v8），COS 页面不再逐个 App 绑定；备份/恢复覆盖覆盖关系。
 - 壳服务侧 S3 网关：服务插件拿随机 token 的本机 endpoint，由壳代签转发；xdrive 接入壳网关，
-  不再直接拿 SecretId/SecretKey，旧壳回退保留；当前 xdrive 仍映射桶根。
+  不再直接拿 SecretId/SecretKey，旧壳回退保留。
+- 服务侧前缀：`cos_gateway.prefix` 把对象键、ListObjects 前缀/响应与 CopySource 映射到
+  `apps/<app_id>/`；xdrive 已声明该字段，首次启用把桶根旧对象服务端复制到新前缀（保留原件）。
 - 页面级用户凭据：索引在 `secrets/page/<app_id>.json`，字段值在 Windows 凭据管理器；
   `credential.save/list/delete` 无读取值接口；`credential.request` 壳内代发（basic/bearer/header/query/cos-s3，
   走同一网络白名单，16 MiB 上限）；`credential.encrypt/decrypt` 在壳内做 PBKDF2-SHA256 + AES-GCM。
 - 页面密钥单字段更新：`credential.patch`（SecretId / SecretKey 可分开更新，不向页面回读旧值）。
-- 墨匣已迁 WebDAV/COS/加密口令到壳（新壳 + `net.fetch` 权限 + 主机批准）；音匣插件密钥与 xdrive
-  前缀迁移仍未完成。
+- 墨匣已迁 WebDAV/COS/加密口令到壳（新壳 + `net.fetch` 权限 + 主机批准）；音匣插件密钥迁移
+  仍未完成。
 
 真源与完整实现记录见 `docs/xshell-v0.9-壳内置插件与云存储.md`。

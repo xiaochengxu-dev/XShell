@@ -54,6 +54,8 @@ pub struct SvcSecret {
     pub purpose: String,
     /// （角色, 环境量名），角色如 `access_key` / `secret_key`；按角色排序，保证 hash 稳定。
     pub env: Vec<(String, String)>,
+    /// 仅 cos_gateway：壳网关按 `apps/<app_id>/` 给对象请求加前缀。
+    pub prefix: bool,
 }
 
 /// 启动时注入给子进程的凭据：只在内存，**不实现 Debug**（防止被日志打印）。
@@ -126,6 +128,12 @@ impl Spec {
         if let Some(gw) = &self.cos_gateway {
             feed("cos-gateway:");
             feed(&gw.purpose);
+            feed("\u{1e}");
+            feed(if gw.prefix {
+                "prefix:app"
+            } else {
+                "prefix:root"
+            });
             feed("\u{1e}");
             for (role, name) in &gw.env {
                 feed(role);

@@ -233,8 +233,11 @@
 ### 6.5 与云匣 xdrive 的关系
 
 - 云匣现在的 COS/S3 驱动在 `xdrive-server` 里，继续保留，服务网盘的大文件与目录语义。
-- 壳内置 COS 面向「**壳元数据 + App 配置 / 小状态**」；不迁移 xdrive，也不要求云匣立刻改用它。
-- 以后可以把 xdrive 的 COS 驱动收敛到壳内置 COS；那是另一阶段，不在 v0.9 验收里。
+- 壳内置 COS 面向「**壳元数据 + App 配置 / 小状态**」；xdrive 的服务侧读写另走 S3 网关，
+  不复用页面的 `storage.*` 小对象接口。
+- 服务网关支持 `cos_gateway.prefix: true`：对象请求映射到 `apps/<app_id>/`，ListObjects 的
+  `prefix` 自动加上 App 前缀并剥离响应里的前缀；CopySource 同样加前缀。首次启用时把桶根旧对象
+  服务端复制到新前缀（保留原件，写迁移标记）。xdrive 已启用该字段。
 
 ### 6.6 实现建议
 
@@ -512,7 +515,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：276 passed（另有 example 6 passed）。
+- `cargo test --locked --all-targets`：279 passed（另有 example 6 passed）。
 - `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

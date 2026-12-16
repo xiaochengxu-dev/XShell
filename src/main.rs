@@ -5249,7 +5249,8 @@ impl Shell {
                     cfg.profile_id
                 )
             })?;
-            let endpoint = crate::cos_gateway::endpoint_for(&self.core.data_root.root, app_id)?;
+            let endpoint =
+                crate::cos_gateway::endpoint_for(&self.core.data_root.root, app_id, gw.prefix)?;
             let mut values = serde_json::Map::new();
             for (role, name) in &gw.env {
                 let value = match role.as_str() {
@@ -5278,6 +5279,7 @@ impl Shell {
                     "connection": cfg.profile_id,
                     "bucket": cfg.bucket,
                     "region": cfg.region,
+                    "prefix": gw.prefix,
                 }),
             );
         }

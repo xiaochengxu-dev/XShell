@@ -397,6 +397,46 @@ impl Client {
         Ok(())
     }
 
+    /// 服务端复制（同桶）。只用于壳的旧数据前缀迁移，避免大对象经过内存。
+    pub fn copy_object(
+        &self,
+        creds: &Creds,
+        bucket: &str,
+        region: &str,
+        src_key: &str,
+        dst_key: &str,
+    ) -> Result<(), String> {
+        if !valid_copy_key(src_key) || !valid_copy_key(dst_key) {
+            return Err("对象 key 不合法".into());
+        }
+        let host = bucket_host(bucket, region)?;
+        let path = encode_path(dst_key);
+        let source = format!("/{bucket}{}", encode_path(src_key));
+        let mut auth = gateway_auth_headers(
+            "PUT",
+            &host,
+            &path,
+            "",
+            creds,
+            region,
+            &[("x-amz-copy-source", source.clone())],
+        )?;
+        auth.push(("x-amz-copy-source".into(), source));
+        let url = format!("https://{host}{path}");
+        let auth = AuthHeaders {
+            host,
+            headers: auth,
+        };
+        let body = self.send("PUT", &url, &auth, Some(b""), 256 * 1024)?;
+        if !(200..300).contains(&body.status) {
+            return Err(http_error("复制对象", body.status, &body.bytes));
+        }
+        if String::from_utf8_lossy(&body.bytes).contains("<Error>") {
+            return Err("COS 复制对象失败（200 响应内带 Error）".into());
+        }
+        Ok(())
+    }
+
     fn send(
         &self,
         method: &str,
@@ -438,6 +478,14 @@ impl Client {
             .read_to_vec()
             .map_err(|e| format!("读取 COS 响应失败：{e}"))?;
         Ok(HttpResponse { status, bytes })
+    }
+}
+
+fn valid_copy_key(key: &str) -> bool {
+    if let Some(rest) = key.strip_suffix('/') {
+        !rest.is_empty() && valid_key(rest)
+    } else {
+        valid_key(key)
     }
 }
 
@@ -632,7 +680,7 @@ fn authorize_for_test(
         .unwrap_or_default()
 }
 
-fn canonical_query(pairs: &[(String, String)]) -> String {
+pub fn canonical_query(pairs: &[(String, String)]) -> String {
     let mut v: Vec<(String, String)> = pairs
         .iter()
         .map(|(k, val)| {
@@ -647,6 +695,30 @@ fn canonical_query(pairs: &[(String, String)]) -> String {
         .map(|(k, val)| format!("{k}={val}"))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// 服务端网关加前缀时，改 ListObjectsV2 的 `prefix` 参数；不是 list 请求返回 None。
+pub fn prefix_list_query(query: &str, prefix: &str) -> Option<String> {
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !pairs.iter().any(|(k, v)| k == "list-type" && v == "2") {
+        return None;
+    }
+    let mut out: Vec<(String, String)> = Vec::with_capacity(pairs.len() + 1);
+    let mut saw_prefix = false;
+    for (k, v) in pairs {
+        if k == "prefix" {
+            out.push((k, format!("{prefix}{v}")));
+            saw_prefix = true;
+        } else {
+            out.push((k, v));
+        }
+    }
+    if !saw_prefix {
+        out.push(("prefix".into(), prefix.to_string()));
+    }
+    Some(canonical_query(&out))
 }
 
 fn encode_path(key: &str) -> String {
@@ -933,6 +1005,19 @@ mod tests {
             q,
             "delimiter=%2F&list-type=2&prefix=docs%2F%E6%8A%A5%E5%91%8A%202026%2F"
         );
+    }
+
+    #[test]
+    fn prefix_list_query_adds_and_encodes_app_prefix() {
+        assert_eq!(
+            prefix_list_query("list-type=2&prefix=docs%2F", "apps/app/"),
+            Some("list-type=2&prefix=apps%2Fapp%2Fdocs%2F".into())
+        );
+        assert_eq!(
+            prefix_list_query("list-type=2", "apps/app/"),
+            Some("list-type=2&prefix=apps%2Fapp%2F".into())
+        );
+        assert_eq!(prefix_list_query("versioning", "apps/app/"), None);
     }
 
     #[test]

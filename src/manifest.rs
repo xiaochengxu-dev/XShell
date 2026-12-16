@@ -81,6 +81,9 @@ struct RawSecret {
     /// 环境量名 → 角色（如 `access_key` → `XDRIVE_S3_ACCESS_KEY`）。
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
+    /// 仅 `cos_gateway` 支持：网关按 `apps/<app_id>/` 给对象加前缀（旧壳忽略）。
+    #[serde(default)]
+    prefix: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -638,6 +641,11 @@ fn parse_secrets(
     }
     let mut out = Vec::with_capacity(raws.len());
     for r in raws {
+        if r.prefix {
+            return Err(format!(
+                "svc.{svc_id} 的 secrets 不支持 prefix（只允许 cos_gateway 使用）"
+            ));
+        }
         let purpose = r.purpose.as_deref().unwrap_or("").trim().to_string();
         if purpose.is_empty()
             || purpose.len() > 32
@@ -686,7 +694,11 @@ fn parse_secrets(
         {
             return Err(format!("svc.{svc_id} 重复声明了凭据用途 {purpose}"));
         }
-        out.push(crate::service::SvcSecret { purpose, env });
+        out.push(crate::service::SvcSecret {
+            purpose,
+            env,
+            prefix: false,
+        });
     }
     Ok(out)
 }
@@ -746,7 +758,11 @@ fn parse_cos_gateway(
             "svc.{svc_id} 的 cos_gateway 必须声明 endpoint 角色"
         ));
     }
-    Ok(Some(crate::service::SvcSecret { purpose, env }))
+    Ok(Some(crate::service::SvcSecret {
+        purpose,
+        env,
+        prefix: r.prefix,
+    }))
 }
 
 /// 环境量名：大写字母开头，只含大写字母/数字/_，≤64。
@@ -1224,11 +1240,21 @@ mod tests {
         with.secrets = vec![SvcSecret {
             purpose: "storage".into(),
             env: vec![("access_key".to_string(), "XDRIVE_S3_ACCESS_KEY".to_string())],
+            prefix: false,
         }];
         assert_ne!(base.hash(), with.hash(), "多声明一个用途必须换 hash");
         let mut renamed = with.clone();
         renamed.secrets[0].env = vec![("access_key".to_string(), "OTHER_KEY".to_string())];
         assert_ne!(with.hash(), renamed.hash(), "换环境量名也要换 hash");
+        let mut gateway = base.clone();
+        gateway.cos_gateway = Some(SvcSecret {
+            purpose: "storage".into(),
+            env: vec![("endpoint".to_string(), "XDRIVE_S3_ENDPOINT".to_string())],
+            prefix: false,
+        });
+        let mut prefixed = gateway.clone();
+        prefixed.cos_gateway.as_mut().unwrap().prefix = true;
+        assert_ne!(gateway.hash(), prefixed.hash(), "启用前缀也要换 hash");
     }
 
     #[test]
@@ -1236,12 +1262,13 @@ mod tests {
         let decl = concat!(
             r#""health":"/api/healthz","auth":"shell","#,
             r#""secrets":[{"purpose":"storage","env":{"access_key":"XDRIVE_S3_ACCESS_KEY","secret_key":"XDRIVE_S3_SECRET_KEY"}}],"#,
-            r#""cos_gateway":{"purpose":"storage","env":{"endpoint":"XDRIVE_S3_ENDPOINT","bucket":"XDRIVE_S3_BUCKET"}}"#
+            r#""cos_gateway":{"purpose":"storage","prefix":true,"env":{"endpoint":"XDRIVE_S3_ENDPOINT","bucket":"XDRIVE_S3_BUCKET"}}"#
         );
         let ok = good_svc().replace(r#""health":"/api/healthz""#, decl);
         let decls = parse_declarations(&svc_json(&ok), "https://netdisk.xiaochengxu.dev").unwrap();
         let gateway = decls[0].cos_gateway.as_ref().unwrap();
         assert_eq!(gateway.purpose, "storage");
+        assert!(gateway.prefix);
         assert_eq!(
             gateway.env,
             vec![

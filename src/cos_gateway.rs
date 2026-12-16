@@ -24,7 +24,13 @@ const MAX_BODY_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 
 struct Tokens {
     by_app: HashMap<String, String>,
-    by_token: HashMap<String, String>,
+    by_token: HashMap<String, Grant>,
+}
+
+#[derive(Clone)]
+struct Grant {
+    app_id: String,
+    prefix: bool,
 }
 
 struct Gateway {
@@ -39,12 +45,15 @@ struct Gateway {
 static GATEWAY: OnceLock<Result<Arc<Gateway>, String>> = OnceLock::new();
 
 /// 为某个 App 取得（首次时启动）网关 endpoint。endpoint 自带 token。
-pub fn endpoint_for(data_root: &Path, app_id: &str) -> Result<String, String> {
+pub fn endpoint_for(data_root: &Path, app_id: &str, prefix: bool) -> Result<String, String> {
     let gw = match GATEWAY.get_or_init(|| start(data_root)) {
         Ok(gw) => gw.clone(),
         Err(e) => return Err(e.clone()),
     };
-    Ok(gw.endpoint_for(app_id))
+    if prefix {
+        gw.ensure_prefix_migration(app_id)?;
+    }
+    Ok(gw.endpoint_for(app_id, prefix))
 }
 
 fn start(data_root: &Path) -> Result<Arc<Gateway>, String> {
@@ -85,24 +94,127 @@ fn start(data_root: &Path) -> Result<Arc<Gateway>, String> {
 }
 
 impl Gateway {
-    fn endpoint_for(&self, app_id: &str) -> String {
+    fn endpoint_for(&self, app_id: &str, prefix: bool) -> String {
         let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(token) = tokens.by_app.get(app_id) {
+        let key = format!("{app_id}:{}", if prefix { "app" } else { "root" });
+        if let Some(token) = tokens.by_app.get(&key) {
             return format!("http://{}/{}", self.addr, token);
         }
+        // 同一 App 切换 root/prefix 时，旧 token 立即失效，避免两种作用域并存。
+        let old_keys: Vec<String> = tokens
+            .by_app
+            .keys()
+            .filter(|k| k.starts_with(&format!("{app_id}:")))
+            .cloned()
+            .collect();
+        for old_key in old_keys {
+            if let Some(old_token) = tokens.by_app.remove(&old_key) {
+                tokens.by_token.remove(&old_token);
+            }
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
-        tokens.by_app.insert(app_id.to_string(), token.clone());
-        tokens.by_token.insert(token.clone(), app_id.to_string());
+        tokens.by_app.insert(key, token.clone());
+        tokens.by_token.insert(
+            token.clone(),
+            Grant {
+                app_id: app_id.to_string(),
+                prefix,
+            },
+        );
         format!("http://{}/{}", self.addr, token)
     }
 
-    fn app_for(&self, token: &str) -> Option<String> {
+    fn grant_for(&self, token: &str) -> Option<Grant> {
         self.tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .by_token
             .get(token)
             .cloned()
+    }
+
+    /// 旧壳把 xdrive 放在桶根；启用 `apps/<app_id>/` 前缀前，先把桶根对象复制到新前缀。
+    ///
+    /// 复制保留原件、不删数据；迁移标记按桶/地域/前缀记录，避免每次启动重复复制。
+    fn ensure_prefix_migration(&self, app_id: &str) -> Result<(), String> {
+        if app_id.is_empty()
+            || !app_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("app id 不合法，无法执行 COS 前缀迁移".into());
+        }
+        let cfg = load_config(self)?;
+        let prefix = crate::cos::app_prefix(app_id);
+        let marker = self
+            .data_root
+            .join("builtins")
+            .join("cos")
+            .join("prefix-migrations")
+            .join(format!("{app_id}.json"));
+        if let Ok(raw) = std::fs::read_to_string(&marker)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && v.get("bucket").and_then(|x| x.as_str()) == Some(cfg.bucket.as_str())
+            && v.get("region").and_then(|x| x.as_str()) == Some(cfg.region.as_str())
+            && v.get("prefix").and_then(|x| x.as_str()) == Some(prefix.as_str())
+        {
+            return Ok(());
+        }
+
+        let profile = crate::secrets::Profiles::new(&self.data_root)
+            .get(&cfg.profile_id)
+            .ok_or_else(|| "壳 COS 连接的凭据不存在".to_string())?;
+        let (ak, sk) = profile.read_values()?;
+        let creds = crate::cos::Creds {
+            access_key: ak,
+            secret_key: sk,
+        };
+        let client = crate::cos::Client::new();
+        let objects = client.list_objects(&creds, &cfg.bucket, &cfg.region, "")?;
+        let mut migrated = 0usize;
+        for obj in objects {
+            let top = obj.key.split('/').next().unwrap_or("");
+            if top == "apps" || top == "xshell" {
+                continue;
+            }
+            let dst = format!("{prefix}{}", obj.key);
+            client.copy_object(&creds, &cfg.bucket, &cfg.region, &obj.key, &dst)?;
+            migrated += 1;
+        }
+        if let Some(dir) = marker.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建前缀迁移标记目录失败：{e}"))?;
+        }
+        let body = serde_json::json!({
+            "bucket": cfg.bucket,
+            "region": cfg.region,
+            "prefix": prefix,
+            "migrated": migrated,
+            "at": crate::util::now_ms(),
+        });
+        let tmp = marker.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("写前缀迁移标记失败：{e}"))?;
+        std::fs::rename(&tmp, &marker).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("替换前缀迁移标记失败：{e}")
+        })?;
+        self.audit.record(
+            "cos.prefix_migrate",
+            Some(app_id),
+            serde_json::json!({
+                "bucket": cfg.bucket,
+                "migrated": migrated,
+                "prefix": prefix,
+            }),
+        );
+        Ok(())
     }
 }
 
@@ -135,11 +247,13 @@ fn handle_client(mut stream: TcpStream, gateway: Arc<Gateway>) {
 fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, String)> {
     let head = read_head(stream).map_err(|e| (400, "BadRequest".into(), e))?;
     let (path, query) = split_target(&head.target);
+    let mut query = query.to_string();
     let rest = path.strip_prefix('/').unwrap_or(&path);
     let (token, tail) = rest.split_once('/').unwrap_or((rest, ""));
-    let app_id = gateway
-        .app_for(token)
+    let grant = gateway
+        .grant_for(token)
         .ok_or_else(|| (403, "AccessDenied".into(), "COS 网关 token 无效".into()))?;
+    let app_id = grant.app_id;
     let (bucket_hint, key) = if tail.is_empty() {
         ("", "")
     } else if let Some((bucket, key)) = tail.split_once('/') {
@@ -172,6 +286,23 @@ fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, 
             json!({ "method": "PUT", "key": "", "status": 200, "op": "EnsureBucket" }),
         );
         return Ok(());
+    }
+
+    let app_prefix = if grant.prefix {
+        crate::cos::app_prefix(&app_id)
+    } else {
+        String::new()
+    };
+    let mut key = key.to_string();
+    let mut is_list = false;
+    if !app_prefix.is_empty() {
+        if !key.is_empty() {
+            key = format!("{app_prefix}{key}");
+        }
+        if let Some(prefixed) = crate::cos::prefix_list_query(&query, &app_prefix) {
+            query = prefixed;
+            is_list = true;
+        }
     }
 
     let expect_continue = head
@@ -230,7 +361,10 @@ fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, 
     for (name, value) in &head.headers {
         match name.as_str() {
             "content-type" => extra_signed.push(("content-type", value.clone())),
-            "x-amz-copy-source" => extra_signed.push(("x-amz-copy-source", value.clone())),
+            "x-amz-copy-source" => extra_signed.push((
+                "x-amz-copy-source",
+                prefix_copy_source(value, &cfg.bucket, &app_prefix),
+            )),
             _ => {}
         }
     }
@@ -238,7 +372,7 @@ fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, 
         method,
         &host,
         &canonical_path,
-        query,
+        &query,
         &creds,
         &cfg.region,
         &extra_signed,
@@ -261,7 +395,12 @@ fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, 
         ) {
             continue;
         }
-        forward_headers.push((name.clone(), value.clone()));
+        let value = if name == "x-amz-copy-source" {
+            prefix_copy_source(value, &cfg.bucket, &app_prefix)
+        } else {
+            value.clone()
+        };
+        forward_headers.push((name.clone(), value));
     }
     forward_headers.push(("accept-encoding".into(), "identity".into()));
     forward_headers.extend(auth);
@@ -283,11 +422,23 @@ fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, 
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let response_body = response.into_body();
+    let mut response_body = Some(response.into_body());
     let reason = ureq::http::StatusCode::from_u16(status)
         .ok()
         .and_then(|s| s.canonical_reason())
         .unwrap_or("");
+    let mut rewritten: Option<Vec<u8>> = None;
+    if is_list && !app_prefix.is_empty() && method != "HEAD" && status != 204 && status != 304 {
+        if let Some(body) = response_body.take() {
+            let reader = body.into_reader();
+            let mut bytes = Vec::new();
+            reader
+                .take(16 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|e| (502, "BadGateway".into(), format!("读取列表响应失败：{e}")))?;
+            rewritten = Some(strip_prefix_xml(&bytes, &app_prefix));
+        }
+    }
     let mut out = Vec::new();
     out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
     for (name, value) in &response_headers {
@@ -297,12 +448,24 @@ fn serve(stream: &mut TcpStream, gateway: &Gateway) -> Result<(), (u16, String, 
         ) {
             continue;
         }
+        if rewritten.is_some() && name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    if let Some(bytes) = &rewritten {
+        out.extend_from_slice(format!("content-length: {}\r\n", bytes.len()).as_bytes());
     }
     out.extend_from_slice(b"connection: close\r\n\r\n");
     stream.write_all(&out).map_err(write_err)?;
-    if method != "HEAD" && status != 204 && status != 304 {
-        let mut reader = response_body.into_reader();
+    if let Some(bytes) = rewritten {
+        stream.write_all(&bytes).map_err(write_err)?;
+    } else if method != "HEAD"
+        && status != 204
+        && status != 304
+        && let Some(body) = response_body
+    {
+        let mut reader = body.into_reader();
         std::io::copy(&mut reader, stream).map_err(write_err)?;
     }
     stream.flush().map_err(write_err)?;
@@ -393,6 +556,33 @@ fn split_target(target: &str) -> (String, &str) {
     };
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     (path.to_string(), query)
+}
+
+fn prefix_copy_source(value: &str, bucket: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return value.to_string();
+    }
+    let (lead, rest) = if let Some(rest) = value.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        ("", value)
+    };
+    let Some((src_bucket, key)) = rest.split_once('/') else {
+        return value.to_string();
+    };
+    if src_bucket != bucket {
+        return value.to_string();
+    }
+    format!("{lead}{src_bucket}/{prefix}{key}")
+}
+
+fn strip_prefix_xml(body: &[u8], prefix: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    let key = format!("<Key>{prefix}");
+    let cp = format!("<Prefix>{prefix}");
+    text.replace(&key, "<Key>")
+        .replace(&cp, "<Prefix>")
+        .into_bytes()
 }
 
 fn spool_body(
@@ -551,6 +741,38 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_copy_source_only_for_the_same_bucket() {
+        assert_eq!(
+            prefix_copy_source("/bucket/src/a.txt", "bucket", "apps/app/"),
+            "/bucket/apps/app/src/a.txt"
+        );
+        assert_eq!(
+            prefix_copy_source("bucket/src/a.txt", "bucket", "apps/app/"),
+            "bucket/apps/app/src/a.txt"
+        );
+        assert_eq!(
+            prefix_copy_source("/other/src/a.txt", "bucket", "apps/app/"),
+            "/other/src/a.txt"
+        );
+        assert_eq!(
+            prefix_copy_source("/bucket/src/a.txt", "bucket", ""),
+            "/bucket/src/a.txt"
+        );
+    }
+
+    #[test]
+    fn strips_app_prefix_from_list_xml() {
+        let out = strip_prefix_xml(
+            b"<ListBucketResult><Prefix>apps/app/docs/</Prefix><Contents><Key>apps/app/docs/a.txt</Key></Contents></ListBucketResult>",
+            "apps/app/",
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("<Prefix>docs/</Prefix>"), "{text}");
+        assert!(text.contains("<Key>docs/a.txt</Key>"), "{text}");
+        assert!(!text.contains("apps/app/"), "{text}");
+    }
+
+    #[test]
     fn forwards_file_body_with_content_length() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -636,8 +858,7 @@ mod tests {
             };
             let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
             seen_tx.send(head).unwrap();
-            let body =
-                "<ListBucketResult><Contents><Key>docs/a.txt</Key></Contents></ListBucketResult>";
+            let body = "<ListBucketResult><Prefix>apps/app/docs/</Prefix><Contents><Key>apps/app/docs/a.txt</Key></Contents></ListBucketResult>";
             stream
                 .write_all(
                     format!(
@@ -680,8 +901,14 @@ mod tests {
             addr: "127.0.0.1:1".parse().unwrap(),
             data_root: root.clone(),
             tokens: Mutex::new(Tokens {
-                by_app: HashMap::from([("app".to_string(), "tok".to_string())]),
-                by_token: HashMap::from([("tok".to_string(), "app".to_string())]),
+                by_app: HashMap::from([("app:app".to_string(), "tok".to_string())]),
+                by_token: HashMap::from([(
+                    "tok".to_string(),
+                    Grant {
+                        app_id: "app".to_string(),
+                        prefix: true,
+                    },
+                )]),
             }),
             agent: ureq::Agent::new_with_config(config),
             audit: crate::audit::Audit::new(&root),
@@ -704,12 +931,14 @@ mod tests {
         client.read_to_end(&mut response).unwrap();
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("docs/a.txt"), "{response}");
+        assert!(response.contains("<Key>docs/a.txt</Key>"), "{response}");
+        assert!(response.contains("<Prefix>docs/</Prefix>"), "{response}");
+        assert!(!response.contains("apps/app/"), "{response}");
         server.join().unwrap();
         fake_thread.join().unwrap();
         let seen = seen_rx.recv().unwrap();
         assert!(
-            seen.starts_with("GET /?list-type=2&prefix=docs%2F"),
+            seen.starts_with("GET /?list-type=2&prefix=apps%2Fapp%2Fdocs%2F"),
             "{seen}"
         );
         assert!(
