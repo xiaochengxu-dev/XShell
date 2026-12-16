@@ -29,6 +29,7 @@ mod media;
 mod model;
 mod net;
 mod overlay;
+mod page_crypto;
 mod page_secrets;
 mod panel;
 mod paths;
@@ -4552,6 +4553,7 @@ impl Shell {
                     fields,
                 )
                 .map_err(|e| CapError::new("EIO", e))?;
+                page_crypto::forget(app_id, &id);
                 self.core.audit.record(
                     "credential.save",
                     Some(app_id),
@@ -4573,6 +4575,7 @@ impl Shell {
                 let id = str_arg(args, "id")?;
                 let removed = page_secrets::delete(&self.core.data_root.root, app_id, &id)
                     .map_err(|e| CapError::new("EIO", e))?;
+                page_crypto::forget(app_id, &id);
                 self.core.audit.record(
                     "credential.delete",
                     Some(app_id),
@@ -4581,6 +4584,68 @@ impl Shell {
                 Ok(Some(json!({ "ok": true, "removed": removed })))
             }
             "credential.request" => self.credential_request(app_id, window_key, args, call_id),
+            "credential.encrypt" => {
+                let id = str_arg(args, "id")?;
+                let field = args
+                    .get("field")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("passphrase");
+                let salt = str_arg(args, "salt")?;
+                let text = str_arg(args, "text")?;
+                let prefix = str_arg(args, "prefix")?;
+                let payload = page_crypto::encrypt(
+                    &self.core.data_root.root,
+                    app_id,
+                    &id,
+                    field,
+                    &salt,
+                    &text,
+                    &prefix,
+                )
+                .map_err(|e| CapError::new("EINVAL", e))?;
+                self.core.audit.record(
+                    "credential.encrypt",
+                    Some(app_id),
+                    json!({
+                        "id": id,
+                        "field": field,
+                        "bytes": text.len(),
+                        "prefix": prefix,
+                    }),
+                );
+                Ok(Some(json!({ "payload": payload })))
+            }
+            "credential.decrypt" => {
+                let id = str_arg(args, "id")?;
+                let field = args
+                    .get("field")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("passphrase");
+                let salt = str_arg(args, "salt")?;
+                let payload = str_arg(args, "payload")?;
+                let prefix = str_arg(args, "prefix")?;
+                let text = page_crypto::decrypt(
+                    &self.core.data_root.root,
+                    app_id,
+                    &id,
+                    field,
+                    &salt,
+                    &payload,
+                    &prefix,
+                )
+                .map_err(|e| CapError::new("EINVAL", e))?;
+                self.core.audit.record(
+                    "credential.decrypt",
+                    Some(app_id),
+                    json!({
+                        "id": id,
+                        "field": field,
+                        "bytes": payload.len(),
+                        "prefix": prefix,
+                    }),
+                );
+                Ok(Some(json!({ "text": text })))
+            }
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 
@@ -8662,6 +8727,8 @@ fn is_shell_cap(cap: &str) -> bool {
             | "credential.list"
             | "credential.delete"
             | "credential.request"
+            | "credential.encrypt"
+            | "credential.decrypt"
     )
 }
 
@@ -9114,6 +9181,8 @@ mod tests {
             "credential.list",
             "credential.delete",
             "credential.request",
+            "credential.encrypt",
+            "credential.decrypt",
         ] {
             assert!(is_shell_cap(cap), "{cap} 必须走壳运行态分发");
         }

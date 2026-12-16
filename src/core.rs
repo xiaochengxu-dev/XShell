@@ -406,6 +406,7 @@ impl Core {
         let _ = std::fs::remove_dir_all(self.data_root.app_tmp_dir(app_id));
         if purge_data {
             let _ = crate::page_secrets::delete_all(&self.data_root.root, app_id);
+            crate::page_crypto::forget_app(app_id);
             let _ = std::fs::remove_dir_all(&app_dir);
         }
         self.audit.record(
@@ -486,6 +487,7 @@ impl Core {
         let mut freed = 0u64;
         if remove_data {
             let _ = crate::page_secrets::delete_all(&self.data_root.root, app_id);
+            crate::page_crypto::forget_app(app_id);
             let p = self.data_root.app_dir(app_id);
             if p.is_dir() {
                 freed += dir_usage(&p).0;

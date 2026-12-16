@@ -265,6 +265,10 @@
   - `cos-s3`：`access_key_field` / `secret_key_field` 与可选 `region`（默认从 COS 域名推导），壳内生成 S3 SigV4；
   - `none`：无认证。
   返回 `{status, headers, body, bodyEncoding:"base64", bytes}`；壳只按字段名取凭据，字段值不返回页面。
+- `credential.encrypt` / `credential.decrypt`（无网络权限）：壳用页面凭据里的口令做
+  PBKDF2-SHA256 150000 次 → AES-256-GCM（12 字节随机 IV），输出/输入格式由 `prefix` 指定
+  （墨匣为 `XNOTE-ENC1`）；派生密钥按 App + 凭据 + 字段 + salt 缓存在壳内存，凭据更新/删除时失效。
+  页面只拿密文/明文，拿不到口令。单次明文上限 8 MiB。
 
 ## 7. 壳状态备份（元数据 + App 配置）
 
@@ -376,6 +380,7 @@
 | bridge | 新增 `storage.info/list/read/write/remove` 与 `plugin.report`；`BRIDGE_VERSION` 0.5 → 0.6 | 旧 App 不调用即不受影响；新 App 用 `sys.info.caps` 探测 |
 | bridge | 增补 `credential.save/list/delete`；`BRIDGE_VERSION` 0.6 → 0.7 | 新能力无读取值接口；旧 App 不调用即不受影响 |
 | bridge | 增补 `credential.request`（需要 `net.fetch` 权限） | 页面只按字段名取用；受同一套网络白名单约束 |
+| bridge | 增补 `credential.encrypt/decrypt`（本地 PBKDF2 + AES-GCM） | 页面不接触口令与派生密钥；格式由调用方 prefix 决定 |
 | 权限 | 新请求权限 `storage`（归属「壳内置」）；能力 → 权限映射 | 未批准 fail-closed |
 | 面板 IPC | 壳内置列表 / 配置；storage 绑定管理；备份列表 / 创建 / 恢复；插件归属口径 | 面板与壳同版本 |
 | DB | 新增 `storage_bindings`（app_id, profile_id, bucket, region, enabled, updated_at）；`SCHEMA_VERSION` 6 → 7 | 迁移前自动备份旧库 |
@@ -505,7 +510,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：275 passed（另有 example 6 passed）。
+- `cargo test --locked --all-targets`：276 passed（另有 example 6 passed）。
 - `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

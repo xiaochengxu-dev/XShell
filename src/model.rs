@@ -344,6 +344,16 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.7",
         perm: Some("net.fetch"),
     },
+    CapDescriptor {
+        name: "credential.encrypt",
+        since: "0.7",
+        perm: None,
+    },
+    CapDescriptor {
+        name: "credential.decrypt",
+        since: "0.7",
+        perm: None,
+    },
 ];
 
 /// 一个权限族：面板「权限详情」按域分组展示用的标签。
