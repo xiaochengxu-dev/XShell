@@ -29,6 +29,7 @@ mod media;
 mod model;
 mod net;
 mod overlay;
+mod page_secrets;
 mod panel;
 mod paths;
 mod pkg;
@@ -4479,6 +4480,60 @@ impl Shell {
             "pkg.catalog" => self.pkg_catalog(app_id, window_key, args, call_id),
             "storage.info" | "storage.list" | "storage.read" | "storage.write"
             | "storage.remove" => self.storage_call(app_id, window_key, cap, args, call_id),
+            "credential.save" => {
+                let id = str_arg(args, "id")?;
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let label = args
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fields = args
+                    .get("fields")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少 fields 对象"))?;
+                let meta = page_secrets::save(
+                    &self.core.data_root.root,
+                    app_id,
+                    &id,
+                    &kind,
+                    &label,
+                    fields,
+                )
+                .map_err(|e| CapError::new("EIO", e))?;
+                self.core.audit.record(
+                    "credential.save",
+                    Some(app_id),
+                    json!({
+                        "id": meta.id,
+                        "kind": meta.kind,
+                        "label": meta.label,
+                        "fields": meta.fields,
+                    }),
+                );
+                Ok(Some(json!({ "ok": true, "credential": meta })))
+            }
+            "credential.list" => {
+                let list = page_secrets::list(&self.core.data_root.root, app_id)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                Ok(Some(json!({ "credentials": list })))
+            }
+            "credential.delete" => {
+                let id = str_arg(args, "id")?;
+                let removed = page_secrets::delete(&self.core.data_root.root, app_id, &id)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                self.core.audit.record(
+                    "credential.delete",
+                    Some(app_id),
+                    json!({ "id": id, "removed": removed }),
+                );
+                Ok(Some(json!({ "ok": true, "removed": removed })))
+            }
             other => Err(CapError::new("EUNSUPPORTED", format!("未知能力: {other}"))),
         };
 

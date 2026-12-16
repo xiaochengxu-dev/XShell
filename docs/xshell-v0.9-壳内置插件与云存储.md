@@ -243,6 +243,19 @@
 - 凭据值只经 `credentials` 的内存路径进来；不写日志、不落盘、不进审计。
 - 若以后需要流式大文件或进程隔离，再升级成壳自有服务，App 侧能力名不变。
 
+### 6.7 页面级用户凭据（bridge 0.7）
+
+- 每个 App 可以通过 `credential.save / credential.list / credential.delete` 管理自己的页面凭据；
+  `id` 是 App 自己生成的 credential id，`kind` 由 App 定义（如 `webdav` / `cos`）。
+- 索引只存元数据：`<DataRoot>/secrets/page/<app_id>.json`（id、kind、label、字段名、更新时间）；
+  字段值在 Windows 凭据管理器，目标名 `xshell/page/<app_id>/<id>`。
+- **没有 `credential.read`**：页面拿不到字段值；当前的 `credential.save/list/delete` 是壳侧凭据代理的基础，
+  页面远程请求代理与 `secrets.json` 迁移是下一阶段。
+- 字段总量超过 Windows 凭据管理器单条上限时拒绝（要求拆成多个 credential id）；审计只记 id / kind / 字段名，
+  不记值。
+- App 卸载保留数据时保留页面凭据；彻底删除 App 数据（`purge_data` / 清理残留数据）时删除元数据与对应
+  Windows 凭据。
+
 ## 7. 壳状态备份（元数据 + App 配置）
 
 ### 7.1 范围（已定）
@@ -351,6 +364,7 @@
 |---|---|---|
 | manifest | 申请权限新增 `storage`；App 配置固定为 `config.json`，不在 manifest 声明 | 旧壳忽略未知字段；不声明 `storage` 的 App 行为不变；配置由固定文件约定 |
 | bridge | 新增 `storage.info/list/read/write/remove` 与 `plugin.report`；`BRIDGE_VERSION` 0.5 → 0.6 | 旧 App 不调用即不受影响；新 App 用 `sys.info.caps` 探测 |
+| bridge | 增补 `credential.save/list/delete`；`BRIDGE_VERSION` 0.6 → 0.7 | 新能力无读取值接口；旧 App 不调用即不受影响 |
 | 权限 | 新请求权限 `storage`（归属「壳内置」）；能力 → 权限映射 | 未批准 fail-closed |
 | 面板 IPC | 壳内置列表 / 配置；storage 绑定管理；备份列表 / 创建 / 恢复；插件归属口径 | 面板与壳同版本 |
 | DB | 新增 `storage_bindings`（app_id, profile_id, bucket, region, enabled, updated_at）；`SCHEMA_VERSION` 6 → 7 | 迁移前自动备份旧库 |
@@ -480,7 +494,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：273 passed（另有 example 6 passed）。
+- `cargo test --locked --all-targets`：274 passed（另有 example 6 passed）。
 - `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

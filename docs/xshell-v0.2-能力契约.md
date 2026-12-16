@@ -4,7 +4,7 @@
 > 定位：**规范性文档**。§3–§12 的接口签名、错误码、配额、审计事件、验收用例是对外契约；
 > 实现方式可自行决定，但不得裁剪契约里的安全约束。
 > 状态：**v0.2 已实现**（待手工验收；实现偏差登记见 §18）｜初稿 draft-2 据 `src/*` 与 `wry-0.57.4` / `tao-0.37.3` 源码实测校正
-> 当前实现的桥版本是 **bridge 0.6**（v0.9，含 `storage.*` 与 `window.__XSHELL__.config` 增量）；
+> 当前实现的桥版本是 **bridge 0.7**（v0.9，含 `storage.*`、页面凭据 API 与 `window.__XSHELL__.config` 增量）；
 > 本文保留 v0.2 基线语义，后续增量以对应版本文档为准。
 > 上游需求：`D:\xiaochengxu-dev\music-player\docs\XShell-v0.2-能力扩展需求文档.md`（R1–R9 出处）
 > 基线契约：`docs/xshell-v0-设计与实施计划.md` §8.4（bridge 0.1）

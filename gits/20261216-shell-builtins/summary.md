@@ -45,7 +45,7 @@
 ## 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：273 passed（example 6 passed）。
+- `cargo test --locked --all-targets`：274 passed（example 6 passed）。
 - `cargo build --release --locked`：0.9.0（bridge 0.6）；`tools/check-exe.ps1` 0 失败。
 - 根仓 `doc-check --strict` / `terms-check`：通过；面板内嵌 JS `node --check`：通过。
 - 音匣/墨匣/云匣迁移检查：各自语法、门禁、单测通过（音匣 plugin L1 / UI / store；墨匣
