@@ -19,7 +19,7 @@
 - M2a：恢复预览列出权限/网络/凭据引用/档案/存储绑定/服务批准，需用户确认；服务批准不再自动恢复；
   凭据引用与存储绑定校验档案与授权；本地可读插件清单按 `secret` / `password` 过滤字段；
   `stateHash` 绑定预览/恢复；新增档案不恢复 allowed_apps；恢复后复核 1 MiB 上限。
-- M2b：壳备份 COS 档案必须独立（`allowed_apps=[]`）；`state.sig` HMAC 来源签名；自动快照
+- M2b：备份默认建议独立 COS 档案；按用户要求允许共享模式复用已有 App 档案/桶；`state.sig` HMAC 来源签名；自动快照
   （`kind/device_id/content_hash`、默认关、去重、按设备保留 auto、删除/GC、失败清理）；
   `backup.delete`、自动设置与上次错误面板入口；`sync_auto` 自动检查其他设备较新快照
   （验签后只写 pending，面板提示，不自动覆盖）。

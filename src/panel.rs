@@ -1393,13 +1393,13 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
       var html = '<div class="section">壳自身使用</div>' +
         '<div class="card"><div class="perm"><div class="grow">' +
         '<div class="pname">备份用的桶</div>' +
-        '<div class="pdesc">壳把元数据与 App 配置备份到 xshell/backups/；备份凭据必须未授权给任何 App，' +
-        '凭据目标不能与其他 App 档案重叠，桶/地域也不能与 App 存储绑定重叠。</div>' +
+        '<div class="pdesc">壳把元数据与 App 配置备份到 xshell/backups/。可直接复用已有 COS 档案和桶；' +
+        '这会让授权给 App 的档案/服务也能访问备份，隔离性低于专用档案，请确认信任该 App。</div>' +
         '</div></div>' +
         '<label class="field"><span>启用壳内置 COS</span>' +
         '<input type="checkbox" id="cosEnabled"' + (cfg.enabled ? ' checked' : '') + ' style="width:auto"></label>' +
         '<label class="field"><span>凭据档案</span><select id="cosProfile">' +
-          profileOptions(cfg.profile_id || '', '', true) + '</select></label>' +
+          profileOptions(cfg.profile_id || '', '', false) + '</select></label>' +
         '<label class="field"><span>桶</span><input type="text" id="cosBucket" list="cosBucketList" value="' +
           esc(cfg.bucket || '') + '" placeholder="xiaochengxu-xshell-<APPID>"></label>' +
         '<datalist id="cosBucketList"></datalist>' +

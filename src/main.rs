@@ -938,56 +938,6 @@ fn app_config_for_bootstrap(core: &Core, app_id: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// 壳备份与 App 存储的隔离检查：凭据目标不能与 App 可用档案重叠，桶/地域不能与 App 绑定重叠。
-fn backup_isolation_error(
-    cfg: &cos::Config,
-    profile: &secrets::Profile,
-    profiles: &[secrets::Profile],
-    bindings: &[model::StorageBinding],
-) -> Option<String> {
-    if !profile.allowed_apps.is_empty() {
-        return Some("壳备份必须使用未授权给任何 App 的独立 COS 凭据档案".into());
-    }
-    let targets = |p: &secrets::Profile| {
-        [
-            p.access_target.trim().to_string(),
-            p.secret_target.trim().to_string(),
-        ]
-    };
-    let mine = targets(profile);
-    for other in profiles {
-        if other.id == profile.id || other.allowed_apps.is_empty() {
-            continue;
-        }
-        let theirs = targets(other);
-        for a in &mine {
-            if a.is_empty() {
-                continue;
-            }
-            for b in &theirs {
-                if !b.is_empty() && a == b {
-                    return Some(format!(
-                        "备份凭据档案的目标名与授权给 App 的档案「{}」重叠；请使用独立的 Windows 凭据目标",
-                        other.id
-                    ));
-                }
-            }
-        }
-    }
-    for binding in bindings {
-        if binding.enabled
-            && binding.bucket.eq_ignore_ascii_case(&cfg.bucket)
-            && binding.region.eq_ignore_ascii_case(&cfg.region)
-        {
-            return Some(format!(
-                "备份桶/地域与 App「{}」的存储绑定重叠；请为壳备份使用独立桶",
-                binding.app_id
-            ));
-        }
-    }
-    None
-}
-
 impl Shell {
     fn new(
         core: Core,
@@ -2301,15 +2251,9 @@ impl Shell {
                         return Err(CapError::new("EINVAL", "启用 COS 需要选择一个凭据档案"));
                     }
                     let profiles = secrets::Profiles::new(&self.core.data_root.root);
-                    let profile = profiles
+                    profiles
                         .get(&profile_id)
                         .ok_or_else(|| CapError::new("EINVAL", "凭据档案不存在"))?;
-                    if !profile.allowed_apps.is_empty() {
-                        return Err(CapError::new(
-                            "EINVAL",
-                            "壳备份必须使用独立的 COS 凭据档案（不能授权给任何 App）；请新建专用档案",
-                        ));
-                    }
                     if !cos::valid_bucket(&bucket) {
                         return Err(CapError::new("EINVAL", "启用 COS 需要填写合法的桶名"));
                     }
@@ -2323,9 +2267,6 @@ impl Shell {
                     bucket,
                     region,
                 };
-                if cfg.enabled {
-                    self.ensure_backup_isolation_from_cfg(&cfg)?;
-                }
                 cos::ConfigStore::new(&self.core.data_root.root)
                     .save(&cfg)
                     .map_err(|e| CapError::new("EIO", e))?;
@@ -2533,10 +2474,6 @@ impl Shell {
                             "开启自动快照/自动同步检查前先配置并启用壳内置 COS",
                         ));
                     }
-                    let profile = secrets::Profiles::new(&self.core.data_root.root)
-                        .get(&cos_cfg.profile_id)
-                        .ok_or_else(|| CapError::new("EINVAL", "COS 配置引用的凭据档案不存在"))?;
-                    self.ensure_backup_isolation(&cos_cfg, &profile)?;
                 }
                 shell.backup = prefs;
                 crate::paths::save_config(&shell)
@@ -5370,30 +5307,6 @@ impl Shell {
         self.resolve_window(app_id, window_key, call_id, &result);
     }
 
-    fn ensure_backup_isolation(
-        &self,
-        cfg: &cos::Config,
-        profile: &secrets::Profile,
-    ) -> Result<(), CapError> {
-        let profiles = secrets::Profiles::new(&self.core.data_root.root).load();
-        let bindings = self
-            .core
-            .db
-            .list_storage_bindings()
-            .map_err(|e| CapError::new("EIO", e.to_string()))?;
-        if let Some(msg) = backup_isolation_error(cfg, profile, &profiles, &bindings) {
-            return Err(CapError::new("EPERM", msg));
-        }
-        Ok(())
-    }
-
-    fn ensure_backup_isolation_from_cfg(&self, cfg: &cos::Config) -> Result<(), CapError> {
-        let profile = secrets::Profiles::new(&self.core.data_root.root)
-            .get(&cfg.profile_id)
-            .ok_or_else(|| CapError::new("EPERM", "COS 配置引用的凭据档案不存在"))?;
-        self.ensure_backup_isolation(cfg, &profile)
-    }
-
     fn cos_shell_ctx(&self, caller: &str) -> Result<(cos::Config, cos::Creds), CapError> {
         let cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
         if !cfg.is_ready() {
@@ -5405,7 +5318,6 @@ impl Shell {
         let profile = secrets::Profiles::new(&self.core.data_root.root)
             .get(&cfg.profile_id)
             .ok_or_else(|| CapError::new("EPERM", "COS 配置引用的凭据档案不存在"))?;
-        self.ensure_backup_isolation(&cfg, &profile)?;
         let (access_key, secret_key) = match profile.read_values() {
             Ok(v) => {
                 self.core.audit.record(
@@ -8375,40 +8287,6 @@ fn scale_factor_at(elwt: &EventLoopWindowTarget<UserEvent>, x: i32, y: i32) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backup_isolation_rejects_shared_target_and_bucket() {
-        let cfg = cos::Config {
-            enabled: true,
-            profile_id: "backup".into(),
-            bucket: "backup-bucket".into(),
-            region: "ap-guangzhou".into(),
-        };
-        let backup = secrets::Profile {
-            id: "backup".into(),
-            access_target: "backup-target".into(),
-            ..Default::default()
-        };
-        let app_profile = secrets::Profile {
-            id: "app-profile".into(),
-            access_target: "backup-target".into(),
-            allowed_apps: vec!["app-1".into()],
-            ..Default::default()
-        };
-        assert!(
-            backup_isolation_error(&cfg, &backup, &[backup.clone(), app_profile], &[]).is_some()
-        );
-        let bindings = vec![model::StorageBinding {
-            app_id: "app-1".into(),
-            profile_id: "app-profile".into(),
-            bucket: "backup-bucket".into(),
-            region: "ap-guangzhou".into(),
-            enabled: true,
-            updated_at: 0,
-        }];
-        assert!(backup_isolation_error(&cfg, &backup, &[backup.clone()], &bindings).is_some());
-        assert!(backup_isolation_error(&cfg, &backup, &[backup.clone()], &[]).is_none());
-    }
 
     #[test]
     fn net_caps_route_to_the_shell_not_the_generic_capability_layer() {
