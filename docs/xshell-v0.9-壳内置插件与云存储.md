@@ -527,7 +527,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：281 passed（另有 example 6 passed）。
+- `cargo test --locked --all-targets`：283 passed（另有 example 6 passed；含 1000 App 配置/前缀/备份规模测试）。
 - `cargo build --release --locked`：XShell 0.9.0，bridge 0.6；`--version` 确认；
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

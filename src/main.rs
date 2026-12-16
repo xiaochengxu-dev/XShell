@@ -9657,6 +9657,51 @@ mod tests {
     }
 
     #[test]
+    fn storage_resolution_scales_to_1000_apps_and_prefixes() {
+        let cfg = cos::Config {
+            enabled: true,
+            default_connection: "cos-base".into(),
+            connections: vec![
+                cos::Connection {
+                    id: "cos-base".into(),
+                    bucket: "base-1250000000".into(),
+                    region: "ap-guangzhou".into(),
+                },
+                cos::Connection {
+                    id: "cos-alt".into(),
+                    bucket: "alt-1250000000".into(),
+                    region: "ap-shanghai".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut prefixes = std::collections::HashSet::new();
+        for i in 0..1000 {
+            let app_id = format!("{i:016x}");
+            let override_row = (i % 10 == 0).then(|| model::StorageOverride {
+                app_id: app_id.clone(),
+                connection_id: "cos-alt".into(),
+                enabled: true,
+                updated_at: 0,
+            });
+            let (profile, bucket, _, default, legacy) =
+                resolve_storage_target(&cfg, override_row.as_ref(), None).unwrap();
+            if i % 10 == 0 {
+                assert_eq!(profile, "cos-alt");
+                assert_eq!(bucket, "alt-1250000000");
+                assert!(!default);
+            } else {
+                assert_eq!(profile, "cos-base");
+                assert_eq!(bucket, "base-1250000000");
+                assert!(default);
+            }
+            assert!(!legacy);
+            assert!(prefixes.insert(cos::app_prefix(&app_id)));
+        }
+        assert_eq!(prefixes.len(), 1000);
+    }
+
+    #[test]
     fn merges_legacy_cos_xshell_duplicate_when_unreferenced() {
         let root = std::env::temp_dir().join(format!(
             "xshell-cos-migrate-{}-{}",

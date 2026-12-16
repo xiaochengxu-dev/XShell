@@ -2577,6 +2577,46 @@ mod tests {
     }
 
     #[test]
+    fn backup_state_scales_to_1000_apps() {
+        let (core, root) = setup();
+        for i in 0..1000 {
+            let app_id = format!("{i:016x}");
+            core.db
+                .insert_app(&crate::model::AppRecord {
+                    app_id: app_id.clone(),
+                    origin: format!("https://{i}.example.test"),
+                    start_url: format!("https://{i}.example.test/"),
+                    name: format!("合成应用 {i}"),
+                    short_name: None,
+                    icon_path: None,
+                    manifest_snapshot: "{}".into(),
+                    manifest_hash: "h".into(),
+                    declared_perms: Vec::new(),
+                    declared_hosts: Vec::new(),
+                    created_at: i,
+                })
+                .unwrap();
+            if i % 10 == 0 {
+                core.db
+                    .upsert_storage_override(&crate::model::StorageOverride {
+                        app_id,
+                        connection_id: "cos-base".into(),
+                        enabled: true,
+                        updated_at: 0,
+                    })
+                    .unwrap();
+            }
+        }
+        let (state, files) = build_state(&core, "manual").unwrap();
+        assert_eq!(state.apps.len(), 1000);
+        assert_eq!(state.storage_overrides.len(), 100);
+        assert!(state.content_hash.len() >= 32);
+        assert!(state.config_files.is_empty());
+        assert!(files.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn valid_backup_id_shape() {
         assert!(valid_backup_id("20261216T071500Z-123"));
         assert!(!valid_backup_id("../x"));
