@@ -2289,36 +2289,61 @@ impl Shell {
                     profiles.upsert(p).map_err(|e| CapError::new("EIO", e))?;
                     credentials_saved = true;
                 }
+                let make_default = args
+                    .get("make_default")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let store = cos::ConfigStore::new(&self.core.data_root.root);
+                let mut cfg = store.load();
+                if !connection_id.is_empty() {
+                    let conn = cos::Connection {
+                        id: connection_id.clone(),
+                        bucket: bucket.clone(),
+                        region: region.clone(),
+                    };
+                    if let Some(old) = cfg.connections.iter_mut().find(|c| c.id == connection_id) {
+                        *old = conn;
+                    } else {
+                        cfg.connections.push(conn);
+                    }
+                    let default_missing = cfg.default_connection.trim().is_empty()
+                        || !cfg
+                            .connections
+                            .iter()
+                            .any(|c| c.id == cfg.default_connection);
+                    if make_default || default_missing {
+                        cfg.default_connection = connection_id.clone();
+                    }
+                }
+                cfg.enabled = enabled;
+                cfg.normalize();
                 if enabled {
-                    if connection_id.is_empty() {
-                        return Err(CapError::new("EINVAL", "启用 COS 需要填写连接 id"));
+                    if cfg.profile_id.is_empty() {
+                        return Err(CapError::new("EINVAL", "启用 COS 需要先保存默认连接"));
                     }
                     let profiles = secrets::Profiles::new(&self.core.data_root.root);
-                    profiles.get(&connection_id).ok_or_else(|| {
-                        CapError::new("EINVAL", "连接不存在；新连接需要填写 SecretId/SecretKey")
+                    profiles.get(&cfg.profile_id).ok_or_else(|| {
+                        CapError::new(
+                            "EINVAL",
+                            "默认连接不存在；新连接需要填写 SecretId/SecretKey",
+                        )
                     })?;
-                    if !cos::valid_bucket(&bucket) {
+                    if !cos::valid_bucket(&cfg.bucket) {
                         return Err(CapError::new("EINVAL", "启用 COS 需要填写合法的桶名"));
                     }
-                    if !cos::valid_region(&region) {
+                    if !cos::valid_region(&cfg.region) {
                         return Err(CapError::new("EINVAL", "启用 COS 需要填写合法的地域"));
                     }
                 }
-                let cfg = cos::Config {
-                    enabled,
-                    profile_id: connection_id,
-                    bucket,
-                    region,
-                };
-                cos::ConfigStore::new(&self.core.data_root.root)
-                    .save(&cfg)
-                    .map_err(|e| CapError::new("EIO", e))?;
+                store.save(&cfg).map_err(|e| CapError::new("EIO", e))?;
                 self.core.audit.record(
                     "cos.config",
                     None,
                     json!({
                         "enabled": cfg.enabled,
                         "connection": cfg.profile_id,
+                        "defaultConnection": cfg.default_connection,
+                        "connections": cfg.connections.len(),
                         "bucket": cfg.bucket,
                         "region": cfg.region,
                         "credentialsSaved": credentials_saved,

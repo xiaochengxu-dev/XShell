@@ -2644,6 +2644,7 @@ mod tests {
             profile_id: "cos-main".into(),
             bucket: "examplebucket-1250000000".into(),
             region: "ap-guangzhou".into(),
+            ..Default::default()
         };
         crate::cos::ConfigStore::new(&core.data_root.root)
             .save(&cfg)

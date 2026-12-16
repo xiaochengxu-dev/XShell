@@ -7,7 +7,7 @@
 //! 签名用 AWS SigV4 + `UNSIGNED-PAYLOAD`（与云匣 xdrive 的 S3 驱动同一口径，
 //! COS 的 S3 兼容口接受）。不做 multipart、流式或大文件。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,11 +27,27 @@ pub struct Creds {
     pub secret_key: String,
 }
 
-/// 壳自己使用 COS 的配置。只存档案 id，不存密钥值。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Connection {
+    /// 用户可见的连接 id；凭据档案与它同名。
+    pub id: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub region: String,
+}
+
+/// 壳自己使用 COS 的配置。只存连接/桶/地域，不存密钥值。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
     #[serde(default)]
     pub enabled: bool,
+    /// 默认连接 id；备份、App storage 默认继承都走它。
+    #[serde(default)]
+    pub default_connection: String,
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    /// 兼容旧配置的默认连接镜像；normalize 时永远与默认连接一致。
     #[serde(default)]
     pub profile_id: String,
     #[serde(default)]
@@ -41,6 +57,51 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn normalize(&mut self) {
+        if self.connections.is_empty() && !self.profile_id.trim().is_empty() {
+            self.connections.push(Connection {
+                id: self.profile_id.trim().to_string(),
+                bucket: self.bucket.trim().to_string(),
+                region: self.region.trim().to_string(),
+            });
+        }
+        let mut seen = HashSet::new();
+        self.connections.retain(|c| seen.insert(c.id.clone()));
+        if !self
+            .connections
+            .iter()
+            .any(|c| c.id == self.default_connection.trim())
+        {
+            self.default_connection = self
+                .connections
+                .iter()
+                .find(|c| c.id == self.profile_id.trim())
+                .or_else(|| self.connections.first())
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| self.profile_id.trim().to_string());
+        }
+        self.default_connection = self.default_connection.trim().to_string();
+        if let Some(c) = self
+            .connections
+            .iter()
+            .find(|c| c.id == self.default_connection)
+        {
+            self.profile_id = c.id.clone();
+            self.bucket = c.bucket.clone();
+            self.region = c.region.clone();
+        } else {
+            self.profile_id.clear();
+            self.bucket.clear();
+            self.region.clear();
+        }
+    }
+
+    pub fn default_connection(&self) -> Option<&Connection> {
+        self.connections
+            .iter()
+            .find(|c| c.id == self.default_connection)
+    }
+
     pub fn is_ready(&self) -> bool {
         self.enabled
             && !self.profile_id.trim().is_empty()
@@ -66,15 +127,19 @@ impl ConfigStore {
     }
 
     pub fn load(&self) -> Config {
-        std::fs::read_to_string(self.path())
+        let mut cfg: Config = std::fs::read_to_string(self.path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cfg.normalize();
+        cfg
     }
 
     pub fn save(&self, cfg: &Config) -> Result<(), String> {
+        let mut cfg = cfg.clone();
+        cfg.normalize();
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建 COS 配置目录失败：{e}"))?;
-        let body = serde_json::to_vec_pretty(cfg).map_err(|e| format!("序列化失败：{e}"))?;
+        let body = serde_json::to_vec_pretty(&cfg).map_err(|e| format!("序列化失败：{e}"))?;
         let tmp = self
             .dir
             .join(format!("config.json.tmp-{}", std::process::id()));
@@ -795,6 +860,33 @@ mod tests {
         assert!(!valid_bucket("Bad_Bucket"));
         assert!(valid_region("ap-guangzhou"));
         assert!(!valid_region(""));
+    }
+
+    #[test]
+    fn config_normalize_migrates_legacy_and_keeps_default_mirror() {
+        let mut old = Config {
+            enabled: true,
+            profile_id: "cos-base".into(),
+            bucket: "examplebucket-1250000000".into(),
+            region: "ap-guangzhou".into(),
+            ..Default::default()
+        };
+        old.normalize();
+        assert_eq!(old.connections.len(), 1);
+        assert_eq!(old.default_connection, "cos-base");
+        assert_eq!(old.connections[0].id, "cos-base");
+
+        old.connections.push(Connection {
+            id: "cos-other".into(),
+            bucket: "otherbucket-1250000000".into(),
+            region: "ap-shanghai".into(),
+        });
+        old.default_connection = "cos-other".into();
+        old.normalize();
+        assert_eq!(old.profile_id, "cos-other");
+        assert_eq!(old.bucket, "otherbucket-1250000000");
+        assert_eq!(old.region, "ap-shanghai");
+        assert_eq!(old.default_connection().unwrap().id, "cos-other");
     }
 
     #[test]

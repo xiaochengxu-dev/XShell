@@ -1371,6 +1371,7 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
     $('hdTitle').textContent = '腾讯云 COS';
     host('cos.state', {}).then(function (r) {
       var cfg = (r && r.config) || {};
+      var cosConnections = cfg.connections || [];
       var profiles = (r && r.profiles) || [];
       var backupPrefs = (r && r.backup) || {};
       var backupLastError = (r && r.backupLastError) || '';
@@ -1383,10 +1384,20 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
         '</div></div>' +
         '<label class="field"><span>启用壳内置 COS</span>' +
         '<input type="checkbox" id="cosEnabled"' + (cfg.enabled ? ' checked' : '') + ' style="width:auto"></label>' +
+        '<label class="field"><span>连接</span><select id="cosConnectionSelect">' +
+          (cosConnections.length ? cosConnections.map(function (c) {
+            return '<option value="' + esc(c.id) + '"' +
+              (c.id === cfg.default_connection ? ' selected' : '') + '>' +
+              esc(c.id) + (c.id === cfg.default_connection ? '（默认）' : '') + '</option>';
+          }).join('') : '') +
+          '<option value="__new__">（新建连接）</option></select></label>' +
         '<label class="field"><span>连接 id</span><input type="text" id="cosConnectionId" value="' +
           esc(cfg.profile_id || '') + '" placeholder="cos-base" autocomplete="off"></label>' +
         '<label class="field"><span>SecretId（留空 = 保持已保存）</span><input type="password" id="cosSecretId" autocomplete="off"></label>' +
         '<label class="field"><span>SecretKey（留空 = 保持已保存）</span><input type="password" id="cosSecretKey" autocomplete="off"></label>' +
+        '<label class="field"><span>设为默认连接</span><input type="checkbox" id="cosMakeDefault"' +
+          (cfg.profile_id && cfg.default_connection === cfg.profile_id ? ' checked' : '') +
+          ' style="width:auto"></label>' +
         '<label class="field"><span>桶</span><input type="text" id="cosBucket" list="cosBucketList" value="' +
           esc(cfg.bucket || '') + '" placeholder="xiaochengxu-xshell-<APPID>"></label>' +
         '<datalist id="cosBucketList"></datalist>' +
@@ -1539,7 +1550,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           secret_id: $('cosSecretId').value.trim(),
           secret_key: $('cosSecretKey').value.trim(),
           bucket: $('cosBucket').value.trim(),
-          region: $('cosRegion').value.trim()
+          region: $('cosRegion').value.trim(),
+          make_default: $('cosMakeDefault').checked
         }).then(function (res) {
           $('cosSecretId').value = '';
           $('cosSecretKey').value = '';
@@ -1565,6 +1577,24 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           renderCos();
         }).catch(function (e) { toastErr(e); });
       };
+      function fillConnectionFields(id) {
+        if (!id || id === '__new__') {
+          $('cosConnectionId').value = '';
+          $('cosBucket').value = '';
+          $('cosRegion').value = '';
+          $('cosMakeDefault').checked = false;
+          return;
+        }
+        var c = null;
+        for (var i = 0; i < cosConnections.length; i++) {
+          if (cosConnections[i].id === id) { c = cosConnections[i]; break; }
+        }
+        $('cosConnectionId').value = id;
+        $('cosBucket').value = c ? (c.bucket || '') : '';
+        $('cosRegion').value = c ? (c.region || '') : '';
+        $('cosMakeDefault').checked = id === cfg.default_connection;
+      }
+      $('cosConnectionSelect').onchange = function () { fillConnectionFields(this.value); };
       $('cosList').onclick = function () {
         var profileId = $('cosConnectionId').value.trim();
         var region = $('cosRegion').value.trim();
