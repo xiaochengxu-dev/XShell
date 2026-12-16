@@ -62,6 +62,7 @@
 
 - COS 连接模型：一个壳可维护多个连接（id / 桶 / 地域），密钥进 Windows 凭据管理器；默认连接 +
   App 按连接覆盖（`storage_overrides`，schema v8），COS 页面不再逐个 App 绑定；备份/恢复覆盖覆盖关系。
+- DB schema v8 → v9：新增 `remote_media`（URL/headers 模板、token→凭据字段引用），供媒体代理跨重启使用。
 - 壳服务侧 S3 网关：服务插件拿随机 token 的本机 endpoint，由壳代签转发；xdrive 接入壳网关，
   不再直接拿 SecretId/SecretKey，旧壳回退保留。
 - 服务侧前缀：`cos_gateway.prefix` 把对象键、ListObjects 前缀/响应与 CopySource 映射到
@@ -72,9 +73,11 @@
 - 页面密钥单字段更新：`credential.patch`（SecretId / SecretKey 可分开更新，不向页面回读旧值）。
 - 凭据占位符：`credential.request` 可带 `replace`，壳在 URL（组件编码）/headers/body 里
   替换 token 后再出网；为音匣插件密钥代理预留。
-- 壳内媒体代理：`media.openUrl` + 凭据替换 + `music.localhost` Range 代理，远程 URL 只在壳内存；
-  为音匣播放 URL 隐藏密钥做准备。
+- 壳内媒体代理：`media.openUrl` + 凭据替换 + `music.localhost` Range 代理；DB 只存模板与凭据引用，
+  凭据值仍只在 Windows 凭据管理器/壳内存。为音匣播放 URL 隐藏密钥做准备。
 - 墨匣已迁 WebDAV/COS/加密口令到壳（新壳 + `net.fetch` 权限 + 主机批准）；音匣插件密钥迁移
   仍未完成。
+
+> 远程媒体句柄使用 `remote_media`（schema v9）；旧库迁移前自动备份。
 
 真源与完整实现记录见 `docs/xshell-v0.9-壳内置插件与云存储.md`。

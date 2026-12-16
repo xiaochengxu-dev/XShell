@@ -16,11 +16,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::model::{
     AppRecord, DirGrant, DownloadRecord, HotkeyBinding, MediaHandle, NetHost, NetType, OverlayPref,
-    StorageBinding, StorageOverride, WindowPref,
+    RemoteMedia, StorageBinding, StorageOverride, WindowPref,
 };
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 pub struct Db {
     conn: Connection,
@@ -139,6 +139,20 @@ impl Db {
                 FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_media_app ON media_handles(app_id, created_at);
+
+            -- v9 新增：远程媒体句柄（URL/headers 模板 + 凭据引用，不存凭据值）
+            CREATE TABLE IF NOT EXISTS remote_media (
+                media_id   TEXT PRIMARY KEY,
+                app_id     TEXT NOT NULL,
+                url        TEXT NOT NULL,
+                headers    TEXT NOT NULL DEFAULT '[]',
+                replace    TEXT NOT NULL DEFAULT '{}',
+                mime       TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                FOREIGN KEY (app_id) REFERENCES apps(app_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_remote_media_app ON remote_media(app_id, created_at);
 
             -- v1 新增：浮层窗口偏好（R4）
             CREATE TABLE IF NOT EXISTS overlay_prefs (
@@ -708,6 +722,91 @@ impl Db {
             params![now],
         )?;
         Ok(n)
+    }
+
+    // ---------- v9：远程媒体句柄（凭据引用元数据） ----------
+
+    pub fn insert_remote_media(&self, m: &RemoteMedia) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO remote_media
+             (media_id, app_id, url, headers, replace, mime, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                m.media_id,
+                m.app_id,
+                m.url,
+                m.headers,
+                m.replace,
+                m.mime,
+                m.created_at,
+                m.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_remote_media(&self, media_id: &str) -> Result<Option<RemoteMedia>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT media_id, app_id, url, headers, replace, mime, created_at, expires_at
+                 FROM remote_media WHERE media_id = ?1",
+                params![media_id],
+                row_to_remote_media,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_remote_media(&self, media_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM remote_media WHERE media_id = ?1",
+            params![media_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_remote_media_for_app(&self, app_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM remote_media WHERE app_id = ?1",
+            params![app_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_remote_media(&self, app_id: &str) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM remote_media WHERE app_id = ?1",
+            params![app_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    pub fn oldest_remote_media(&self, app_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT media_id FROM remote_media WHERE app_id = ?1 ORDER BY created_at LIMIT 1",
+                params![app_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    pub fn prune_expired_remote_media(&self, now: i64) -> Result<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM remote_media WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(n)
+    }
+
+    pub fn touch_remote_media(&self, media_id: &str, expires_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE remote_media SET expires_at = ?2 WHERE media_id = ?1",
+            params![media_id, expires_at],
+        )?;
+        Ok(())
     }
 
     // ---------- 全局快捷键（R10） ----------
@@ -1523,6 +1622,19 @@ fn row_to_media(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaHandle> {
         rel_path: r.get(3)?,
         mime: r.get(4)?,
         size: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+    })
+}
+
+fn row_to_remote_media(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteMedia> {
+    Ok(RemoteMedia {
+        media_id: r.get(0)?,
+        app_id: r.get(1)?,
+        url: r.get(2)?,
+        headers: r.get(3)?,
+        replace: r.get(4)?,
+        mime: r.get(5)?,
         created_at: r.get(6)?,
         expires_at: r.get(7)?,
     })

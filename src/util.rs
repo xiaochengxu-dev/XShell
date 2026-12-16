@@ -28,6 +28,12 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("base64 解码失败: {e}"))
 }
 
+/// URL 组件级百分号编码（空格编码为 `%20`，不产生 `+`）。
+pub fn url_encode_component(value: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    encoded.replace('+', "%20")
+}
+
 /// 解析 URL 的 origin（scheme://host[:port]）；非法 URL 返回 None。
 pub fn origin_of(raw: &str) -> Option<String> {
     let u = Url::parse(raw).ok()?;

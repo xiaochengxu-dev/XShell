@@ -365,7 +365,7 @@ impl Core {
                 }
             }
             self.db.delete_media_for_app(app_id)?;
-            crate::media::forget_app(app_id);
+            self.db.delete_remote_media_for_app(app_id)?;
         }
 
         // 4. 更新注册表内容
@@ -554,10 +554,10 @@ impl Core {
                 }
             }
             self.db.delete_media_for_app(app_id)?;
-            crate::media::forget_app(app_id);
+            self.db.delete_remote_media_for_app(app_id)?;
         }
         if perm == "net.fetch" && !granted {
-            crate::media::forget_app(app_id);
+            self.db.delete_remote_media_for_app(app_id)?;
         }
         self.audit.record(
             if granted { "perm.grant" } else { "perm.revoke" },
@@ -586,6 +586,7 @@ impl Core {
             self.db.remove_net_type(app_id, &t.kind)?;
         }
         self.db.delete_media_for_app(app_id)?;
+        self.db.delete_remote_media_for_app(app_id)?;
         self.audit
             .record("perm.revoke_all", Some(app_id), json!({}));
         Ok(())

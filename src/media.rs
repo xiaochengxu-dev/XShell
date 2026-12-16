@@ -7,10 +7,8 @@
 //! - 每次请求都复查：句柄存在 → 未过期 → app 一致 → grant 仍有效 → 文件仍存在。
 //! - Range 语义按 RFC 9110：206 / `Content-Range` / 416，以及 `HEAD` 与 `OPTIONS`。
 
-use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -20,8 +18,9 @@ use wry::http::{Request, Response};
 use crate::audit::Audit;
 use crate::capability::{self, CapError};
 use crate::db::Db;
-use crate::model::{DirGrant, MediaHandle};
-use crate::util::{new_token, now_ms};
+use crate::model::{DirGrant, MediaHandle, RemoteMedia};
+use crate::page_secrets;
+use crate::util::{new_token, now_ms, url_encode_component};
 
 /// 句柄 TTL（毫秒）：12 小时，播放中每次请求滑动续期。
 pub const MEDIA_TTL_MS: i64 = 12 * 60 * 60 * 1000;
@@ -30,6 +29,9 @@ pub const MAX_MEDIA_PER_APP: i64 = 64;
 /// 无 Range 的全量响应上限（64MB），超过要求用 Range 分段。
 const MAX_FULL_BODY: u64 = 64 * 1024 * 1024;
 const MAX_REMOTE_BODY: u64 = 256 * 1024 * 1024;
+/// 远程媒体句柄的寿命：库里的封面/播放 URL 可能长期保留，使用时滑动续期。
+const REMOTE_MEDIA_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const MAX_REMOTE_MEDIA_PER_APP: i64 = 512;
 /// 协议名（页面侧真实主机名是 `music.localhost`）。
 pub const PROTOCOL: &str = "music";
 
@@ -42,77 +44,49 @@ pub struct MediaCtx {
     pub data_root: PathBuf,
 }
 
-/// 远程媒体句柄：URL 已在壳内完成凭据替换，只存在内存；不写日志、不写 DB。
-struct RemoteMedia {
-    app_id: String,
-    url: String,
-    headers: Vec<(String, String)>,
-    mime: String,
-    created_at: i64,
-    expires_at: i64,
-}
-
-static REMOTE_MEDIA: OnceLock<Mutex<HashMap<String, RemoteMedia>>> = OnceLock::new();
-
-fn remote_map() -> &'static Mutex<HashMap<String, RemoteMedia>> {
-    REMOTE_MEDIA.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn remote_sweep(map: &mut HashMap<String, RemoteMedia>, now: i64) {
-    map.retain(|_, m| m.expires_at > now);
-}
-
-/// 登记一个已在壳内完成凭据替换的远程媒体 URL。返回 media_id 与过期时间。
+/// 登记一个远程媒体句柄。DB 里只放 URL/headers 模板和 token→凭据字段引用，
+/// 不存凭据值；实际请求时再由壳读取凭据并替换。
 pub fn open_remote(
+    db: &Db,
     app_id: &str,
     url: String,
     headers: Vec<(String, String)>,
+    replace: Value,
     mime: String,
-) -> (String, i64) {
+) -> Result<(String, i64), CapError> {
     let now = now_ms();
     let media_id = new_token();
-    let expires_at = now + MEDIA_TTL_MS;
-    let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
-    remote_sweep(&mut map, now);
-    let mut mine: Vec<(String, i64)> = map
-        .iter()
-        .filter(|(_, m)| m.app_id == app_id)
-        .map(|(id, m)| (id.clone(), m.created_at))
-        .collect();
-    if mine.len() >= MAX_MEDIA_PER_APP as usize {
-        mine.sort_by_key(|(_, created)| *created);
-        if let Some((id, _)) = mine.first() {
-            map.remove(id);
+    let expires_at = now + REMOTE_MEDIA_TTL_MS;
+    db.prune_expired_remote_media(now)
+        .map_err(|e| CapError::new("EIO", e.to_string()))?;
+    if db
+        .count_remote_media(app_id)
+        .map_err(|e| CapError::new("EIO", e.to_string()))?
+        >= MAX_REMOTE_MEDIA_PER_APP
+    {
+        if let Some(oldest) = db
+            .oldest_remote_media(app_id)
+            .map_err(|e| CapError::new("EIO", e.to_string()))?
+        {
+            let _ = db.delete_remote_media(&oldest);
         }
     }
-    map.insert(
-        media_id.clone(),
-        RemoteMedia {
-            app_id: app_id.to_string(),
-            url,
-            headers,
-            mime,
-            created_at: now,
-            expires_at,
-        },
-    );
-    (media_id, expires_at)
-}
-
-fn remote_remove(app_id: &str, media_id: &str) -> bool {
-    let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
-    if map.get(media_id).is_some_and(|m| m.app_id == app_id) {
-        map.remove(media_id);
-        true
-    } else {
-        false
-    }
-}
-
-/// App 关闭/卸载时清掉该 App 的远程媒体句柄，避免 URL（含已替换的凭据）滞留内存。
-pub fn forget_app(app_id: &str) {
-    let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, m| m.app_id != app_id);
+    let headers_json =
+        serde_json::to_string(&headers).map_err(|e| CapError::new("EIO", e.to_string()))?;
+    let replace_json =
+        serde_json::to_string(&replace).map_err(|e| CapError::new("EINVAL", e.to_string()))?;
+    db.insert_remote_media(&RemoteMedia {
+        media_id: media_id.clone(),
+        app_id: app_id.to_string(),
+        url,
+        headers: headers_json,
+        replace: replace_json,
+        mime,
+        created_at: now,
+        expires_at,
+    })
+    .map_err(|e| CapError::new("EIO", e.to_string()))?;
+    Ok((media_id, expires_at))
 }
 
 // ---------------------------------------------------------------- media.open
@@ -191,7 +165,14 @@ pub fn close(db: &Db, app_id: &str, args: &Value) -> Result<Value, CapError> {
         .get("media_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| CapError::new("EINVAL", "缺少 media_id"))?;
-    if remote_remove(app_id, media_id) {
+    if let Some(remote) = db
+        .get_remote_media(media_id)
+        .map_err(|e| CapError::new("EIO", e.to_string()))?
+    {
+        if remote.app_id == app_id {
+            db.delete_remote_media(media_id)
+                .map_err(|e| CapError::new("EIO", e.to_string()))?;
+        }
         return Ok(serde_json::json!({ "ok": true }));
     }
     let handle = db
@@ -230,24 +211,28 @@ pub fn serve(ctx: &MediaCtx, req: &Request<Vec<u8>>, data_root: &Path) -> Respon
         return build(404, cors_headers(&ctx.origin, None), Vec::new());
     };
 
-    let remote = {
-        let mut map = remote_map().lock().unwrap_or_else(|e| e.into_inner());
-        let now = now_ms();
-        remote_sweep(&mut map, now);
-        match map.get_mut(media_id) {
-            Some(m) if m.app_id == ctx.app_id => {
-                m.expires_at = now + MEDIA_TTL_MS;
-                Some((m.url.clone(), m.headers.clone(), m.mime.clone()))
-            }
-            Some(_) => {
+    if let Ok(remote_db) = Db::open(&ctx.db_path) {
+        if let Some(m) = remote_db.get_remote_media(media_id).ok().flatten() {
+            if m.app_id != ctx.app_id {
                 deny(ctx, data_root, media_id, "app_mismatch");
                 return build(404, cors_headers(&ctx.origin, None), Vec::new());
             }
-            None => None,
+            if m.expires_at <= now_ms() {
+                let _ = remote_db.delete_remote_media(media_id);
+                deny(ctx, data_root, media_id, "expired");
+                return build(404, cors_headers(&ctx.origin, None), Vec::new());
+            }
+            let _ = remote_db.touch_remote_media(media_id, now_ms() + REMOTE_MEDIA_TTL_MS);
+            match resolve_remote_request(data_root, &ctx.app_id, &m) {
+                Ok((url, headers)) => {
+                    return serve_remote(ctx, &method, range.as_deref(), &url, &headers, &m.mime);
+                }
+                Err(_) => {
+                    deny(ctx, data_root, media_id, "credential_missing");
+                    return build(404, cors_headers(&ctx.origin, None), Vec::new());
+                }
+            }
         }
-    };
-    if let Some((url, headers, mime)) = remote {
-        return serve_remote(ctx, &method, range.as_deref(), &url, &headers, &mime);
     }
 
     let Some(conn) = connect(&ctx.db_path) else {
@@ -361,6 +346,46 @@ fn content_headers(origin: &str, mime: &str, size: u64) -> Vec<(String, String)>
     h.push(("Content-Length".into(), size.to_string()));
     h.push(("Cache-Control".into(), "no-store".into()));
     h
+}
+
+fn resolve_remote_request(
+    data_root: &Path,
+    app_id: &str,
+    m: &RemoteMedia,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let mut headers: Vec<(String, String)> =
+        serde_json::from_str(&m.headers).map_err(|e| format!("headers 模板损坏：{e}"))?;
+    let replace: Value =
+        serde_json::from_str(&m.replace).map_err(|e| format!("replace 模板损坏：{e}"))?;
+    let obj = replace
+        .as_object()
+        .ok_or_else(|| "replace 模板不是对象".to_string())?;
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(obj.len());
+    for (token, target) in obj {
+        let id = target
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "replace 缺少 id".to_string())?;
+        let field = target
+            .get("field")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "replace 缺少 field".to_string())?;
+        let fields = page_secrets::read_fields(data_root, app_id, id)?;
+        let value = fields
+            .get(field)
+            .cloned()
+            .ok_or_else(|| format!("凭据 {id} 缺少字段 {field}"))?;
+        pairs.push((token.clone(), value));
+    }
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let mut url = m.url.clone();
+    for (token, value) in &pairs {
+        url = url.replace(token, &url_encode_component(value));
+        for (_, v) in headers.iter_mut() {
+            *v = v.replace(token, value);
+        }
+    }
+    Ok((url, headers))
 }
 
 fn serve_remote(
@@ -889,12 +914,32 @@ mod tests {
         });
         let root = std::env::temp_dir().join(format!("xshell-media-remote-{}", new_token()));
         std::fs::create_dir_all(&root).unwrap();
+        let data_root = DataRoot::new(root.clone());
+        data_root.init_layout().unwrap();
+        let db = Db::open(&data_root.db_path()).unwrap();
+        db.insert_app(&crate::model::AppRecord {
+            app_id: "remote-test-app".into(),
+            origin: "https://example.com".into(),
+            start_url: "https://example.com/".into(),
+            name: "Remote".into(),
+            short_name: None,
+            icon_path: None,
+            manifest_snapshot: "{}".into(),
+            manifest_hash: "h".into(),
+            declared_perms: vec![],
+            declared_hosts: vec![],
+            created_at: 1,
+        })
+        .unwrap();
         let (media_id, _) = open_remote(
+            &db,
             "remote-test-app",
             format!("http://{addr}/song.mp3"),
             vec![],
+            serde_json::json!({}),
             "audio/mpeg".into(),
-        );
+        )
+        .unwrap();
         let ctx = MediaCtx {
             app_id: "remote-test-app".into(),
             origin: "https://example.com".into(),
@@ -919,7 +964,7 @@ mod tests {
             "bytes 2-5/10"
         );
         server.join().unwrap();
-        forget_app("remote-test-app");
+        db.delete_remote_media_for_app("remote-test-app").unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

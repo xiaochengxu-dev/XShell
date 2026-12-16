@@ -556,8 +556,7 @@ fn valid_header_name(name: &str) -> bool {
 }
 
 fn url_replacement(value: &str) -> String {
-    let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-    encoded.replace('+', "%20")
+    util::url_encode_component(value)
 }
 
 fn resolve_credential_replacements(
@@ -1220,6 +1219,7 @@ impl Shell {
         }
         // 过期媒体句柄（TTL 12h）在启动时清一次；运行期靠每次请求的现查。
         let _ = core.db.prune_expired_media(util::now_ms());
+        let _ = core.db.prune_expired_remote_media(util::now_ms());
         // v0.3：上次异常退出残留的下载 → 标记 interrupted + 删 .part；顺手清 30 天前记录。
         let now = util::now_ms();
         let _ = core.db.prune_downloads(now - 30 * 24 * 3600 * 1000);
@@ -6203,20 +6203,14 @@ impl Shell {
     /// v0.9 / bridge 0.7：页面凭据代理。页面传 credential id 与字段名，壳读取值并
     /// 在壳内发请求；字段值从不返回页面。
     fn media_open_url(&mut self, app_id: &str, args: &Value) -> Result<Value, CapError> {
-        let mut url = str_arg(args, "url")?;
-        let mut headers = net::headers_from_value(args.get("headers"), true)?;
+        let url = str_arg(args, "url")?;
+        let headers = net::headers_from_value(args.get("headers"), true)?;
         let pairs = resolve_credential_replacements(
             &self.core.data_root.root,
             app_id,
             args.get("replace"),
         )?;
         let used = !pairs.is_empty();
-        for (token, value) in &pairs {
-            url = url.replace(token, &url_replacement(value));
-            for (_, v) in headers.iter_mut() {
-                *v = v.replace(token, value);
-            }
-        }
         let policy = self.net_policy(app_id)?;
         let parsed = policy.check(&url, true)?;
         let has_auth = headers
@@ -6236,7 +6230,9 @@ impl Shell {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let (media_id, expires_at) = media::open_remote(app_id, url, headers, mime);
+        let replace = args.get("replace").cloned().unwrap_or_else(|| json!({}));
+        let (media_id, expires_at) =
+            media::open_remote(&self.core.db, app_id, url, headers, replace, mime)?;
         let host = if used {
             "<redacted>".to_string()
         } else {
@@ -8730,7 +8726,7 @@ impl Shell {
             let prefix = format!("{app_id}|");
             self.host_denied.retain(|k, _| !k.starts_with(&prefix));
             let _ = self.core.db.delete_media_for_app(app_id);
-            media::forget_app(app_id);
+            let _ = self.core.db.delete_remote_media_for_app(app_id);
             let mut pref = self
                 .core
                 .get_pref(app_id)

@@ -615,6 +615,19 @@ pub struct MediaHandle {
     pub expires_at: i64,
 }
 
+/// 远程媒体句柄：存 URL/headers 模板与 token→凭据字段的引用，不存凭据值。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteMedia {
+    pub media_id: String,
+    pub app_id: String,
+    pub url: String,
+    pub headers: String,
+    pub replace: String,
+    pub mime: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
 /// 全局快捷键绑定（R10）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotkeyBinding {

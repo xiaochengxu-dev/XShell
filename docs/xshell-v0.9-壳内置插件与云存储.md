@@ -274,11 +274,11 @@
   壳先把 token 在 URL（按 URL 组件编码）、headers（原样）、body（字节级）里替换成凭据值，
   再走同一网络白名单；使用 `replace` 时审计里的 host/path 记为 `<redacted>`，不写真实路径。
   该能力用于需要占位符的插件/页面，让凭据值只在壳内出现。
-- `media.openUrl`（需要 `net.fetch`）：接受 `{url, headers?, replace?, mime?}`，先按同样规则替换
-  凭据 token，再登记一个远程媒体句柄并返回 `https://music.localhost/m/<media_id>`；远程 URL（含已替换
-  的凭据）只存在壳内存，不写 DB/日志。媒体协议按 GET/HEAD + Range 代理上游，`media.close` 可释放；
-  App 关闭/卸载会清掉该 App 的全部远程句柄。审计只记 media_id 前 8 位、host/path（用了替换则为
-  `<redacted>`）。
+- `media.openUrl`（需要 `net.fetch`）：接受 `{url, headers?, replace?, mime?}`，校验后登记并返回
+  `https://music.localhost/m/<media_id>`。DB 只存 URL/headers 模板与 token→凭据字段引用（`remote_media`，
+  schema v9），不存凭据值；媒体协议请求时再读 Windows 凭据管理器并替换，按 GET/HEAD + Range 代理上游。
+  句柄 30 天滑动续期（库里的封面/播放 URL 可跨重启使用），`media.close` 可释放；App 关闭/卸载或撤销
+  `net.fetch` 会清掉该 App 的句柄。审计只记 media_id 前 8 位、host/path（用了替换则为 `<redacted>`）。
 - `credential.encrypt` / `credential.decrypt`（无网络权限）：壳用页面凭据里的口令做
   PBKDF2-SHA256 150000 次 → AES-256-GCM（12 字节随机 IV），输出/输入格式由 `prefix` 指定
   （墨匣为 `XNOTE-ENC1`）；派生密钥按 App + 凭据 + 字段 + salt 缓存在壳内存，凭据更新/删除时失效。
