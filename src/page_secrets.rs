@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -16,6 +17,9 @@ const MAX_FIELDS: usize = 16;
 const MAX_FIELD_NAME: usize = 40;
 const MAX_FIELD_VALUE: usize = 1024;
 const MAX_BLOB: usize = 2400;
+
+/// Windows 凭据管理器在测试/高频调用场景下对并发读写不稳；页面凭据的 CM 访问串行化。
+static CM_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PageCredentialMeta {
@@ -102,7 +106,11 @@ fn save_file(root: &Path, app_id: &str, file: &PageCredentialFile) -> Result<(),
     }
     let body =
         serde_json::to_vec_pretty(file).map_err(|e| format!("序列化页面凭据索引失败：{e}"))?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     std::fs::write(&tmp, body).map_err(|e| format!("写页面凭据索引失败：{e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -156,7 +164,10 @@ pub fn save(
         return Err(format!("每个 App 最多 {MAX_CREDENTIALS} 个凭据"));
     }
     let target = target_name(app_id, id);
-    credstore::write_generic(&target, "xshell-page", &blob)?;
+    {
+        let _guard = CM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        credstore::write_generic(&target, "xshell-page", &blob)?;
+    }
     let meta = PageCredentialMeta {
         id: id.to_string(),
         kind: kind.to_string(),
@@ -173,6 +184,37 @@ pub fn save(
     Ok(meta)
 }
 
+/// 只覆盖传入字段；未传入的保留。页面拿不到旧值，但可以安全地只更新一个字段。
+pub fn patch(
+    root: &Path,
+    app_id: &str,
+    id: &str,
+    fields: &Map<String, Value>,
+) -> Result<PageCredentialMeta, String> {
+    if !crate::secrets::valid_id(id) {
+        return Err("credential id 不合法".into());
+    }
+    if fields.is_empty() {
+        return Err("patch 至少需要一个字段".into());
+    }
+    let file = load_file(root, app_id)?;
+    let meta = file
+        .credentials
+        .iter()
+        .find(|c| c.id == id)
+        .cloned()
+        .ok_or_else(|| "凭据不存在".to_string())?;
+    let existing = read_fields(root, app_id, id)?;
+    let mut merged: Map<String, Value> = existing
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    for (k, v) in fields {
+        merged.insert(k.clone(), v.clone());
+    }
+    save(root, app_id, id, &meta.kind, &meta.label, &merged)
+}
+
 pub fn delete(root: &Path, app_id: &str, id: &str) -> Result<bool, String> {
     if !crate::secrets::valid_id(id) {
         return Err("credential id 不合法".into());
@@ -183,6 +225,7 @@ pub fn delete(root: &Path, app_id: &str, id: &str) -> Result<bool, String> {
     let removed = file.credentials.len() != before;
     if removed {
         save_file(root, app_id, &file)?;
+        let _guard = CM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = credstore::delete_generic(&target_name(app_id, id));
     }
     Ok(removed)
@@ -199,7 +242,10 @@ pub fn read_fields(
     if !file.credentials.iter().any(|c| c.id == id) {
         return Err("凭据不存在".into());
     }
-    let (_, pass) = credstore::read_generic(&target_name(app_id, id))?;
+    let (_, pass) = {
+        let _guard = CM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        credstore::read_generic(&target_name(app_id, id))?
+    };
     let value: BTreeMap<String, String> =
         serde_json::from_str(&pass).map_err(|e| format!("凭据内容损坏：{e}"))?;
     Ok(value)
@@ -207,8 +253,11 @@ pub fn read_fields(
 
 pub fn delete_all(root: &Path, app_id: &str) -> Result<(), String> {
     let file = load_file(root, app_id)?;
-    for c in &file.credentials {
-        let _ = credstore::delete_generic(&target_name(app_id, &c.id));
+    {
+        let _guard = CM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for c in &file.credentials {
+            let _ = credstore::delete_generic(&target_name(app_id, &c.id));
+        }
     }
     let path = meta_path(root, app_id)?;
     if path.exists() {
@@ -252,6 +301,17 @@ mod tests {
                 .get("pass"),
             Some(&"s3cret".to_string())
         );
+        let patched = patch(
+            &root,
+            "app-1",
+            "notes-webdav",
+            &json!({"pass":"updated"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(patched.fields, vec!["pass".to_string(), "user".to_string()]);
+        let after = read_fields(&root, "app-1", "notes-webdav").unwrap();
+        assert_eq!(after.get("pass"), Some(&"updated".to_string()));
+        assert_eq!(after.get("user"), Some(&"alice".to_string()));
         assert!(delete(&root, "app-1", "notes-webdav").unwrap());
         assert!(list(&root, "app-1").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);

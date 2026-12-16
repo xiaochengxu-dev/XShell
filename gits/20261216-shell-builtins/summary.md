@@ -67,6 +67,8 @@
 - 页面级用户凭据：索引在 `secrets/page/<app_id>.json`，字段值在 Windows 凭据管理器；
   `credential.save/list/delete` 无读取值接口；`credential.request` 壳内代发（basic/bearer/header/query/cos-s3，
   走同一网络白名单，16 MiB 上限）；`credential.encrypt/decrypt` 在壳内做 PBKDF2-SHA256 + AES-GCM。
-- 页面应用迁移（墨匣/音匣 `secrets.json`）与 xdrive 前缀迁移仍未完成。
+- 页面密钥单字段更新：`credential.patch`（SecretId / SecretKey 可分开更新，不向页面回读旧值）。
+- 墨匣已迁 WebDAV/COS/加密口令到壳（新壳 + `net.fetch` 权限 + 主机批准）；音匣插件密钥与 xdrive
+  前缀迁移仍未完成。
 
 真源与完整实现记录见 `docs/xshell-v0.9-壳内置插件与云存储.md`。

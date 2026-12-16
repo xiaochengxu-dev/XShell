@@ -335,6 +335,11 @@ pub const CAPS: &[CapDescriptor] = &[
         perm: None,
     },
     CapDescriptor {
+        name: "credential.patch",
+        since: "0.7",
+        perm: None,
+    },
+    CapDescriptor {
         name: "credential.delete",
         since: "0.7",
         perm: None,

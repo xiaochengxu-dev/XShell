@@ -4571,6 +4571,27 @@ impl Shell {
                     .map_err(|e| CapError::new("EIO", e))?;
                 Ok(Some(json!({ "credentials": list })))
             }
+            "credential.patch" => {
+                let id = str_arg(args, "id")?;
+                let fields = args
+                    .get("fields")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| CapError::new("EINVAL", "缺少 fields 对象"))?;
+                let meta = page_secrets::patch(&self.core.data_root.root, app_id, &id, fields)
+                    .map_err(|e| CapError::new("EIO", e))?;
+                page_crypto::forget(app_id, &id);
+                self.core.audit.record(
+                    "credential.patch",
+                    Some(app_id),
+                    json!({
+                        "id": meta.id,
+                        "kind": meta.kind,
+                        "label": meta.label,
+                        "fields": meta.fields,
+                    }),
+                );
+                Ok(Some(json!({ "ok": true, "credential": meta })))
+            }
             "credential.delete" => {
                 let id = str_arg(args, "id")?;
                 let removed = page_secrets::delete(&self.core.data_root.root, app_id, &id)
@@ -8725,6 +8746,7 @@ fn is_shell_cap(cap: &str) -> bool {
             | "storage.remove"
             | "credential.save"
             | "credential.list"
+            | "credential.patch"
             | "credential.delete"
             | "credential.request"
             | "credential.encrypt"
@@ -9179,6 +9201,7 @@ mod tests {
             "pkg.catalog",
             "credential.save",
             "credential.list",
+            "credential.patch",
             "credential.delete",
             "credential.request",
             "credential.encrypt",

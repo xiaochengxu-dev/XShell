@@ -247,6 +247,8 @@
 
 - 每个 App 可以通过 `credential.save / credential.list / credential.delete` 管理自己的页面凭据；
   `id` 是 App 自己生成的 credential id，`kind` 由 App 定义（如 `webdav` / `cos`）。
+- `credential.patch` 只覆盖传入字段，未传入的字段保留；页面仍拿不到旧值，适合 SecretId / SecretKey
+  分字段更新。
 - 索引只存元数据：`<DataRoot>/secrets/page/<app_id>.json`（id、kind、label、字段名、更新时间）；
   字段值在 Windows 凭据管理器，目标名 `xshell/page/<app_id>/<id>`。
 - **没有 `credential.read`**：页面拿不到字段值；`credential.request` 是壳侧凭据代理，
@@ -378,7 +380,7 @@
 |---|---|---|
 | manifest | 申请权限新增 `storage`；App 配置固定为 `config.json`，不在 manifest 声明 | 旧壳忽略未知字段；不声明 `storage` 的 App 行为不变；配置由固定文件约定 |
 | bridge | 新增 `storage.info/list/read/write/remove` 与 `plugin.report`；`BRIDGE_VERSION` 0.5 → 0.6 | 旧 App 不调用即不受影响；新 App 用 `sys.info.caps` 探测 |
-| bridge | 增补 `credential.save/list/delete`；`BRIDGE_VERSION` 0.6 → 0.7 | 新能力无读取值接口；旧 App 不调用即不受影响 |
+| bridge | 增补 `credential.save/list/patch/delete`；`BRIDGE_VERSION` 0.6 → 0.7 | 新能力无读取值接口；旧 App 不调用即不受影响 |
 | bridge | 增补 `credential.request`（需要 `net.fetch` 权限） | 页面只按字段名取用；受同一套网络白名单约束 |
 | bridge | 增补 `credential.encrypt/decrypt`（本地 PBKDF2 + AES-GCM） | 页面不接触口令与派生密钥；格式由调用方 prefix 决定 |
 | 权限 | 新请求权限 `storage`（归属「壳内置」）；能力 → 权限映射 | 未批准 fail-closed |
