@@ -409,12 +409,11 @@ struct Session {
 }
 
 /// 壳运行态。
-/// 解析一个 App 当前的 COS 目标：新覆盖优先，旧绑定回退，否则默认继承。
+/// 解析一个 App 当前的 COS 目标：覆盖优先，否则默认继承。
 fn resolve_storage_target(
     cfg: &cos::Config,
     override_row: Option<&model::StorageOverride>,
-    legacy: Option<&model::StorageBinding>,
-) -> Result<(String, String, String, bool, bool), String> {
+) -> Result<(String, String, String, bool), String> {
     if !cfg.enabled {
         return Err("壳内置 COS 未启用".into());
     }
@@ -430,28 +429,7 @@ fn resolve_storage_target(
         if !cos::valid_bucket(&c.bucket) || !cos::valid_region(&c.region) {
             return Err("这条壳 COS 连接的桶名或地域不合法".into());
         }
-        return Ok((
-            c.id.clone(),
-            c.bucket.clone(),
-            c.region.clone(),
-            false,
-            false,
-        ));
-    }
-    if let Some(b) = legacy {
-        if !b.enabled {
-            return Err("此应用的旧存储绑定已停用".into());
-        }
-        if !cos::valid_bucket(&b.bucket) || !cos::valid_region(&b.region) {
-            return Err("旧存储绑定的桶名或地域不合法".into());
-        }
-        return Ok((
-            b.profile_id.clone(),
-            b.bucket.clone(),
-            b.region.clone(),
-            false,
-            true,
-        ));
+        return Ok((c.id.clone(), c.bucket.clone(), c.region.clone(), false));
     }
     let c = cfg
         .default_connection()
@@ -459,13 +437,115 @@ fn resolve_storage_target(
     if !cos::valid_bucket(&c.bucket) || !cos::valid_region(&c.region) {
         return Err("壳 COS 默认连接的桶名或地域不合法".into());
     }
-    Ok((
-        c.id.clone(),
-        c.bucket.clone(),
-        c.region.clone(),
-        true,
-        false,
-    ))
+    Ok((c.id.clone(), c.bucket.clone(), c.region.clone(), true))
+}
+
+/// v0.10 清理：把旧 `storage_bindings` 迁成覆盖并清空；相同默认组合折叠成继承。
+///
+/// DB 表保留为恢复旧备份的迁移入口（恢复后本函数会再跑一次），但运行时不再读它。
+fn migrate_legacy_storage_bindings(core: &Core) -> Result<Option<Value>, String> {
+    let bindings = core.db.list_storage_bindings().map_err(|e| e.to_string())?;
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    let store = cos::ConfigStore::new(&core.data_root.root);
+    let mut cfg = store.load();
+    let profiles = secrets::Profiles::new(&core.data_root.root).load();
+    let mut cfg_changed = false;
+    let mut folded = 0usize;
+    let mut overrides = 0usize;
+    let mut dropped = 0usize;
+    let mut connections_added = 0usize;
+    for b in bindings {
+        if core
+            .db
+            .get_storage_override(&b.app_id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            let _ = core.db.delete_storage_binding(&b.app_id);
+            continue;
+        }
+        let target = cfg
+            .connections
+            .iter()
+            .find(|c| c.id == b.profile_id && c.bucket == b.bucket && c.region == b.region)
+            .map(|c| c.id.clone())
+            .or_else(|| {
+                cfg.connections
+                    .iter()
+                    .find(|c| c.bucket == b.bucket && c.region == b.region)
+                    .map(|c| c.id.clone())
+            })
+            .or_else(|| {
+                cfg.connections
+                    .iter()
+                    .find(|c| c.id == b.profile_id)
+                    .map(|c| c.id.clone())
+            });
+        let target = match target {
+            Some(id) => Some(id),
+            None if profiles
+                .iter()
+                .any(|p| p.id == b.profile_id && p.allows(&b.app_id)) =>
+            {
+                cfg.connections.push(cos::Connection {
+                    id: b.profile_id.clone(),
+                    bucket: b.bucket.clone(),
+                    region: b.region.clone(),
+                });
+                cfg_changed = true;
+                connections_added += 1;
+                Some(b.profile_id.clone())
+            }
+            None => None,
+        };
+        let allowed = target
+            .as_ref()
+            .and_then(|id| profiles.iter().find(|p| p.id == *id))
+            .is_some_and(|p| p.allows(&b.app_id));
+        if target.is_none() || !allowed {
+            dropped += 1;
+            // 旧绑定原本（档案缺失/未授权/停用）会拒绝访问；不能让它悄悄回落成默认继承。
+            if !cfg.default_connection.is_empty() {
+                let _ = core.db.upsert_storage_override(&model::StorageOverride {
+                    app_id: b.app_id.clone(),
+                    connection_id: cfg.default_connection.clone(),
+                    enabled: false,
+                    updated_at: util::now_ms(),
+                });
+            }
+            let _ = core.db.delete_storage_binding(&b.app_id);
+            continue;
+        }
+        let connection_id = target.unwrap_or_default();
+        if b.enabled && cfg.default_connection == connection_id {
+            folded += 1;
+            let _ = core.db.delete_storage_binding(&b.app_id);
+            continue;
+        }
+        let row = model::StorageOverride {
+            app_id: b.app_id.clone(),
+            connection_id,
+            enabled: b.enabled,
+            updated_at: util::now_ms(),
+        };
+        core.db
+            .upsert_storage_override(&row)
+            .map_err(|e| e.to_string())?;
+        overrides += 1;
+        let _ = core.db.delete_storage_binding(&b.app_id);
+    }
+    if cfg_changed {
+        cfg.normalize();
+        store.save(&cfg)?;
+    }
+    Ok(Some(json!({
+        "folded": folded,
+        "overrides": overrides,
+        "dropped": dropped,
+        "connectionsAdded": connections_added,
+    })))
 }
 
 /// v0.9.1 迁移：把上一版的临时共享档案 `cos-xshell` 并回 `cos-main`。
@@ -1174,6 +1254,9 @@ impl Shell {
     ) -> anyhow::Result<Self> {
         if let Ok(Some(detail)) = migrate_legacy_cos_duplicate(&core) {
             core.audit.record("cos.migrate_duplicate", None, detail);
+        }
+        if let Ok(Some(detail)) = migrate_legacy_storage_bindings(&core) {
+            core.audit.record("storage.migrate", None, detail);
         }
         let cfg = paths::load_config();
         let panel_pref = cfg.panel.sanitized();
@@ -2695,71 +2778,10 @@ impl Shell {
                 );
                 Ok(json!({ "ok": true, "bucket": bucket, "region": region }))
             }
-            "storage.bindings.save" => {
-                let app_id = str_arg(args, "app_id")?;
-                let enabled = args
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let profile_id = args
-                    .get("profile_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let bucket = args
-                    .get("bucket")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let region = args
-                    .get("region")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let profiles = secrets::Profiles::new(&self.core.data_root.root);
-                let profile = profiles
-                    .get(&profile_id)
-                    .ok_or_else(|| CapError::new("EINVAL", "凭据档案不存在"))?;
-                if !profile.allows(&app_id) {
-                    return Err(CapError::new("EPERM", "该凭据档案没有授权给这个应用"));
-                }
-                if !cos::valid_bucket(&bucket) || !cos::valid_region(&region) {
-                    return Err(CapError::new("EINVAL", "桶名或地域不合法"));
-                }
-                let b = model::StorageBinding {
-                    app_id: app_id.clone(),
-                    profile_id,
-                    bucket,
-                    region,
-                    enabled,
-                    updated_at: util::now_ms(),
-                };
-                self.core.db.upsert_storage_binding(&b).map_err(ioe)?;
-                self.core.audit.record(
-                    "storage.bind",
-                    Some(&app_id),
-                    json!({ "profile": b.profile_id, "bucket": b.bucket, "region": b.region, "enabled": b.enabled }),
-                );
-                Ok(json!({ "ok": true, "binding": b }))
-            }
-            "storage.bindings.remove" => {
-                let app_id = str_arg(args, "app_id")?;
-                let removed = self.core.db.delete_storage_binding(&app_id).map_err(ioe)?;
-                self.core.audit.record(
-                    "storage.bind.remove",
-                    Some(&app_id),
-                    json!({ "removed": removed }),
-                );
-                Ok(json!({ "ok": true, "removed": removed }))
-            }
             "storage.override.get" => {
                 let app_id = str_arg(args, "app_id")?;
                 let cfg = cos::ConfigStore::new(&self.core.data_root.root).load();
                 let override_row = self.core.db.get_storage_override(&app_id).map_err(ioe)?;
-                let legacy = self.core.db.get_storage_binding(&app_id).map_err(ioe)?;
                 let connections: Vec<Value> = cfg
                     .connections
                     .iter()
@@ -2777,12 +2799,6 @@ impl Shell {
                     "override": override_row.map(|o| json!({
                         "connection_id": o.connection_id,
                         "enabled": o.enabled,
-                    })),
-                    "legacy": legacy.map(|b| json!({
-                        "profile_id": b.profile_id,
-                        "bucket": b.bucket,
-                        "region": b.region,
-                        "enabled": b.enabled,
                     })),
                     "connections": connections,
                 }))
@@ -2803,15 +2819,12 @@ impl Shell {
                 if connection_id.is_empty() {
                     let removed_override =
                         self.core.db.delete_storage_override(&app_id).map_err(ioe)?;
-                    let removed_legacy =
-                        self.core.db.delete_storage_binding(&app_id).map_err(ioe)?;
                     self.core.audit.record(
                         "storage.override.save",
                         Some(&app_id),
                         json!({
                             "cleared": true,
                             "removedOverride": removed_override,
-                            "removedLegacy": removed_legacy,
                         }),
                     );
                     return Ok(json!({ "ok": true, "cleared": true }));
@@ -2833,14 +2846,12 @@ impl Shell {
                     updated_at: util::now_ms(),
                 };
                 self.core.db.upsert_storage_override(&row).map_err(ioe)?;
-                let legacy_cleared = self.core.db.delete_storage_binding(&app_id).map_err(ioe)?;
                 self.core.audit.record(
                     "storage.override.save",
                     Some(&app_id),
                     json!({
                         "connection": row.connection_id,
                         "enabled": row.enabled,
-                        "legacyCleared": legacy_cleared,
                     }),
                 );
                 Ok(json!({
@@ -3055,6 +3066,17 @@ impl Shell {
                         ));
                     }
                 };
+                match migrate_legacy_storage_bindings(&self.core) {
+                    Ok(Some(detail)) => {
+                        self.core.audit.record("storage.migrate", None, detail);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("storageMigrationError".into(), Value::String(e));
+                        }
+                    }
+                }
                 let _ = backup::ack_pending_sync(&self.core, &id);
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert("safetySnapshotId".into(), safety_id.clone());
@@ -5861,13 +5883,7 @@ impl Shell {
                 .db
                 .get_storage_override(app_id)
                 .map_err(|e| CapError::new("EIO", e.to_string()))?;
-            let legacy = self
-                .core
-                .db
-                .get_storage_binding(app_id)
-                .map_err(|e| CapError::new("EIO", e.to_string()))?;
-            let enabled =
-                resolve_storage_target(&cfg, override_row.as_ref(), legacy.as_ref()).is_ok();
+            let enabled = resolve_storage_target(&cfg, override_row.as_ref()).is_ok();
             return Ok(Some(json!({
                 "enabled": enabled,
                 "prefix": cos::app_prefix(app_id),
@@ -5881,20 +5897,12 @@ impl Shell {
             .db
             .get_storage_override(app_id)
             .map_err(|e| CapError::new("EIO", e.to_string()))?;
-        let legacy = self
-            .core
-            .db
-            .get_storage_binding(app_id)
-            .map_err(|e| CapError::new("EIO", e.to_string()))?;
-        let (profile_id, bucket, region, _, legacy_binding) =
-            resolve_storage_target(&cos_cfg, override_row.as_ref(), legacy.as_ref())
+        let (profile_id, bucket, region, _) =
+            resolve_storage_target(&cos_cfg, override_row.as_ref())
                 .map_err(|e| CapError::new("EPERM", e))?;
         let profile = secrets::Profiles::new(&self.core.data_root.root)
             .get(&profile_id)
             .ok_or_else(|| CapError::new("EPERM", "COS 连接引用的凭据不存在"))?;
-        if legacy_binding && !profile.allows(app_id) {
-            return Err(CapError::new("EPERM", "凭据档案未授权给此应用"));
-        }
 
         let (op, audit_args) = match cap {
             "storage.list" => {
@@ -9609,7 +9617,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_target_prefers_override_then_legacy_then_default() {
+    fn storage_target_prefers_override_then_default() {
         let cfg = cos::Config {
             enabled: true,
             default_connection: "cos-base".into(),
@@ -9633,27 +9641,12 @@ mod tests {
             enabled: true,
             updated_at: 0,
         };
-        let b = model::StorageBinding {
-            app_id: "app".into(),
-            profile_id: "legacy-profile".into(),
-            bucket: "legacy-1250000000".into(),
-            region: "ap-beijing".into(),
-            enabled: true,
-            updated_at: 0,
-        };
-        let (_, bucket, _, _, legacy) = resolve_storage_target(&cfg, Some(&o), Some(&b)).unwrap();
+        let (_, bucket, _, _) = resolve_storage_target(&cfg, Some(&o)).unwrap();
         assert_eq!(bucket, "alt-1250000000");
-        assert!(!legacy);
-        let (profile, bucket, _, _, legacy) = resolve_storage_target(&cfg, None, Some(&b)).unwrap();
-        assert_eq!(profile, "legacy-profile");
-        assert_eq!(bucket, "legacy-1250000000");
-        assert!(legacy);
-        let (profile, bucket, _, default, legacy) =
-            resolve_storage_target(&cfg, None, None).unwrap();
+        let (profile, bucket, _, default) = resolve_storage_target(&cfg, None).unwrap();
         assert_eq!(profile, "cos-base");
         assert_eq!(bucket, "base-1250000000");
         assert!(default);
-        assert!(!legacy);
     }
 
     #[test]
@@ -9684,8 +9677,8 @@ mod tests {
                 enabled: true,
                 updated_at: 0,
             });
-            let (profile, bucket, _, default, legacy) =
-                resolve_storage_target(&cfg, override_row.as_ref(), None).unwrap();
+            let (profile, bucket, _, default) =
+                resolve_storage_target(&cfg, override_row.as_ref()).unwrap();
             if i % 10 == 0 {
                 assert_eq!(profile, "cos-alt");
                 assert_eq!(bucket, "alt-1250000000");
@@ -9695,10 +9688,139 @@ mod tests {
                 assert_eq!(bucket, "base-1250000000");
                 assert!(default);
             }
-            assert!(!legacy);
             assert!(prefixes.insert(cos::app_prefix(&app_id)));
         }
         assert_eq!(prefixes.len(), 1000);
+    }
+
+    #[test]
+    fn migrates_legacy_storage_bindings_into_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "xshell-storage-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let core = Core::new(DataRoot::new(root.clone())).unwrap();
+        for app_id in [
+            "app-fold",
+            "app-alt",
+            "app-new",
+            "app-missing",
+            "app-has-override",
+        ] {
+            core.db
+                .insert_app(&crate::model::AppRecord {
+                    app_id: app_id.into(),
+                    origin: "https://example.test".into(),
+                    start_url: "https://example.test/".into(),
+                    name: app_id.into(),
+                    short_name: None,
+                    icon_path: None,
+                    manifest_snapshot: "{}".into(),
+                    manifest_hash: "h".into(),
+                    declared_perms: Vec::new(),
+                    declared_hosts: Vec::new(),
+                    created_at: 1,
+                })
+                .unwrap();
+        }
+        let profiles = crate::secrets::Profiles::new(&root);
+        for id in ["cos-base", "cos-alt", "cos-new"] {
+            profiles
+                .upsert(crate::secrets::Profile {
+                    id: id.into(),
+                    access_target: format!("test/{id}"),
+                    allowed_apps: vec![
+                        "app-fold".into(),
+                        "app-alt".into(),
+                        "app-new".into(),
+                        "app-has-override".into(),
+                    ],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let cfg = cos::Config {
+            enabled: true,
+            default_connection: "cos-base".into(),
+            connections: vec![
+                cos::Connection {
+                    id: "cos-base".into(),
+                    bucket: "base-1250000000".into(),
+                    region: "ap-guangzhou".into(),
+                },
+                cos::Connection {
+                    id: "cos-alt".into(),
+                    bucket: "alt-1250000000".into(),
+                    region: "ap-guangzhou".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        cos::ConfigStore::new(&root).save(&cfg).unwrap();
+        let bind = |app_id: &str, profile_id: &str, bucket: &str, enabled: bool| {
+            core.db
+                .upsert_storage_binding(&crate::model::StorageBinding {
+                    app_id: app_id.into(),
+                    profile_id: profile_id.into(),
+                    bucket: bucket.into(),
+                    region: "ap-guangzhou".into(),
+                    enabled,
+                    updated_at: 0,
+                })
+                .unwrap();
+        };
+        bind("app-fold", "cos-base", "base-1250000000", true);
+        bind("app-alt", "cos-alt", "alt-1250000000", true);
+        bind("app-new", "cos-new", "new-1250000000", true);
+        bind("app-missing", "cos-missing", "missing-1250000000", true);
+        bind("app-has-override", "cos-base", "base-1250000000", true);
+        core.db
+            .upsert_storage_override(&crate::model::StorageOverride {
+                app_id: "app-has-override".into(),
+                connection_id: "cos-alt".into(),
+                enabled: true,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let detail = migrate_legacy_storage_bindings(&core).unwrap().unwrap();
+        assert_eq!(detail["folded"], 1);
+        assert_eq!(detail["overrides"], 2);
+        assert_eq!(detail["dropped"], 1);
+        assert_eq!(detail["connectionsAdded"], 1);
+        assert!(core.db.list_storage_bindings().unwrap().is_empty());
+        assert!(core.db.get_storage_override("app-fold").unwrap().is_none());
+        assert_eq!(
+            core.db
+                .get_storage_override("app-alt")
+                .unwrap()
+                .unwrap()
+                .connection_id,
+            "cos-alt"
+        );
+        assert_eq!(
+            core.db
+                .get_storage_override("app-new")
+                .unwrap()
+                .unwrap()
+                .connection_id,
+            "cos-new"
+        );
+        let denied = core
+            .db
+            .get_storage_override("app-missing")
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied.connection_id, "cos-base");
+        assert!(!denied.enabled);
+        let saved = cos::ConfigStore::new(&root).load();
+        assert!(saved.connections.iter().any(|c| c.id == "cos-new"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

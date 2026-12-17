@@ -1,6 +1,9 @@
 # XShell v0.9 · 壳内置插件与云存储（设计）
 
 > 状态：**v0.9 功能已实现；计划随 0.10.0（bridge 0.8）发布，未发版**。实现记录与未做项见 §14。
+>
+> v0.10.0 清理：运行时不再读取 `storage_bindings`（启动时迁到 `storage_overrides`，与默认连接相同的
+> 组合折叠为继承）；该表只作为旧备份恢复入口保留，面板旧绑定入口已移除。
 > 上位：`docs/xshell-v0.6-插件包与签名设计.md`（插件归属）、`docs/xshell-v0.7-插件会话.md`（App ↔ 插件鉴权）、
 > `docs/xshell-v0.8-插件管理面与凭据档案.md`（凭据档案）。
 > 本版解决三件事：
@@ -301,7 +304,7 @@
 
 - `shell.db` 里的注册 / 配置类数据：`apps`（含 manifest 快照 / hash / 声明权限）、`perm_grants`、
   `window_prefs`、`overlay_prefs`、`hotkey_bindings`、`net_hosts`、`net_types`、`svc_secrets`
-  （只有 profile id 引用）、`svc_approvals`（服务 id + spec hash）、`storage_bindings`。
+  （只有 profile id 引用）、`svc_approvals`（服务 id + spec hash）、`storage_bindings`（旧备份迁移入口）。
 - 壳设置：`panel`（面板尺寸 / 主题）与 `autostart`；自动快照的 `auto/interval_hours/keep`
   不进快照，恢复后保留本机当前开关。
 - 凭据档案元数据：`<DataRoot>/secrets/profiles.json`（不含值）。
@@ -529,7 +532,7 @@
 ### 14.4 验证
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
-- `cargo test --locked --all-targets`：283 passed（另有 example 6 passed；含 1000 App 配置/前缀/备份规模测试）。
+- `cargo test --locked --all-targets`：284 passed（另有 example 6 passed；含 1000 App 配置/前缀/备份规模测试与旧绑定迁移测试）。
 - `cargo build --release --locked`：本地 0.10.0（bridge 0.8），`--version` 确认；未打 tag、未发布。
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。

@@ -1041,14 +1041,8 @@ pub const PANEL_HTML: &str = r##"<!doctype html>
           (c.id === current ? ' selected' : '') + '>' +
           esc(c.id) + ' · ' + esc(c.bucket || '') + ' · ' + esc(c.region || '') + '</option>';
       }
-      var legacy = r.legacy;
       var body = '<p class="modal-desc">默认继承壳的 COS 默认连接；只有这个 App 需要不同桶时，' +
         '才在这里指定另一个连接。权限仍由 storage 权限与壳统一控制。</p>';
-      if (legacy) {
-        body += '<p class="modal-desc">当前有一条旧版绑定（' + esc(legacy.profile_id || '') +
-          ' · ' + esc(legacy.bucket || '') + ' · ' + esc(legacy.region || '') +
-          '）。保存后会改为连接覆盖或继承默认连接。</p>';
-      }
       if (!connections.length) {
         body += '<p class="modal-desc">还没有可用的壳 COS 连接；先到「COS 插件」页登记连接。</p>';
       }

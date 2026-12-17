@@ -122,6 +122,7 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 - 服务侧 COS 网关按 App 前缀隔离；xdrive 已声明 `cos_gateway.prefix`，旧数据复制迁移、保留原件。
 - `media.openUrl` 远程媒体代理（DB 只存模板与凭据引用），播放/封面 URL 不再带明文。
 - 音匣插件 `secret` 字段迁入壳；旧壳能力不足时回退 `secrets.json`。
+- 旧 `storage_bindings` 启动时迁到连接覆盖，运行时不再回退；旧备份仍可恢复并自动迁移。
 
 真源：[docs/应用与插件统一方案.md](docs/应用与插件统一方案.md) 与
 [docs/xshell-v0.9-壳内置插件与云存储.md](docs/xshell-v0.9-壳内置插件与云存储.md)。
