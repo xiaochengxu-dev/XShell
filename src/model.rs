@@ -18,7 +18,7 @@ pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 桥协议版本（与发布版本**解耦**，见 `docs/xshell-v0.2-实施规划.md` ADR-2）。
 ///
 /// 能力探测只看 `sys.info.caps`；`caps[].since` 用这里的语义。
-pub const BRIDGE_VERSION: &str = "0.7";
+pub const BRIDGE_VERSION: &str = "0.8";
 
 /// 基线权限（§6.1）：免审批，安装即得。
 pub const BASELINE_PERMS: &[&str] = &["window.render", "fs.own", "kv"];
@@ -147,7 +147,7 @@ pub const CAPS: &[CapDescriptor] = &[
     },
     CapDescriptor {
         name: "media.openUrl",
-        since: "0.7",
+        since: "0.8",
         perm: Some("net.fetch"),
     },
     CapDescriptor {
@@ -328,7 +328,7 @@ pub const CAPS: &[CapDescriptor] = &[
         since: "0.6",
         perm: None,
     },
-    // ---- bridge 0.9：页面级用户凭据（值在 Windows 凭据管理器；页面无读取能力）----
+    // ---- bridge 0.7：页面级用户凭据（值在 Windows 凭据管理器；页面无读取能力）----
     CapDescriptor {
         name: "credential.save",
         since: "0.7",

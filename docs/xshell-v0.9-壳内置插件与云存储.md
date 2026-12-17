@@ -1,6 +1,6 @@
 # XShell v0.9 · 壳内置插件与云存储（设计）
 
-> 状态：**已实现并本地构建 0.9.0（2026-12-16）；未发版**。实现记录与未做项见 §14。
+> 状态：**v0.9 功能已实现；计划随 0.10.0（bridge 0.8）发布，未发版**。实现记录与未做项见 §14。
 > 上位：`docs/xshell-v0.6-插件包与签名设计.md`（插件归属）、`docs/xshell-v0.7-插件会话.md`（App ↔ 插件鉴权）、
 > `docs/xshell-v0.8-插件管理面与凭据档案.md`（凭据档案）。
 > 本版解决三件事：
@@ -247,6 +247,8 @@
 - 若以后需要流式大文件或进程隔离，再升级成壳自有服务，App 侧能力名不变。
 
 ### 6.7 页面级用户凭据（bridge 0.7）
+
+> 0.10.0 在同一能力族上增补 `credential.request.replace`；新增 `media.openUrl` 属 bridge 0.8。
 
 - 每个 App 可以通过 `credential.save / credential.list / credential.delete` 管理自己的页面凭据；
   `id` 是 App 自己生成的 credential id，`kind` 由 App 定义（如 `webdav` / `cos`）。
@@ -528,7 +530,7 @@
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
 - `cargo test --locked --all-targets`：283 passed（另有 example 6 passed；含 1000 App 配置/前缀/备份规模测试）。
-- `cargo build --release --locked`：本地 0.9.0（bridge 0.7），`--version` 确认；未打 tag、未发布。
+- `cargo build --release --locked`：本地 0.10.0（bridge 0.8），`--version` 确认；未打 tag、未发布。
   `tools/check-exe.ps1` 0 项失败。
 - 根仓 `node tools/doc-check.mjs --strict`、`node tools/terms-check.mjs` 通过。
 - 面板内嵌 JS 用 `node --check` 通过（插件页 / COS 页另用 mock host 渲染过）；真机 COS 联调与

@@ -17,6 +17,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 最后一条是 **exe 资源门禁**：图标 / 版本信息 / 应用清单 / DPI 声明，缺一项就失败。它直接读 PE 资源目录，
 因为构建、测试、clippy 全绿也发现不了「release 产物资源目录 size=0」这种事。
 
+## 版本号与 bridge 轴
+
+- **下一次对外发布目标：0.10.0**。0.9.0 已作为上一版本使用，**不复用**；1.0.0 留到旧回退路径清理、
+  新壳稳定运行之后。
+- 壳版本：`Cargo.toml` 的 `version` 是唯一真源。`0.MINOR.PATCH`：新增能力 / 权限 / 桥协议 /
+  存储 schema / 凭据边界变化升 minor，纯修复升 patch。
+- bridge 是独立轴：`src/model.rs::BRIDGE_VERSION`。0.10.0 为 **0.8**（新增 `media.openUrl`，
+  `credential.request` 增补 `replace` 语义）；`CAPS.since` 用 bridge 版本，不与壳版本混用。
+- 发版必须得到用户明确授权。流程：先升版本 → `cargo fmt --check` / `clippy` / `test` →
+  release 构建 → `tools/check-exe.ps1` → 打一次 `v0.10.0` tag。**一个 tag 只发一次**。
+
 ## 真源文档
 
 | 改什么 | 看哪 |
@@ -27,7 +38,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check-exe.ps1
 | 插件直连 `svc.localhost`（+ 声明式安装）v0.5 | [docs/xshell-v0.5-本机服务直连.md](docs/xshell-v0.5-本机服务直连.md) |
 | 插件会话：app → 自己的插件免密（壳签发票据）v0.7 | [docs/xshell-v0.7-插件会话.md](docs/xshell-v0.7-插件会话.md) |
 | 插件管理面（开关/重启）与凭据档案 v0.8（计划，含评审） | [docs/xshell-v0.8-插件管理面与凭据档案.md](docs/xshell-v0.8-插件管理面与凭据档案.md) |
-| 壳内置插件（凭据 / 腾讯云 COS）与插件归属 v0.9（已实现，本地 0.9.0，未发版） | [docs/xshell-v0.9-壳内置插件与云存储.md](docs/xshell-v0.9-壳内置插件与云存储.md) |
+| 壳内置插件（凭据 / 腾讯云 COS）与插件归属 v0.9（已实现，随 0.10.0 待发版） | [docs/xshell-v0.9-壳内置插件与云存储.md](docs/xshell-v0.9-壳内置插件与云存储.md) |
 | App 配置固定文件、主题 / 插件配置标准 v1（模板与 Schema 在 `assets/`） | [docs/应用配置规范.md](docs/应用配置规范.md) |
 | 应用与插件统一方案（壳为真源；壳配置/插件/凭据；App 继承/调用；设计稿，待实施） | [docs/应用与插件统一方案.md](docs/应用与插件统一方案.md) |
 | 应用数据、插件与备份同步方案 v1（历史架构与 M1/M2a/M2b/M3 实施记录；架构模型已被统一方案取代） | [docs/应用数据与插件备份同步方案.md](docs/应用数据与插件备份同步方案.md) |

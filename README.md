@@ -116,6 +116,16 @@ Windows 传统软件权限过大、到处写注册表、卸载留垃圾。XShell
 
 真源：[docs/xshell-v0.9-壳内置插件与云存储.md](docs/xshell-v0.9-壳内置插件与云存储.md)。
 
+**v0.10（本地实现，未发版；bridge 0.8）**：页面凭据、媒体代理与音匣插件密钥迁移。
+
+- 页面凭据索引 / Windows 凭据管理器；`credential.*` 加上 `credential.request` 的 token 替换。
+- 服务侧 COS 网关按 App 前缀隔离；xdrive 已声明 `cos_gateway.prefix`，旧数据复制迁移、保留原件。
+- `media.openUrl` 远程媒体代理（DB 只存模板与凭据引用），播放/封面 URL 不再带明文。
+- 音匣插件 `secret` 字段迁入壳；旧壳能力不足时回退 `secrets.json`。
+
+真源：[docs/应用与插件统一方案.md](docs/应用与插件统一方案.md) 与
+[docs/xshell-v0.9-壳内置插件与云存储.md](docs/xshell-v0.9-壳内置插件与云存储.md)。
+
 ---
 
 ## 架构
@@ -324,6 +334,7 @@ python ..\xshell-test\tools\serve-dl.py 8788
 **打 tag 就是发版**，之后不用再手动跑任何东西：
 
 1. 改 `Cargo.toml` 的 `version`（唯一真源；`--version`、关于页、VERSIONINFO 都跟着走）；
+   如果新增能力或改变能力语义，同时升 `BRIDGE_VERSION`，并在 `CAPS.since` 里写 bridge 版本；
 2. 本地先把流水线的门跑一遍：`cargo fmt --check`、`cargo clippy --locked --all-targets`、
    `cargo test --locked --all-targets`；
 3. `git tag v0.5.2` → `git push --tags`；

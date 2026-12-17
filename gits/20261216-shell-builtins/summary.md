@@ -46,7 +46,7 @@
 
 - `cargo fmt --check` / `cargo clippy --locked --all-targets`：通过。
 - `cargo test --locked --all-targets`：283 passed（example 6 passed；含 1000 App 规模测试）。
-- `cargo build --release --locked`：本地 0.9.0（bridge 0.7）；`tools/check-exe.ps1` 0 失败；未打 tag/未发布。
+- `cargo build --release --locked`：本地 0.10.0（bridge 0.8）；`tools/check-exe.ps1` 0 失败；未打 tag/未发布。
 - 根仓 `doc-check --strict` / `terms-check`：通过；面板内嵌 JS `node --check`：通过。
 - 音匣/墨匣/云匣迁移检查：各自语法、门禁、单测通过（音匣 plugin L1 / UI / store；墨匣
   `npm test` + `npm run test:store`；云匣 `check-web` + Go 测试）。
@@ -58,11 +58,13 @@
 - 墨匣 / 云匣接入 `storage`；应用内选桶。
 - 真实 COS 读写验证；L1 插件签名上报；自动覆盖 / 冲突合并与每 App 自动快照开关。
 
-## 后续增补（本地未发版，bridge 0.7）
+## 后续增补（本地未发版，bridge 0.8）
 
 - COS 连接模型：一个壳可维护多个连接（id / 桶 / 地域），密钥进 Windows 凭据管理器；默认连接 +
   App 按连接覆盖（`storage_overrides`，schema v8），COS 页面不再逐个 App 绑定；备份/恢复覆盖覆盖关系。
 - DB schema v8 → v9：新增 `remote_media`（URL/headers 模板、token→凭据字段引用），供媒体代理跨重启使用。
+- 发布版本规划（2026-12-17）：下一次对外发布用 **0.10.0**（0.9.0 不复用），bridge 轴升 **0.8**
+  （新增 `media.openUrl` / `credential.request.replace`）；规则已写入 `AGENTS.md` 与 `CLAUDE.md`。
 - 壳服务侧 S3 网关：服务插件拿随机 token 的本机 endpoint，由壳代签转发；xdrive 接入壳网关，
   不再直接拿 SecretId/SecretKey，旧壳回退保留。
 - 服务侧前缀：`cos_gateway.prefix` 把对象键、ListObjects 前缀/响应与 CopySource 映射到
